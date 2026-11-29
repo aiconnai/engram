@@ -286,7 +286,15 @@ ort = { version = "2.0.0-rc.12", optional = true, default-features = false, feat
     "api-24",
 ] }
 ndarray = { version = "0.16", optional = true }
-tokenizers = { version = "0.23", optional = true, default-features = false, features = ["onig"] }
+tokenizers = { version = "1.0.0-rc.5", optional = true, default-features = false, features = [
+    "normalizers",
+    "bpe",
+    "unigram",
+    "wordpiece",
+    "wordlevel",
+    "unicode-scripts",
+    "regex",
+] }
 
 # TOML config parsing (watcher feature)
 toml = { version = "0.8", optional = true }

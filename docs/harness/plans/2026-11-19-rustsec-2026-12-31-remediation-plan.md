@@ -40,18 +40,17 @@ Every dependency path and upstream crate version below was verified directly via
 
 ---
 
-### Wave 2 (`W2-ONNX`, Target: Pre-`2026-12-15`, Patch-Compatible) — Eliminate `RUSTSEC-2024-0436` (`paste`)
+### Wave 2 (`W2-ONNX`, Completed `2026-11-29`, Patch-Compatible `v0.24.x`) — Eliminate `RUSTSEC-2024-0436` (`paste`)
 
 - **Goal:** Remove `paste 1.0.15` and `macro_rules_attribute` from `Cargo.lock` and empty `.cargo/audit.toml` (`ignore = []`), shrinking governed exceptions from `2` to `1`.
 - **Concrete Changes:**
-  1. Check crates.io for stable `tokenizers 1.0.0`; if still in RC (`1.0.0-rc.4+`), evaluate adopting `tokenizers = { version = "=1.0.0-rc.4", optional = true, default-features = false, features = ["bpe", "wordpiece", "unigram", "normalizers", "serialize"] }` (matching our existing pinned RC policy on `ort = "2.0.0-rc.12"` in the same `onnx-embed` feature!).
-  2. Update `src/embedding/onnx.rs` (sole consumer in the workspace) for any `Tokenizer::from_file` / `encode` API adjustments and verify against real local `tokenizer.json` fixtures (`--features local-embeddings`).
-  3. Remove `"RUSTSEC-2024-0436"` from `.cargo/audit.toml` (`ignore = []`) and `docs/security/advisory-exceptions.toml`.
-- **Fallback (if `tokenizers 1.0` exhibits regression on `tokenizer.json` compatibility):** Keep `tokenizers 0.23.1` isolated in optional `onnx-embed` (`default_graph = false`) and renew `RUSTSEC-2024-0436` at the `2026-12-20` checkpoint with dated upstream evidence per `GATES.md`.
+  1. Upgraded `Cargo.toml` optional `tokenizers` from `0.23` (`features = ["onig"]`) to `1.0.0-rc.5` (`default-features = false, features = ["normalizers", "bpe", "unigram", "wordpiece", "wordlevel", "unicode-scripts", "regex"]`, matching our pinned RC policy on `ort = "2.0.0-rc.12"` in the same `onnx-embed` feature and dropping the C `onig`/`onig_sys` FFI dependency).
+  2. Updated `src/embedding/onnx.rs` (`tokenizers::canonicalize_file` + `tokenizers::from_json` + `EncodeOptions::default()`), preserving compatibility with both legacy (`"1.0"`) and canonical (`"2.0"`) HuggingFace `tokenizer.json` files and verifying against WordPiece, padded BERT, truncation, and regex-`Split` BPE `tokenizer.json` unit fixtures (`--features local-embeddings`).
+  3. Emptied `.cargo/audit.toml` (`ignore = []`), removed `RUSTSEC-2024-0436` from `docs/security/advisory-exceptions.toml` (`2 -> 1` governed record), and added a fail-closed `locked_crates` guard in `scripts/check-security-exceptions.py` if `paste` ever re-enters `Cargo.lock`.
 - **Acceptance & Verification Gates:**
   - `cargo tree --workspace --all-features -i paste` exits non-zero (absent).
-  - `cargo test --locked --features local-embeddings onnx` + `cargo clippy --all-targets --features local-embeddings --locked -- -D warnings` pass.
-  - `cargo audit` passes with **zero** `ignore` entries in `.cargo/audit.toml`.
+  - `cargo test --locked --no-default-features --features local-embeddings --lib embedding::onnx` (`14/14` passed) + `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` pass.
+  - `cargo audit` passes with **zero** `ignore` entries in `.cargo/audit.toml` and `check-security-exceptions.py` passes (`1 governed records`).
 
 ---
 
@@ -83,7 +82,7 @@ Because `chrono` sits in **two distinct layers** — (1) Engram's own public/int
 |---|---|---|---|---|
 | **Wave 0 (Done here)** | `metadata.as_of` anchor in `check-security-exceptions.py` + `test_check_security_exceptions.py` | No | Prevents CI horizon test trap | Small (`3` files) |
 | **Wave 1 (`W1-PDF`, Done `2026-11-29`)** | `lopdf 0.42 -> 0.47`, drop `pdf-extract` (`document_ingest.rs` + `/MediaBox` validation) | No (`v0.24.x` safe) | **Yes — deleted `RUSTSEC-2026-0192` (`ttf-parser`)** | Small–Medium (`~4` files + lockfile) |
-| **Wave 2 (`W2-ONNX`)** | `tokenizers 0.23 -> 1.0` in `src/embedding/onnx.rs` | No (`v0.24.x` safe) | **Yes — deletes `RUSTSEC-2024-0436` (`paste`), empties `.cargo/audit.toml`** | Small (`~4` files + lockfile) |
+| **Wave 2 (`W2-ONNX`, Done `2026-11-29`)** | `tokenizers 0.23 -> 1.0.0-rc.5` in `src/embedding/onnx.rs` | No (`v0.24.x` safe) | **Yes — deleted `RUSTSEC-2024-0436` (`paste`), emptied `.cargo/audit.toml`** | Small (`~5` files + lockfile) |
 | **Wave 3A (`W3A`)** | Trim `chrono` `oldtime`/`wasmbind` features + RFC3339/SQLite `CURRENT_TIMESTAMP` oracle tests | No (`v0.24.x` safe) | Reduces attack/build surface & de-risks `W3B` | Small (`~4` files) |
 | **Wave 3B (`W3B`)** | Migrate `engram-types` + `engram-core` off `chrono` to `jiff 1` | **Yes (`v0.25.0` Rust API; 0 MCP/SDK/SQLite wire change)** | Moves `RUSTSEC-2026-0543` out of default graph (`duckdb-graph` only) | Large (multi-PR wave across `195` `.rs` files) |
 | **Wave 3C (`2026-12-20`)** | Pre-expiry review of upstream `arrow-array -> chrono` | No | Keeps `Security Gate` green across `2027-01-01` | Small (`1` governance PR) |

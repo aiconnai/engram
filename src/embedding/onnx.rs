@@ -12,7 +12,7 @@ mod inner {
     use ndarray::{Array2, Array3};
     use ort::session::Session;
     use ort::value::Tensor;
-    use tokenizers::Tokenizer;
+    use tokenizers::pipeline::{EncodeOptions, Tokenizer};
 
     use crate::embedding::onnx_registry::{default_model_dir, DEFAULT_MODEL_NAME, REGISTRY};
     use crate::embedding::Embedder;
@@ -98,12 +98,7 @@ mod inner {
                 )));
             }
 
-            let tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(|e| {
-                EngramError::Config(format!(
-                    "Failed to load tokenizer from {}: {e}",
-                    tokenizer_path.display()
-                ))
-            })?;
+            let tokenizer = load_tokenizer(&tokenizer_path)?;
 
             let session = Session::builder()
                 .map_err(|e| {
@@ -125,38 +120,7 @@ mod inner {
         }
 
         fn encode(&self, text: &str) -> Result<(Vec<i64>, Vec<i64>, Vec<i64>)> {
-            let encoding = self.tokenizer.encode(text, true).map_err(|e| {
-                EngramError::Embedding(format!(
-                    "Failed to tokenize text '{}': {e}",
-                    truncate_for_error(text, 80)
-                ))
-            })?;
-
-            let mut input_ids: Vec<i64> =
-                encoding.get_ids().iter().map(|&id| i64::from(id)).collect();
-            let mut attention_mask: Vec<i64> = encoding
-                .get_attention_mask()
-                .iter()
-                .map(|&mask| i64::from(mask))
-                .collect();
-            let mut token_type_ids: Vec<i64> = encoding
-                .get_type_ids()
-                .iter()
-                .map(|&id| i64::from(id))
-                .collect();
-
-            input_ids.truncate(self.config.max_length);
-            attention_mask.truncate(self.config.max_length);
-            token_type_ids.truncate(self.config.max_length);
-
-            let len = input_ids.len();
-            if attention_mask.len() != len || token_type_ids.len() != len {
-                return Err(EngramError::Embedding(
-                    "Tokenizer returned mismatched input lengths".to_string(),
-                ));
-            }
-
-            Ok((input_ids, attention_mask, token_type_ids))
+            encode_with_tokenizer(&self.tokenizer, text, self.config.max_length)
         }
 
         fn run_inference(
@@ -307,6 +271,71 @@ mod inner {
         }
     }
 
+    fn load_tokenizer(tokenizer_path: &Path) -> Result<Tokenizer> {
+        let canonical = tokenizers::canonicalize_file(tokenizer_path).map_err(|e| {
+            EngramError::Config(format!(
+                "Failed to load tokenizer from {}: {e}",
+                tokenizer_path.display()
+            ))
+        })?;
+        tokenizers::from_json(&canonical).map_err(|e| {
+            EngramError::Config(format!(
+                "Failed to load tokenizer from {}: {e}",
+                tokenizer_path.display()
+            ))
+        })
+    }
+
+    fn encode_with_tokenizer(
+        tokenizer: &Tokenizer,
+        text: &str,
+        max_length: usize,
+    ) -> Result<(Vec<i64>, Vec<i64>, Vec<i64>)> {
+        let mut encodings = tokenizer
+            .encode(text, &EncodeOptions::default())
+            .wait()
+            .map_err(|e| {
+                EngramError::Embedding(format!(
+                    "Failed to tokenize text '{}': {e}",
+                    truncate_for_error(text, 80)
+                ))
+            })?;
+        let encoding = encodings.pop().ok_or_else(|| {
+            EngramError::Embedding(format!(
+                "Tokenizer returned no encoding for text '{}'",
+                truncate_for_error(text, 80)
+            ))
+        })?;
+
+        let raw_len = encoding.len();
+        let mut input_ids: Vec<i64> = encoding
+            .ids()
+            .iter()
+            .map(|token| i64::from(token.id()))
+            .collect();
+        let mut attention_mask: Vec<i64> = match encoding.attention_mask() {
+            Some(mask) => mask.iter().map(|&m| i64::from(m)).collect(),
+            None => vec![1_i64; raw_len],
+        };
+        let mut token_type_ids: Vec<i64> = match encoding.type_ids() {
+            Some(types) => types.iter().map(|&id| i64::from(id)).collect(),
+            None => vec![0_i64; raw_len],
+        };
+
+        input_ids.truncate(max_length);
+        attention_mask.truncate(max_length);
+        token_type_ids.truncate(max_length);
+
+        let len = input_ids.len();
+        if attention_mask.len() != len || token_type_ids.len() != len {
+            return Err(EngramError::Embedding(
+                "Tokenizer returned mismatched input lengths".to_string(),
+            ));
+        }
+
+        Ok((input_ids, attention_mask, token_type_ids))
+    }
+
     fn mean_pool_normalized(token_embeddings: &Array2<f32>, attention_mask: &[i64]) -> Vec<f32> {
         let mut pooled = OnnxEmbedder::mean_pool(token_embeddings, attention_mask);
         OnnxEmbedder::l2_normalize(&mut pooled);
@@ -332,6 +361,100 @@ mod inner {
     mod tests {
         use super::*;
         use std::sync::{Mutex as TestMutex, OnceLock};
+
+        const MINIMAL_BERT_WORDPIECE_TOKENIZER_JSON: &str = r###"{
+  "version": "1.0",
+  "truncation": null,
+  "padding": null,
+  "added_tokens": [
+    {"id": 0, "content": "[UNK]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    {"id": 101, "content": "[CLS]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    {"id": 102, "content": "[SEP]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+  ],
+  "normalizer": {
+    "type": "BertNormalizer",
+    "clean_text": true,
+    "handle_chinese_chars": true,
+    "strip_accents": null,
+    "lowercase": true
+  },
+  "pre_tokenizer": {
+    "type": "BertPreTokenizer"
+  },
+  "post_processor": {
+    "type": "TemplateProcessing",
+    "single": [
+      {"SpecialToken": {"id": "[CLS]", "type_id": 0}},
+      {"Sequence": {"id": "A", "type_id": 0}},
+      {"SpecialToken": {"id": "[SEP]", "type_id": 0}}
+    ],
+    "pair": [
+      {"SpecialToken": {"id": "[CLS]", "type_id": 0}},
+      {"Sequence": {"id": "A", "type_id": 0}},
+      {"SpecialToken": {"id": "[SEP]", "type_id": 0}},
+      {"Sequence": {"id": "B", "type_id": 1}},
+      {"SpecialToken": {"id": "[SEP]", "type_id": 1}}
+    ],
+    "special_tokens": {
+      "[CLS]": {"id": "[CLS]", "ids": [101], "tokens": ["[CLS]"]},
+      "[SEP]": {"id": "[SEP]", "ids": [102], "tokens": ["[SEP]"]}
+    }
+  },
+  "decoder": {
+    "type": "WordPiece",
+    "prefix": "##",
+    "cleanup": true
+  },
+  "model": {
+    "type": "WordPiece",
+    "unk_token": "[UNK]",
+    "continuing_subword_prefix": "##",
+    "max_input_chars_per_word": 100,
+    "vocab": {
+      "[UNK]": 0,
+      "[CLS]": 101,
+      "[SEP]": 102,
+      "hello": 200,
+      "world": 201,
+      "##s": 202
+    }
+  }
+}"###;
+
+        const MINIMAL_REGEX_SPLIT_BPE_TOKENIZER_JSON: &str = r#"{
+  "version": "1.0",
+  "truncation": null,
+  "padding": null,
+  "added_tokens": [],
+  "normalizer": null,
+  "pre_tokenizer": {
+    "type": "Split",
+    "pattern": {"Regex": "\\s+"},
+    "behavior": "Removed",
+    "invert": false
+  },
+  "post_processor": null,
+  "decoder": null,
+  "model": {
+    "type": "BPE",
+    "dropout": null,
+    "unk_token": "<unk>",
+    "continuing_subword_prefix": null,
+    "end_of_word_suffix": null,
+    "fuse_unk": false,
+    "byte_fallback": false,
+    "ignore_merges": false,
+    "vocab": {
+      "<unk>": 0,
+      "a": 1,
+      "b": 2,
+      "ab": 3
+    },
+    "merges": [
+      "a b"
+    ]
+  }
+}"#;
 
         fn env_lock() -> std::sync::MutexGuard<'static, ()> {
             static LOCK: OnceLock<TestMutex<()>> = OnceLock::new();
@@ -402,6 +525,83 @@ mod inner {
             let mut v = vec![0.0_f32, 0.0, 0.0];
             OnnxEmbedder::l2_normalize(&mut v);
             assert!(v.iter().all(|&x| x == 0.0));
+        }
+
+        #[test]
+        fn test_load_tokenizer_rejects_malformed_json() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("tokenizer.json");
+            std::fs::write(&path, b"{not valid json").expect("write invalid tokenizer");
+            let err = match load_tokenizer(&path) {
+                Ok(_) => panic!("malformed tokenizer.json should fail"),
+                Err(err) => err,
+            };
+            let msg = err.to_string();
+            assert!(msg.contains("Failed to load tokenizer from"), "{msg}");
+        }
+
+        #[test]
+        fn test_encode_with_bert_wordpiece_tokenizer_json() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("tokenizer.json");
+            std::fs::write(&path, MINIMAL_BERT_WORDPIECE_TOKENIZER_JSON)
+                .expect("write bert wordpiece tokenizer");
+            let tokenizer = load_tokenizer(&path).expect("load bert wordpiece tokenizer");
+
+            let (ids, mask, type_ids) =
+                encode_with_tokenizer(&tokenizer, "Hello worlds", 256).expect("encode text");
+            // [CLS]=101, "hello"=200, "world"=201, "##s"=202, [SEP]=102
+            assert_eq!(ids, vec![101, 200, 201, 202, 102]);
+            assert_eq!(mask, vec![1, 1, 1, 1, 1]);
+            assert_eq!(type_ids, vec![0, 0, 0, 0, 0]);
+        }
+
+        #[test]
+        fn test_encode_with_tokenizer_truncates_to_max_length() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("tokenizer.json");
+            std::fs::write(&path, MINIMAL_BERT_WORDPIECE_TOKENIZER_JSON)
+                .expect("write bert wordpiece tokenizer");
+            let tokenizer = load_tokenizer(&path).expect("load bert wordpiece tokenizer");
+
+            let (ids, mask, type_ids) =
+                encode_with_tokenizer(&tokenizer, "Hello worlds", 3).expect("encode truncated");
+            assert_eq!(ids, vec![101, 200, 201]);
+            assert_eq!(mask, vec![1, 1, 1]);
+            assert_eq!(type_ids, vec![0, 0, 0]);
+        }
+
+        #[test]
+        fn test_encode_with_regex_split_bpe_tokenizer_json() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("tokenizer.json");
+            std::fs::write(&path, MINIMAL_REGEX_SPLIT_BPE_TOKENIZER_JSON)
+                .expect("write bpe regex split tokenizer");
+            let tokenizer = load_tokenizer(&path).expect("load bpe regex split tokenizer");
+
+            let (ids, mask, type_ids) =
+                encode_with_tokenizer(&tokenizer, "ab   a", 16).expect("encode bpe text");
+            assert_eq!(ids, vec![3, 1]);
+            assert_eq!(mask, vec![1, 1]);
+            assert_eq!(type_ids, vec![0, 0]);
+        }
+
+        #[test]
+        fn test_encode_with_padded_bert_tokenizer_preserves_zero_attention_mask() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("tokenizer.json");
+            let padded_json = MINIMAL_BERT_WORDPIECE_TOKENIZER_JSON.replace(
+                "\"padding\": null",
+                r#""padding": {"strategy": {"Fixed": 7}, "direction": "Right", "pad_to_multiple_of": null, "pad_id": 0, "pad_type_id": 0, "pad_token": "[UNK]"}"#,
+            );
+            std::fs::write(&path, padded_json).expect("write padded bert tokenizer");
+            let tokenizer = load_tokenizer(&path).expect("load padded bert tokenizer");
+
+            let (ids, mask, type_ids) =
+                encode_with_tokenizer(&tokenizer, "Hello worlds", 256).expect("encode padded text");
+            assert_eq!(ids, vec![101, 200, 201, 202, 102, 0, 0]);
+            assert_eq!(mask, vec![1, 1, 1, 1, 1, 0, 0]);
+            assert_eq!(type_ids, vec![0, 0, 0, 0, 0, 0, 0]);
         }
     }
 }

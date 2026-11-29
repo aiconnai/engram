@@ -67,6 +67,27 @@ class HorizonTests(unittest.TestCase):
         self.assertNotIn("pdf-extract", MODULE.locked_crates(LOCKFILE))
         self.assertNotIn(MODULE.PDF_ADVISORY, {record.advisory for record in self.records})
 
+    def test_paste_absent_from_lockfile_and_audit_ignores(self) -> None:
+        self.assertNotIn("paste", MODULE.locked_crates(LOCKFILE))
+        self.assertNotIn("macro_rules_attribute", MODULE.locked_crates(LOCKFILE))
+        self.assertEqual(MODULE.advisory_ignores(AUDIT), frozenset())
+        self.assertNotIn("RUSTSEC-2024-0436", {record.advisory for record in self.records})
+
+    def test_reintroduced_paste_without_governed_record_is_rejected(self) -> None:
+        without_paste = tuple(r for r in self.records if r.advisory != "RUSTSEC-2024-0436")
+        with self.assertRaises(MODULE.CheckError) as ctx:
+            MODULE.validate_records(
+                without_paste,
+                MODULE.mapped(without_paste, MODULE.AUDIT_IGNORE),
+                MODULE.mapped(without_paste, MODULE.DENY_IGNORE),
+                frozenset(),
+                self.review_date,
+                as_of=self.review_date,
+                lockfile_crates=frozenset({"paste"}),
+            )
+        self.assertIn("RUSTSEC-2024-0436", str(ctx.exception))
+        self.assertIn("paste is present in Cargo.lock without a governed", str(ctx.exception))
+
     def test_reintroduced_ttf_parser_without_governed_record_is_rejected(self) -> None:
         without_pdf = tuple(r for r in self.records if r.advisory != MODULE.PDF_ADVISORY)
         with self.assertRaises(MODULE.CheckError) as ctx:

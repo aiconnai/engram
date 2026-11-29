@@ -31,6 +31,14 @@
 # removing pdf-extract eliminated ttf-parser from Cargo.lock and retired the
 # governed RUSTSEC-2026-0192 warning (`check-security-exceptions.py` now fails
 # closed if ttf-parser re-enters Cargo.lock without a governed record).
+# Wave 2 ONNX remediation (W2-ONNX, 2026-11-29): upgrading optional tokenizers
+# 0.23.1 -> 1.0.0-rc.5 eliminated paste, macro_rules_attribute, and C onig/onig_sys
+# from Cargo.lock, emptied `.cargo/audit.toml` (`ignore = []`), and retired
+# RUSTSEC-2024-0436 (`check-security-exceptions.py` now fails closed if paste
+# re-enters Cargo.lock without a governed record). Transitive `unmaintained`
+# notices (`pin-utils 0.1.0` RUSTSEC-2026-0441 and `fxhash 0.2.1` RUSTSEC-2025-0057
+# via `tokenizers -> tk-encode -> ptr_hash`) remain non-blocking informational
+# warnings in `cargo audit` and outside `deny.toml`'s `unmaintained = "workspace"`.
 
 [metadata]
 schema_version = 1
@@ -38,23 +46,6 @@ as_of = 2026-11-29
 owner = "Ronaldo"
 advisory_db_commit = "ab9242e9d6f90f5921c88571c444e89fe3c190fe"
 advisory_db_date = 2026-11-29
-
-[[exceptions]]
-advisory = "RUSTSEC-2024-0436"
-crate = "paste"
-versions = ["1.0.15"]
-tools = ["cargo-audit:ignore"]
-dependency_path = [
-  "engram-core 0.24.1 -> tokenizers 0.23.1 -> paste 1.0.15",
-  "engram-core 0.24.1 -> tokenizers 0.23.1 -> macro_rules_attribute 0.2.2 -> paste 1.0.15",
-]
-feature = "onnx-embed/local-embeddings optional feature only"
-exposure = "Unmaintained proc-macro dependency in optional local embedding tokenizers stack; not loaded by the default feature graph."
-owner = "Ronaldo"
-expires = 2026-12-31
-remediation = "No replacement exists in the dependency tree (unmaintained, no patched version). Track tokenizers removal of paste or replace the local embedding tokenizer stack; remove the cargo-audit ignore once Cargo.lock no longer contains paste."
-feature_gated = true
-default_graph = false
 
 [[exceptions]]
 advisory = "RUSTSEC-2026-0543"
