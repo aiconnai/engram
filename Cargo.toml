@@ -100,7 +100,7 @@ multimodal = ["http-client", "dep:async-trait"]
 clip-embeddings = ["multimodal", "openai"]
 
 # PDF document ingestion
-pdf = ["dep:cap", "dep:lopdf", "dep:pdf-extract", "dep:rlimit"]
+pdf = ["dep:cap", "dep:lopdf", "dep:rlimit"]
 
 # Langfuse observability integration (Phase 3 - ENG-35)
 langfuse = ["http-client"]
@@ -227,7 +227,7 @@ base64 = "0.21"
 
 # Agent portability (Phase L)
 zip = { version = "9.0.5", optional = true, default-features = false, features = ["deflate"] }
-ed25519-dalek = { version = "2.1", optional = true, features = ["rand_core"] }
+ed25519-dalek = { version = "3.0", optional = true, features = ["zeroize"] }
 
 # Logging & tracing
 tracing = "0.1"
@@ -257,8 +257,7 @@ flate2 = "1.0"
 
 # Document ingestion (RML-928)
 pulldown-cmark = "0.10"
-lopdf = { version = "0.42", default-features = false, features = ["wasm_js"], optional = true }
-pdf-extract = { version = "0.12", optional = true }
+lopdf = { version = "0.47", default-features = false, optional = true }
 cap = { version = "0.1", optional = true }
 rlimit = { version = "0.10", optional = true }
 

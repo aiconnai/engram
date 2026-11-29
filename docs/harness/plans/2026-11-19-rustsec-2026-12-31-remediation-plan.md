@@ -26,7 +26,7 @@ Every dependency path and upstream crate version below was verified directly via
 
 ---
 
-### Wave 1 (`W1-PDF`, Target: Pre-`2026-12-10`, Patch-Compatible `v0.24.x`) — Eliminate `RUSTSEC-2026-0192` (`ttf-parser`)
+### Wave 1 (`W1-PDF`, Completed `2026-11-29`, Patch-Compatible `v0.24.x`) — Eliminate `RUSTSEC-2026-0192` (`ttf-parser`)
 
 - **Goal:** Remove `pdf-extract` and `ttf-parser` from `Cargo.toml` and `Cargo.lock`, shrinking governed exceptions from `3` to `2` with zero public API, MCP, or schema changes.
 - **Concrete Changes:**
@@ -82,7 +82,7 @@ Because `chrono` sits in **two distinct layers** — (1) Engram's own public/int
 | Step | Scope | Breaks Rust Public API? | Eliminates Advisory Record? | Estimated Size |
 |---|---|---|---|---|
 | **Wave 0 (Done here)** | `metadata.as_of` anchor in `check-security-exceptions.py` + `test_check_security_exceptions.py` | No | Prevents CI horizon test trap | Small (`3` files) |
-| **Wave 1 (`W1-PDF`)** | `lopdf 0.42 -> 0.47`, drop `pdf-extract` (`3` lines in `document_ingest.rs`) | No (`v0.24.x` safe) | **Yes — deletes `RUSTSEC-2026-0192` (`ttf-parser`)** | Small–Medium (`~4` files + lockfile) |
+| **Wave 1 (`W1-PDF`, Done `2026-11-29`)** | `lopdf 0.42 -> 0.47`, drop `pdf-extract` (`document_ingest.rs` + `/MediaBox` validation) | No (`v0.24.x` safe) | **Yes — deleted `RUSTSEC-2026-0192` (`ttf-parser`)** | Small–Medium (`~4` files + lockfile) |
 | **Wave 2 (`W2-ONNX`)** | `tokenizers 0.23 -> 1.0` in `src/embedding/onnx.rs` | No (`v0.24.x` safe) | **Yes — deletes `RUSTSEC-2024-0436` (`paste`), empties `.cargo/audit.toml`** | Small (`~4` files + lockfile) |
 | **Wave 3A (`W3A`)** | Trim `chrono` `oldtime`/`wasmbind` features + RFC3339/SQLite `CURRENT_TIMESTAMP` oracle tests | No (`v0.24.x` safe) | Reduces attack/build surface & de-risks `W3B` | Small (`~4` files) |
 | **Wave 3B (`W3B`)** | Migrate `engram-types` + `engram-core` off `chrono` to `jiff 1` | **Yes (`v0.25.0` Rust API; 0 MCP/SDK/SQLite wire change)** | Moves `RUSTSEC-2026-0543` out of default graph (`duckdb-graph` only) | Large (multi-PR wave across `195` `.rs` files) |

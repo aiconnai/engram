@@ -209,16 +209,16 @@ Spinning without progress is the most expensive failure mode. Detecting it early
 
 ## Active Risks
 
-State after v0.24.0 (`f4be2c40`), PRs #278–#284, and prepared `v0.24.1` candidate; readiness: `docs/releases/v0.24.1-readiness.md`.
+State after v0.24.0 (`f4be2c40`), PRs #278–#285, and prepared `v0.24.1` candidate; readiness: `docs/releases/v0.24.1-readiness.md`.
 Risk disposition and receipt scopes: `docs/harness/risk-register.yaml`, `docs/harness/known-issues/`.
 
 - **Authz regression from `e04d3307`** (RISK-0003): fixed via #247, #254 and #255; stays listed until the post-gate receipt.
 - **Keyless HTTP, read-only, and scope gaps** (A-1..A-7, Q-A): fixed across #268 and the 2026-11-12 pre-`v0.24.0` candidate (`Host`/`Origin` + `CorsLayer` loopback alignment, `palace_visualize` write gating/atomic writes/`write_flag_params`, `ENGRAM_MEDIA_BASE_DIR` confinement on `memory_search_by_image`, workspace-scoped `/v1/events`, context assembly/graph confinement, `memory_digest`/`harness_status`/`memory_agent_status` guards, compression `ID_SCOPED_TOOLS`, single-ID `decay`, and `read_only` hook suppression).
 - **False success** (B-1/B-2): `memory_consolidate_batch` is report-only and `memory_embedding_migrate` refuses writes unless `dry_run=true` since #270; real merge and re-embedding are not implemented (`B-3`/`B-4` archival bookkeeping fixed in #279; `context_quality` schema/workspace SQL fixed 2026-11-19).
 - **Unredacted logs** (RISK-0002): sync/cloud, hooks, multimodal and watcher swept; use `observability::redact` in new logs.
-- **No required review on `main`** (D8, RISK-0006): `enforce_admins=false`, no PR review rule; H1 human receipts remain pending for the 2026-10-27 stack, #266-#283, and #284.
+- **No required review on `main`** (D8, RISK-0006): `enforce_admins=false`, no PR review rule; H1 human receipts remain pending for the 2026-10-27 stack, #266-#284, and #285.
 - **C4 SQLite descriptor-bound open** (RISK-0007): ADR still *Proposed*; Invariant #27 mitigates by path/inode checks.
-- **Advisories** (RISK-0008): #267/#277/#284 fixed `rusqlite`/`rustix`/`quinn-*`/`url 2.5.9` (`RUSTSEC-2026-0592`); 3 governed exceptions (`paste`, `ttf-parser`, and `chrono` `RUSTSEC-2026-0543` from #281) expire `2026-12-31` (plan: `docs/harness/plans/2026-11-19-rustsec-2026-12-31-remediation-plan.md`). Secret scanning, push protection, Dependabot and private vulnerability reporting enabled 2026-11-10.
+- **Advisories** (RISK-0008): #267/#277/#284/#285 fixed `rusqlite`/`rustix`/`quinn-*`/`url 2.5.9`/`ttf-parser` (`lopdf 0.47`)/`curve25519-dalek 5.1.0` (`ed25519-dalek 3.0`); 2 governed exceptions (`paste` and `chrono` `RUSTSEC-2026-0543` from #281) expire `2026-12-31` (plan: `docs/harness/plans/2026-11-19-rustsec-2026-12-31-remediation-plan.md`). Secret scanning, push protection, Dependabot and private vulnerability reporting enabled 2026-11-10.
 - **Markdown export/import advisories & registries** (RISK-0010, RISK-0011): fixes shipped in GitHub Release `v0.24.0` (`f4be2c40`) with advisories `GHSA-8xxr-p5q8-c7cg` and `GHSA-6q7w-w273-gq6p` published `2026-11-14` (SDK repo URLs aligned in #280); registry packages (`crates.io` `0.21.1`, PyPI `0.4.0`, npm `0.3.0`, Homebrew `0.21.2`) and `H1` receipts remain open.
 - **Evidence provenance** (RISK-0009): several PASS verdicts lack a human H1 receipt.
 

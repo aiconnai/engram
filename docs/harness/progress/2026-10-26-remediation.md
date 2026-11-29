@@ -782,3 +782,29 @@ owner selected **Frente 3** (`2026-11-19`, chat):
   `REVIEW_VERDICT: PASS`). Authorized next: push PR `#284`, merge into `main` once `2026-11-29` CI is green,
   and re-run `release.yml` (`v0.24.1`, `dry_run=true`) + `sdk-release.yml` (`channel=all`, `dry_run=true`)
   on the merged `main` SHA; tag signing, GitHub Release, external registries, and human `H1` receipts stay pending.
+- PR `#284` (`843bb404`) merged into `main` as `8ddc788a2552d542ec9f9464da0d2223e5ea4565` with 27/27 PR checks
+  PASS, push `CI` `46280593398` (`21m42s`) PASS, `Release` dry-run `46280644893` (`v0.24.1`) PASS, and `SDK Release`
+  dry-run `46280647522` (`channel=all`) PASS.
+
+### Wave 1 (`W1-PDF`) `lopdf 0.47` & `ed25519-dalek 3.0.0` Remediation (`2026-11-29`)
+
+Following PR `#284` merge (`8ddc788a`), owner selected **Wave 1 (`W1-PDF`)** (`2`, chat) and **Option 1** (`1`, chat,
+authorizing `ed25519-dalek 2.1 -> 3.0.0` for `RUSTSEC-2026-0620` + PR + merge into `main` once CI is green):
+- `W1` (`cf57b643`): upgraded `lopdf` `0.42.0` → `0.47.0` (`default-features = false`) and removed `pdf-extract` and
+  `ttf-parser` (`0.25.1`, plus 6 transitive font/PostScript crates) from `Cargo.toml`/`Cargo.lock`; added bounded
+  `validate_pdf_page_media_box` (direct, indirect, and `/Parent`-inherited `/MediaBox` with `64`-hop depth and cycle
+  guards) in `src/intelligence/document_ingest.rs`; retired `RUSTSEC-2026-0192` from
+  `docs/security/advisory-exceptions.toml` (`3` → `2` governed records) and added `locked_crates` fail-closed
+  enforcement in `scripts/check-security-exceptions.py` (`11/11` `test_check_security_exceptions.py` `OK`); upgraded
+  optional `ed25519-dalek` `2.1` → `3.0.0` (`features = ["zeroize"]`, `curve25519-dalek` `4.1.3` → `5.1.0`, closing
+  `RUSTSEC-2026-0620`, verified against RFC 8032 §7.1 TEST 1 and `ZeroizeOnDrop` across `snapshot` and `attestation`
+  `55/55` + `13/13`); and added [`2026-11-29-w1-pdf-and-ed25519-remediation.md`](../canvas/2026-11-29-w1-pdf-and-ed25519-remediation.md).
+- `W2` (`056b79b4`): after independent review `v2`
+  ([`2026-11-29-remediation-2026-10-26-v2-post.md`](../reviews/2026-11-29-remediation-2026-10-26-v2-post.md)) caught
+  that `lopdf 0.47.0` rejects `compression-bomb.pdf` via structured `WorkerResponse.error` (exit `0`) before `512 MiB`
+  OOM on Linux, enforced `DEFAULT_MAX_PDF_STREAM_BYTES = 64 MiB` on `LoadOptions` and `extract_text_with_limit`, added
+  cross-platform `pdf_compression_bomb_fixture_is_rejected_before_unbounded_inflation` (`27/27` `document_ingest`), and
+  aligned `tests/pdf_worker.rs`. Independent re-review `v3`
+  ([`2026-11-29-remediation-2026-10-26-v3-post.md`](../reviews/2026-11-29-remediation-2026-10-26-v3-post.md)) recorded
+  `REVIEW_VERDICT: PASS` with zero issues, and full `sensors.sh` at `2026-11-29T17:40:48Z` (`duration_sec=382`,
+  `mode=full`, zero exclusions, on `bd1753aa`) PASSED. Human `H1` receipts, tag signing, and external registries remain pending.

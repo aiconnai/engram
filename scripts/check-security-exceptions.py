@@ -213,6 +213,24 @@ def cargo_deny_ban_skips(path: Path) -> frozenset[str]:
     return frozenset(skipped)
 
 
+def locked_crates(path: Path) -> frozenset[str]:
+    """Read package names from Cargo.lock."""
+
+    packages = read_toml(path).get("package", [])
+    if not isinstance(packages, list) or not packages:
+        raise CheckError(f"{path}: missing non-empty [[package]] list")
+    names: set[str] = set()
+    for entry in packages:
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("name"), str)
+            or not entry["name"].strip()
+        ):
+            raise CheckError(f"{path}: [[package]] entry missing non-empty name")
+        names.add(entry["name"])
+    return frozenset(names)
+
+
 def mapped(records: tuple[ExceptionRecord, ...], tool: str) -> frozenset[str]:
     """Return advisory IDs mapped to a tool."""
 
@@ -233,6 +251,7 @@ def validate_records(
     today: date,
     *,
     as_of: date | None = None,
+    lockfile_crates: frozenset[str] | None = None,
 ) -> None:
     """Validate ownership, expiry, parity, and scoped PDF classification."""
 
@@ -278,9 +297,9 @@ def validate_records(
             f"deny-only={show(deny_ignores - deny_mapped)}"
         )
     pdf_records = [record for record in records if record.advisory == PDF_ADVISORY]
-    if len(pdf_records) != 1:
-        errors.append(f"{PDF_ADVISORY}: exactly one governed PDF record is required")
-    else:
+    if len(pdf_records) > 1:
+        errors.append(f"{PDF_ADVISORY}: at most one governed PDF record is allowed")
+    elif len(pdf_records) == 1:
         pdf = pdf_records[0]
         if AUDIT_IGNORE in pdf.tools or DENY_IGNORE in pdf.tools:
             errors.append(f"{PDF_ADVISORY}: must not be globally ignored")
@@ -288,6 +307,10 @@ def validate_records(
             errors.append(f"{PDF_ADVISORY}: must be classified as cargo-audit allowed warning")
         if not pdf.feature_gated or pdf.default_graph or "pdf" not in pdf.feature.lower():
             errors.append(f"{PDF_ADVISORY}: must be pdf feature-gated and absent from default graph")
+    elif lockfile_crates is not None and "ttf-parser" in lockfile_crates:
+        errors.append(
+            f"{PDF_ADVISORY}: ttf-parser is present in Cargo.lock without a governed PDF record"
+        )
     if errors:
         raise CheckError("\n".join(errors))
 
@@ -313,6 +336,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--audit-config", default=Path(".cargo/audit.toml"), type=Path)
     parser.add_argument("--deny-config", default=Path("deny.toml"), type=Path)
+    parser.add_argument("--lockfile", default=Path("Cargo.lock"), type=Path)
     parser.add_argument("--self-test-expired", action="store_true")
     parser.add_argument("--self-test-missing-owner", action="store_true")
     return parser.parse_args()
@@ -336,6 +360,7 @@ def main() -> int:
                 cargo_deny_ban_skips(args.deny_config),
                 date.today(),
                 as_of=parse_as_of(args.config),
+                lockfile_crates=locked_crates(args.lockfile),
             )
             print(f"security exception check: PASS ({len(records)} governed records)")
     except CheckError as exc:
