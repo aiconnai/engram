@@ -766,4 +766,19 @@ owner selected **Frente 3** (`2026-11-19`, chat):
   and independent post-review
   ([`2026-11-19-remediation-2026-10-26-v3-post.md`](../reviews/2026-11-19-remediation-2026-10-26-v3-post.md))
   recorded `REVIEW_VERDICT: PASS` (1 `[LOW]` prose attribution/whitespace note resolved in `S2`).
-  `origin/main` remains at `531a8012`; human `H1` receipts, tag signing, and external registries stay pending.
+- On `2026-11-29`, after RustSec `advisory-db` (`3eebb90`, `2026-11-28`, `1571` advisories) published
+  `RUSTSEC-2026-0592` (`url <= 2.5.8` stack overflow in `Url::origin()` on nested `blob:` URLs) while
+  Sunday `Nightly` (`45012845418`, `46256278516`) stayed green, owner authorized **Option A** (chat):
+  `S3` (`5a993bdf`) updated `url` `2.5.8` → `2.5.9` (`form_urlencoded` `1.2.2` → `1.2.3`) in
+  `Cargo.lock` (`0` vulnerabilities in `cargo audit` and `cargo deny check advisories`), updated
+  `[metadata]` (`as_of = 2026-11-29`, `advisory_db_commit = "3eebb903ba6c43f60c57dc0e15fa61eef06231d1"`,
+  `advisory_db_date = 2026-11-28`) in `docs/security/advisory-exceptions.toml` (all three `2026-12-31`
+  expiries unchanged), synced `CHANGELOG.md`, `docs/releases/v0.24.1-readiness.md`, `CLAUDE.md`,
+  `docs/harness/risk-register.yaml`, and [`2026-11-19-security-exceptions-plan.md`](../canvas/2026-11-19-security-exceptions-plan.md),
+  verified full `sensors.sh` at `2026-11-29T15:23:38Z` (`duration_sec=639`, `mode=full`, zero exclusions)
+  `PASS` plus `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` `PASS`, and
+  recorded independent post-review
+  ([`2026-11-29-remediation-2026-10-26-post.md`](../reviews/2026-11-29-remediation-2026-10-26-post.md),
+  `REVIEW_VERDICT: PASS`). Authorized next: push PR `#284`, merge into `main` once `2026-11-29` CI is green,
+  and re-run `release.yml` (`v0.24.1`, `dry_run=true`) + `sdk-release.yml` (`channel=all`, `dry_run=true`)
+  on the merged `main` SHA; tag signing, GitHub Release, external registries, and human `H1` receipts stay pending.
