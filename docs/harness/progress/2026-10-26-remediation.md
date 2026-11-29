@@ -808,3 +808,28 @@ authorizing `ed25519-dalek 2.1 -> 3.0.0` for `RUSTSEC-2026-0620` + PR + merge in
   ([`2026-11-29-remediation-2026-10-26-v3-post.md`](../reviews/2026-11-29-remediation-2026-10-26-v3-post.md)) recorded
   `REVIEW_VERDICT: PASS` with zero issues, and full `sensors.sh` at `2026-11-29T17:40:48Z` (`duration_sec=382`,
   `mode=full`, zero exclusions, on `bd1753aa`) PASSED. Human `H1` receipts, tag signing, and external registries remain pending.
+- PR `#285` (`ba637da8`) merged into `main` as `5f9d2d5316bdb87f809660bc607ffb6aa2be08eb` with 27/27 PR checks PASS and
+  all `9/9` `push` workflows on `main` PASS (including `CI` `46292135150` `21m47s`: `Coverage`, 4-target `Release Build`
+  with `engram-pdf-worker`, `Full Feature Tests`, `Test (ubuntu-latest)`, and `Test (macos-latest)`).
+
+### Wave 2 (`W2-ONNX`) `tokenizers 1.0.0-rc.5` & `paste` Retirement (`2026-11-29`)
+
+Following PR `#285` merge (`5f9d2d53`), owner selected **Wave 2 (`W2-ONNX`)** (`1`, chat, authorizing upgrade to
+`tokenizers 1.0`, removal of `RUSTSEC-2024-0436` `paste`, opening PR `#286`, and merging into `main` once CI is green):
+- `O1` (`70cb3c16`): upgraded optional `tokenizers` `0.23.1` → `1.0.0-rc.5` (`default-features = false`, pure-Rust
+  `normalizers`, `bpe`, `unigram`, `wordpiece`, `wordlevel`, `unicode-scripts`, and `regex`) in `onnx-embed` /
+  `local-embeddings`, removing `paste` (`1.0.15`), `macro_rules_attribute`, and C `onig`/`onig_sys` from `Cargo.lock`;
+  routed `src/embedding/onnx.rs` through `tokenizers::canonicalize_file` + `tokenizers::from_json` and
+  `EncodeOptions::default()` (`14/14` `embedding::onnx` unit tests PASS on `--locked --profile ci`, covering legacy `"1.0"`
+  WordPiece + `[CLS]`/`[SEP]`, fixed-padding `attention_mask`, `max_length` truncation, pure-Rust regex `Split` BPE, and
+  malformed JSON rejection); emptied `.cargo/audit.toml` (`ignore = []`), retired `RUSTSEC-2024-0436` from
+  `docs/security/advisory-exceptions.toml` (`2` → `1` governed record: `RUSTSEC-2026-0543` `chrono`), and added
+  fail-closed `locked_crates` enforcement for `paste` in `scripts/check-security-exceptions.py` (`13/13`
+  `test_check_security_exceptions.py` `OK`); and documented the design in
+  [`2026-11-29-w2-onnx-tokenizers-remediation.md`](../canvas/2026-11-29-w2-onnx-tokenizers-remediation.md).
+- Full `sensors.sh` at `2026-11-29T18:59:50Z` (`duration_sec=539`, `mode=full`, zero exclusions, on `70cb3c16`) PASSED,
+  `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo audit` (empty `.cargo/audit.toml`),
+  and `cargo deny check advisories bans licenses sources` PASSED, and independent post-review `v4`
+  ([`2026-11-29-remediation-2026-10-26-v4-post.md`](../reviews/2026-11-29-remediation-2026-10-26-v4-post.md)) recorded
+  `REVIEW_VERDICT: PASS` with zero findings. Authorized next: push PR `#286` and merge into `main` once CI is green;
+  Wave 3 (`chrono -> jiff`), tag signing, GitHub Release, external registries, and human `H1` receipts remain pending.

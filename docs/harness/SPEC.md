@@ -413,3 +413,19 @@ real do advisory criptográfico `RUSTSEC-2026-0620` (`curve25519-dalek < 5.1.0`)
 - **Fora de escopo / pendências preservadas**: assinatura/push de tags de release, criação de GitHub Release,
   publicação externa em `crates.io`, PyPI, npm ou Homebrew, remoção de branches/worktrees e receipts humanos
   `H1` permanecem **pendentes** (nunca fabricados).
+
+## Execução da Wave 2 (`W2-ONNX`: `tokenizers 1.0.0-rc.5` sem `paste` e `.cargo/audit.toml` vazio) (2026-11-29)
+
+Após o merge do PR `#285` (`5f9d2d53`, `9/9` workflows push na `main` verdes), o owner autorizou atacar a
+**Wave 2 (`W2-ONNX`)** (`1`, chat, `2026-11-29`):
+- **Escopo autorizado**: atualizar `tokenizers` opcional `0.23.1` → `1.0.0-rc.5` (features pure-Rust em
+  `onnx-embed` / `local-embeddings`, removendo `paste 1.0.15` `RUSTSEC-2024-0436`, `macro_rules_attribute` e
+  `onig`/`onig_sys` de `Cargo.lock`), adaptar `src/embedding/onnx.rs` (`canonicalize_file` + `from_json` +
+  `EncodeOptions::default()`), esvaziar `.cargo/audit.toml` (`ignore = []`), aposentar `RUSTSEC-2024-0436`
+  em `docs/security/advisory-exceptions.toml` (`2` → `1` registro restante: `RUSTSEC-2026-0543` `chrono`) com
+  guarda fail-closed `locked_crates` para `paste` em `scripts/check-security-exceptions.py`, documentar em
+  [`2026-11-29-w2-onnx-tokenizers-remediation.md`](canvas/2026-11-29-w2-onnx-tokenizers-remediation.md), abrir
+  o PR `#286` contra `main`, validar todos os checks obrigatórios verdes e fazer merge na `main`.
+- **Fora de escopo / pendências preservadas**: Wave 3 (`W3A`/`W3B`/`W3C` `chrono -> jiff`), assinatura/push de
+  tags de release, criação de GitHub Release, publicação externa em `crates.io`, PyPI, npm ou Homebrew,
+  remoção de branches/worktrees e receipts humanos `H1` permanecem **pendentes** (nunca fabricados).
