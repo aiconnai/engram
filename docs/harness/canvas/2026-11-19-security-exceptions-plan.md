@@ -1,15 +1,16 @@
 # Review Canvas: security-exceptions-plan-2026-12-31
 
-Date: 2026-11-19
-Owner: owner-selected Frente 3 (`chore/security-exceptions-plan-2026-12-31` over `origin/main` `531a8012`)
-Scope: Anchor `scripts/test_check_security_exceptions.py` and `scripts/check-security-exceptions.py` on `[metadata].as_of` in `docs/security/advisory-exceptions.toml` (replacing the hardcoded `TODAY = date(2026, 10, 5)` constant that blocked post-`2027-01-03` horizon reviews), record the empirically verified remediation plan for the three `2026-12-31` RustSec advisories (`RUSTSEC-2026-0192` `ttf-parser`, `RUSTSEC-2024-0436` `paste`, and `RUSTSEC-2026-0543` `chrono`) in `docs/harness/plans/2026-11-19-rustsec-2026-12-31-remediation-plan.md`, link it from `RISK-0008` in `docs/harness/risk-register.yaml`, and sync harness live-state.
+Date: 2026-11-19 (updated 2026-11-29 for Option A `RUSTSEC-2026-0592` lockfile remediation)
+Owner: owner-selected Frente 3 + Option A (`chore/security-exceptions-plan-2026-12-31` over `origin/main` `531a8012`)
+Scope: Anchor `scripts/test_check_security_exceptions.py` and `scripts/check-security-exceptions.py` on `[metadata].as_of` in `docs/security/advisory-exceptions.toml` (replacing the hardcoded `TODAY = date(2026, 10, 5)` constant that blocked post-`2027-01-03` horizon reviews), remediate the newly published `RUSTSEC-2026-0592` (`url` `2.5.8` -> `2.5.9`, `form_urlencoded` `1.2.2` -> `1.2.3`) in `Cargo.lock`, record the empirically verified remediation plan for the three `2026-12-31` RustSec advisories (`RUSTSEC-2026-0192` `ttf-parser`, `RUSTSEC-2024-0436` `paste`, and `RUSTSEC-2026-0543` `chrono`) in `docs/harness/plans/2026-11-19-rustsec-2026-12-31-remediation-plan.md`, link it from `RISK-0008` in `docs/harness/risk-register.yaml`, and sync `CHANGELOG.md`, `docs/releases/v0.24.1-readiness.md`, `CLAUDE.md`, and harness live-state.
 
 ## Trigger
 
 | Trigger | Evidence |
 |---|---|
 | Hardcoded `TODAY = date(2026, 10, 5)` in `scripts/test_check_security_exceptions.py:29` enforces `expires <= 2027-01-03` in the `Security Gate` CI job (`.github/workflows/ci.yml:527`, transitively gating required `Test (ubuntu-latest)`), diverging from `[metadata].as_of` in `docs/security/advisory-exceptions.toml` | `scripts/test_check_security_exceptions.py`, `scripts/check-security-exceptions.py`, `docs/security/advisory-exceptions.toml` |
-| All 3 governed RustSec exceptions (`RUSTSEC-2026-0192`, `RUSTSEC-2024-0436`, `RUSTSEC-2026-0543`) expire on `2026-12-31` (`42` days) | `docs/security/advisory-exceptions.toml`, `docs/harness/risk-register.yaml` (`RISK-0008`) |
+| All 3 governed RustSec exceptions (`RUSTSEC-2026-0192`, `RUSTSEC-2024-0436`, `RUSTSEC-2026-0543`) expire on `2026-12-31` (`32` days from `2026-11-29`) | `docs/security/advisory-exceptions.toml`, `docs/harness/risk-register.yaml` (`RISK-0008`) |
+| `RUSTSEC-2026-0592` (`url <= 2.5.8`, `Url::origin()` stack overflow on nested `blob:` URLs) landed in RustSec `advisory-db` (`3eebb90`, `2026-11-28`), turning `Security Audit`, `Cargo Deny`, and `Security Gate` red on scheduled `main` CI since `2026-11-22` | `Cargo.lock`, `cargo audit`, `cargo deny check advisories` |
 
 ## Approaches Considered
 
@@ -38,9 +39,9 @@ Scope: Anchor `scripts/test_check_security_exceptions.py` and `scripts/check-sec
 | Risk | Impact | Mitigation | Verification |
 |---|---|---|---|
 | Existing callers of `MODULE.validate_records(records, ..., today)` break if `as_of` is positional | Medium | Make `as_of: date \| None = None` keyword-only with backwards-compatible default `None` | `python3 -B scripts/test_check_security_exceptions.py` (`8/8 OK`) + `--self-test-expired` + `--self-test-missing-owner` |
-| Prematurely extending `expires = 2026-12-31` without executing Wave 1/2 fixes | High (violates `GATES.md` no-renewal-of-fixable-advisories rule) | Keep all 3 `expires = 2026-12-31` dates unchanged; update only `[metadata].as_of = 2026-11-19` | `git diff docs/security/advisory-exceptions.toml` (`+1/-1` line only) |
-| Moving `origin/main` past `531a8012` if the owner plans to tag `v0.24.1` on `531a8012` first | Medium | Open PR without merging automatically so `origin/main` remains at `531a8012` until the owner chooses merge order | `git rev-parse origin/main` remains `531a80121d13621dff44a7899b1af6360e60b4eb` |
+| Prematurely extending `expires = 2026-12-31` without executing Wave 1/2 fixes | High (violates `GATES.md` no-renewal-of-fixable-advisories rule) | Keep all 3 `expires = 2026-12-31` dates unchanged; update only `[metadata]` (`as_of = 2026-11-29`, `advisory_db_commit`, `advisory_db_date`) | `git diff docs/security/advisory-exceptions.toml` (`expires` lines untouched) |
+| Broad `cargo update` moving unrelated crates in `Cargo.lock` | Medium | Pin update strictly with `cargo update -p url --precise 2.5.9` (`url 2.5.8 -> 2.5.9` and `form_urlencoded 1.2.2 -> 1.2.3` only) | `git diff Cargo.lock`, `cargo audit`, `cargo deny check advisories bans licenses sources` |
 
 ## Decision
 
-Proceed / split / block: **Proceed** (run full `sensors.sh`, `run-offline-lane.sh`, and independent post-review, and open PR against `main` while leaving `origin/main` at `531a8012` for owner merge/tag ordering).
+Proceed / split / block: **Proceed** (per owner `Option A` on `2026-11-29`: run full `sensors.sh`, `run-offline-lane.sh`, and independent post-review, push to PR `#284`, merge into `main` once all `2026-11-29` checks pass, and re-run `release.yml` + `sdk-release.yml` dry-runs for `v0.24.1` on the merged `main` SHA).
