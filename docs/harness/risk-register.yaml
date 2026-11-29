@@ -1,5 +1,5 @@
 schema_version: harness-risk-register-v1
-updated_at: 2026-11-29T17:00:00Z
+updated_at: 2026-11-29T18:45:00Z
 entries:
 
   - id: RISK-0001
@@ -102,15 +102,15 @@ entries:
   - id: RISK-0008
     date: 2026-10-26
     status: monitoring
-    description: "Excecoes governadas de advisory em docs/security/advisory-exceptions.toml: 2 registros ativos (RUSTSEC-2024-0436 paste 1.0.15 em onnx-embed opcional e RUSTSEC-2026-0543 chrono 0.4.43 no grafo default via PR #281) vencem em 2026-12-31."
+    description: "Excecoes governadas de advisory em docs/security/advisory-exceptions.toml: 1 registro ativo (RUSTSEC-2026-0543 chrono 0.4.43 no grafo default via PR #281; .cargo/audit.toml ignore = []) vence em 2026-12-31."
     probability: 2
     impact: 3
     score: 6
     owner: "Ronaldo"
-    mitigation: "Advisories corrigiveis mesclados/atualizados via PRs #246 (2e84a594), #267 (rusqlite 0.41.1), #277 (rustix 1.1.6, quinn-proto 0.11.19, quinn-udp 0.5.16), #284 (url 2.5.9 para RUSTSEC-2026-0592) e #285 (W1-PDF lopdf 0.47 removendo pdf-extract e ttf-parser RUSTSEC-2026-0192, mais ed25519-dalek 3.0.0 / curve25519-dalek 5.1.0 para RUSTSEC-2026-0620); PR #281 (33992508) limitou RUSTSEC-2026-0543 (chrono) ate 2026-12-31. Plano empirico por ondas em docs/harness/plans/2026-11-19-rustsec-2026-12-31-remediation-plan.md (W1 concluida, restam W2 tokenizers 1.0 sem paste e W3A/W3B/W3C chrono -> jiff)."
+    mitigation: "Advisories corrigiveis mesclados/atualizados via PRs #246 (2e84a594), #267 (rusqlite 0.41.1), #277 (rustix 1.1.6, quinn-proto 0.11.19, quinn-udp 0.5.16), #284 (url 2.5.9 para RUSTSEC-2026-0592), #285 (W1-PDF lopdf 0.47 removendo pdf-extract e ttf-parser RUSTSEC-2026-0192, mais ed25519-dalek 3.0.0 / curve25519-dalek 5.1.0 para RUSTSEC-2026-0620) e #286 (W2-ONNX tokenizers 1.0.0-rc.5 removendo paste RUSTSEC-2024-0436, macro_rules_attribute e onig_sys, esvaziando .cargo/audit.toml); PR #281 (33992508) limitou RUSTSEC-2026-0543 (chrono) ate 2026-12-31. Plano empirico por ondas em docs/harness/plans/2026-11-19-rustsec-2026-12-31-remediation-plan.md (W1 e W2 concluidas, restam W3A/W3B/W3C chrono -> jiff)."
     contingency: ""
     monitoring:
-      - "vencimento de 2026-12-31 nas 2 excecoes governadas restantes"
+      - "vencimento de 2026-12-31 na unica excecao governada restante (RUSTSEC-2026-0543 chrono)"
       - "novo advisory no lock"
 
   - id: RISK-0009

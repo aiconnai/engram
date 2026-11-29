@@ -32,6 +32,7 @@ AUDIT_WARNING: Final = "cargo-audit:allowed-warning"
 DENY_IGNORE: Final = "cargo-deny:ignore"
 ALLOWED_TOOLS: Final = frozenset({AUDIT_IGNORE, AUDIT_WARNING, DENY_IGNORE})
 PDF_ADVISORY: Final = "RUSTSEC-2026-0192"
+PASTE_ADVISORY: Final = "RUSTSEC-2024-0436"
 MAX_HORIZON_DAYS: Final = 90
 
 
@@ -310,6 +311,13 @@ def validate_records(
     elif lockfile_crates is not None and "ttf-parser" in lockfile_crates:
         errors.append(
             f"{PDF_ADVISORY}: ttf-parser is present in Cargo.lock without a governed PDF record"
+        )
+    paste_records = [record for record in records if record.advisory == PASTE_ADVISORY]
+    if len(paste_records) > 1:
+        errors.append(f"{PASTE_ADVISORY}: at most one governed paste record is allowed")
+    elif len(paste_records) == 0 and lockfile_crates is not None and "paste" in lockfile_crates:
+        errors.append(
+            f"{PASTE_ADVISORY}: paste is present in Cargo.lock without a governed record"
         )
     if errors:
         raise CheckError("\n".join(errors))

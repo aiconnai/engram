@@ -1,7 +1,5 @@
 [advisories]
 # Governed in docs/security/advisory-exceptions.toml and checked by
 # scripts/check-security-exceptions.py. Keep this list narrow and do not add
-# feature-gated PDF warnings here.
-ignore = [
-    "RUSTSEC-2024-0436",
-]
+# feature-gated warnings here; RUSTSEC-2024-0436 (paste) was retired in W2-ONNX.
+ignore = []
