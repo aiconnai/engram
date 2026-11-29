@@ -67,6 +67,34 @@ fn worker_extracts_valid_pdf_with_bounded_protocol() {
         .is_some_and(|text| text.contains("Engram PDF fixture")));
 }
 
+fn assert_worker_rejected_compression_bomb(status_ok: bool, stdout: &[u8]) {
+    assert!(stdout.len() <= 4096, "worker output exceeded 4096 bytes");
+    if status_ok {
+        let payload: serde_json::Value =
+            serde_json::from_slice(stdout).expect("worker must emit valid JSON on clean exit");
+        assert!(
+            payload["sections"].as_array().is_some_and(Vec::is_empty),
+            "compression bomb must not emit sections: {payload}"
+        );
+        assert!(
+            payload["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("PDF extraction failed")
+                    || msg.contains("PDF parsing failed")),
+            "compression bomb must report a typed PDF error: {payload}"
+        );
+    }
+}
+
+#[test]
+fn compression_bomb_rejection_contract_validates_structured_error_and_hard_kill() {
+    assert_worker_rejected_compression_bomb(false, b"");
+    assert_worker_rejected_compression_bomb(
+        true,
+        br#"{"sections":[],"error":"Invalid input: PDF extraction failed: stream decompression exceeded memory limit"}"#,
+    );
+}
+
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn worker_rejects_compression_bomb_within_a_wall_clock_budget() {
@@ -87,7 +115,6 @@ fn worker_rejects_compression_bomb_within_a_wall_clock_budget() {
         .expect("write fixture");
     let output = child.wait_with_output().expect("worker output");
 
-    assert!(!output.status.success());
     assert!(started.elapsed() < Duration::from_secs(10));
-    assert!(output.stdout.len() <= 4096);
+    assert_worker_rejected_compression_bomb(output.status.success(), &output.stdout);
 }

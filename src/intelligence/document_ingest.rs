@@ -41,6 +41,10 @@ const DEFAULT_MAX_PDF_PAGES: usize = 200;
 /// Maximum UTF-8 text bytes emitted by optional PDF ingestion.
 const DEFAULT_MAX_PDF_TEXT_BYTES: usize = 2 * 1024 * 1024;
 
+/// Maximum decompressed bytes per PDF stream (xref, object, or page content) before aborting.
+#[cfg(feature = "pdf")]
+const DEFAULT_MAX_PDF_STREAM_BYTES: usize = 64 * 1024 * 1024;
+
 /// Default chunk size in characters
 pub const DEFAULT_CHUNK_SIZE: usize = 1200;
 
@@ -700,8 +704,11 @@ fn extract_pdf_sections_inner(
     limits: PdfExtractionLimits,
 ) -> Result<Vec<DocumentSection>> {
     validate_pdf_input_bounds(content, limits)?;
-    let mut document = lopdf::Document::load_mem(content)
-        .map_err(|error| EngramError::InvalidInput(format!("PDF parsing failed: {error}")))?;
+    let mut document = lopdf::Document::load_mem_with_options(
+        content,
+        lopdf::LoadOptions::with_max_decompressed_size(DEFAULT_MAX_PDF_STREAM_BYTES),
+    )
+    .map_err(|error| EngramError::InvalidInput(format!("PDF parsing failed: {error}")))?;
     if document.is_encrypted() {
         document.decrypt("").map_err(|error| {
             EngramError::InvalidInput(format!("PDF decryption failed: {error}"))
@@ -724,7 +731,7 @@ fn extract_pdf_sections_inner(
         validate_pdf_page_media_box(&document, *page_id)?;
         let mut page_text = BoundedPdfText::new(limits.max_text_bytes - extracted_text_bytes);
         let extracted_page = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            document.extract_text(&[*page_number])
+            document.extract_text_with_limit(&[*page_number], DEFAULT_MAX_PDF_STREAM_BYTES)
         }))
         .map_err(|_| {
             EngramError::InvalidInput(
@@ -1379,5 +1386,20 @@ trailer\n<< /Root 1 0 R >>\n%%EOF\n";
 
         assert!(matches!(err, EngramError::InvalidInput(_)));
         assert!(err.to_string().contains("malformed page data"));
+    }
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn pdf_compression_bomb_fixture_is_rejected_before_unbounded_inflation() {
+        let pdf = include_bytes!("../../tests/fixtures/pdf/compression-bomb.pdf");
+        let started = Instant::now();
+
+        let err =
+            extract_pdf_sections_in_worker(pdf, DEFAULT_MAX_PDF_PAGES, DEFAULT_MAX_PDF_TEXT_BYTES)
+                .expect_err("compression bomb must be rejected by stream decompression limit");
+
+        assert!(matches!(err, EngramError::InvalidInput(_)));
+        assert!(err.to_string().contains("PDF extraction failed"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 }
