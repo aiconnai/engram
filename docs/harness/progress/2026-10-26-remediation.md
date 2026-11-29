@@ -806,4 +806,5 @@ authorizing `ed25519-dalek 2.1 -> 3.0.0` for `RUSTSEC-2026-0620` + PR + merge in
   cross-platform `pdf_compression_bomb_fixture_is_rejected_before_unbounded_inflation` (`27/27` `document_ingest`), and
   aligned `tests/pdf_worker.rs`. Independent re-review `v3`
   ([`2026-11-29-remediation-2026-10-26-v3-post.md`](../reviews/2026-11-29-remediation-2026-10-26-v3-post.md)) recorded
-  `REVIEW_VERDICT: PASS` with zero issues. Human `H1` receipts, tag signing, and external registries remain pending.
+  `REVIEW_VERDICT: PASS` with zero issues, and full `sensors.sh` at `2026-11-29T17:40:48Z` (`duration_sec=382`,
+  `mode=full`, zero exclusions, on `bd1753aa`) PASSED. Human `H1` receipts, tag signing, and external registries remain pending.

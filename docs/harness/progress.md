@@ -7,9 +7,9 @@
 | Active task | `remediation-2026-10-26` |
 | Active plan | `docs/harness/progress/2026-10-26-remediation.md` |
 | Last review | `2026-11-29 — post-review independente v3 Wave 1 W1-PDF (lopdf 0.47 sem ttf-parser, teto 64 MiB stream) + ed25519-dalek 3.0.0 (RUSTSEC-2026-0620) (subagente read-only com inputs obrigatórios de CODE_REVIEW_POLICY.md, REVIEW_VERDICT PASS): docs/harness/reviews/2026-11-29-remediation-2026-10-26-v3-post.md (cobre 8ddc788a..056b79b4 na branch fix/remove-ttf-parser-pdf). Parecer técnico independente, NÃO substitui receipts humanos H1 pendentes.` |
-| Last sensors | `2026-11-29T17:06:16Z status=pass mode=full duration_sec=442, sem exclusões, em cf57b643 (revalidação full sobre 056b79b4 em andamento).` |
-| Last commit | `056b79b4` |
-| Last live-state check | `2026-11-29 — bash docs/harness/bin/check-live-state.sh --progress docs/harness/progress.md em 056b79b4; doctor PASS. Tag v0.24.1, registries externos e receipts humanos H1 pendentes.` |
+| Last sensors | `2026-11-29T17:40:48Z status=pass mode=full duration_sec=382, sem exclusões, no commit bd1753aa (branch fix/remove-ttf-parser-pdf sobre main 8ddc788a).` |
+| Last commit | `bd1753aa` |
+| Last live-state check | `2026-11-29 — bash docs/harness/bin/check-live-state.sh --progress docs/harness/progress.md após full PASS 382s em bd1753aa; doctor PASS. Tag v0.24.1, registries externos e receipts humanos H1 pendentes.` |
 
 > Resumo vivo, **≤150 linhas** (task H6). Orçamentos, medição e regras de retenção:
 > [`context-budget.md`](./context-budget.md). O texto anterior deste arquivo foi movido
