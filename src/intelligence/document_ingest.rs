@@ -3,7 +3,7 @@
 //! Provides document parsing, chunking, and ingestion into the memory store.
 //! Supported formats:
 //! - Markdown (.md): Uses pulldown-cmark for parsing, extracts sections
-//! - PDF (.pdf): Uses pdf-extract for text extraction by page
+//! - PDF (.pdf): Uses lopdf for bounded page-by-page text extraction
 //!
 //! # Usage
 //!
@@ -628,6 +628,73 @@ fn contain_pdf_parser_unwind<T>(operation: impl FnOnce() -> Result<T>) -> Result
 }
 
 #[cfg(feature = "pdf")]
+fn resolve_pdf_object<'a>(
+    document: &'a lopdf::Document,
+    mut object: &'a lopdf::Object,
+) -> Option<&'a lopdf::Object> {
+    const MAX_REFERENCE_HOPS: usize = 8;
+    for _ in 0..MAX_REFERENCE_HOPS {
+        match object {
+            lopdf::Object::Reference(object_id) => {
+                object = document.get_object(*object_id).ok()?;
+            }
+            resolved => return Some(resolved),
+        }
+    }
+    None
+}
+
+#[cfg(feature = "pdf")]
+fn is_finite_pdf_number(document: &lopdf::Document, object: &lopdf::Object) -> bool {
+    match resolve_pdf_object(document, object) {
+        Some(lopdf::Object::Integer(_)) => true,
+        Some(lopdf::Object::Real(value)) => value.is_finite(),
+        _ => false,
+    }
+}
+
+#[cfg(feature = "pdf")]
+fn validate_pdf_page_media_box(document: &lopdf::Document, page_id: lopdf::ObjectId) -> Result<()> {
+    const MAX_PAGE_TREE_DEPTH: usize = 64;
+    let malformed = || {
+        EngramError::InvalidInput(
+            "PDF extraction failed: parser rejected malformed page data".to_string(),
+        )
+    };
+    let mut visited = HashSet::with_capacity(8);
+    let mut current_id = page_id;
+    for _ in 0..MAX_PAGE_TREE_DEPTH {
+        if !visited.insert(current_id) {
+            return Err(malformed());
+        }
+        let dict = document
+            .get_dictionary(current_id)
+            .map_err(|_| malformed())?;
+        if let Ok(raw_box) = dict.get(b"MediaBox") {
+            let Some(lopdf::Object::Array(items)) = resolve_pdf_object(document, raw_box) else {
+                return Err(malformed());
+            };
+            if items.len() != 4
+                || !items
+                    .iter()
+                    .all(|item| is_finite_pdf_number(document, item))
+            {
+                return Err(malformed());
+            }
+            return Ok(());
+        }
+        let Ok(parent_obj) = dict.get(b"Parent") else {
+            return Err(malformed());
+        };
+        let Ok(parent_id) = parent_obj.as_reference() else {
+            return Err(malformed());
+        };
+        current_id = parent_id;
+    }
+    Err(malformed())
+}
+
+#[cfg(feature = "pdf")]
 fn extract_pdf_sections_inner(
     content: &[u8],
     limits: PdfExtractionLimits,
@@ -653,29 +720,28 @@ fn extract_pdf_sections_inner(
 
     let mut extracted_text_bytes = 0usize;
     let mut sections = Vec::with_capacity(pages.len());
-    for (page_index, page_number) in pages.keys().enumerate() {
+    for (page_index, (page_number, page_id)) in pages.iter().enumerate() {
+        validate_pdf_page_media_box(&document, *page_id)?;
         let mut page_text = BoundedPdfText::new(limits.max_text_bytes - extracted_text_bytes);
-        let extraction_result = {
-            let writer: &mut dyn std::io::Write = &mut page_text;
-            let mut output = pdf_extract::PlainTextOutput::new(writer);
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                pdf_extract::output_doc_page(&document, &mut output, *page_number)
-            }))
-        }
+        let extracted_page = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            document.extract_text(&[*page_number])
+        }))
         .map_err(|_| {
             EngramError::InvalidInput(
                 "PDF extraction failed: parser rejected malformed page data".to_string(),
             )
-        })?;
+        })?
+        .map_err(|error| EngramError::InvalidInput(format!("PDF extraction failed: {error}")))?;
+        {
+            use std::io::Write;
+            let _ = page_text.write_all(extracted_page.as_bytes());
+        }
         if page_text.exceeded {
             return Err(EngramError::InvalidInput(format!(
                 "PDF extracted text exceeds limit: more than {} bytes",
                 limits.max_text_bytes
             )));
         }
-        extraction_result.map_err(|error| {
-            EngramError::InvalidInput(format!("PDF extraction failed: {error}"))
-        })?;
 
         let decoded = page_text.into_string().map_err(|error| {
             EngramError::InvalidInput(format!("PDF extraction produced invalid UTF-8: {error}"))
@@ -1187,7 +1253,7 @@ Second paragraph.
         )
         .unwrap_err();
 
-        // Then: the pre-parser byte guard rejects it before pdf-extract runs.
+        // Then: the pre-parser byte guard rejects it before lopdf runs.
         assert!(matches!(err, EngramError::InvalidInput(_)));
         assert!(err.to_string().contains("PDF too large"));
     }
@@ -1267,5 +1333,51 @@ Second paragraph.
         // Then: extraction stops with a typed text-limit error.
         assert!(matches!(err, EngramError::InvalidInput(_)));
         assert!(err.to_string().contains("PDF extracted text"));
+    }
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn pdf_inherited_mediabox_and_blank_page_preserve_page_numbers() {
+        // Given: a two-page PDF whose /MediaBox lives on the parent /Pages node,
+        // with page 1 blank and page 2 containing visible text.
+        let pdf = b"%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 /MediaBox [0 0 612 792] >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 9 0 R >> >> /Contents 4 0 R >>\nendobj\n\
+4 0 obj\n<< /Length 13 >>\nstream\nBT (   ) Tj ET\nendstream\nendobj\n\
+5 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 9 0 R >> >> /Contents 6 0 R >>\nendobj\n\
+6 0 obj\n<< /Length 44 >>\nstream\nBT /F1 12 Tf 72 720 Td (Inherited box) Tj ET\nendstream\nendobj\n\
+9 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n\
+trailer\n<< /Root 1 0 R >>\n%%EOF\n";
+
+        let sections =
+            extract_pdf_sections_in_worker(pdf, DEFAULT_MAX_PDF_PAGES, DEFAULT_MAX_PDF_TEXT_BYTES)
+                .expect("inherited /MediaBox should extract cleanly");
+
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].page, Some(2));
+        assert_eq!(sections[0].section_path, "Page 2");
+        assert!(sections[0].content.contains("Inherited box"));
+    }
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn pdf_cyclic_parent_without_mediabox_returns_error_without_hanging() {
+        // Given: a malformed PDF whose /Page lacks /MediaBox and forms an upward /Parent cycle (3 -> 7 -> 3).
+        let pdf = b"%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 7 0 R /Resources << /Font << /F1 9 0 R >> >> /Contents 4 0 R >>\nendobj\n\
+4 0 obj\n<< /Length 42 >>\nstream\nBT /F1 12 Tf 72 720 Td (Cyclic page) Tj ET\nendstream\nendobj\n\
+7 0 obj\n<< /Type /Pages /Parent 3 0 R /Kids [3 0 R] /Count 1 >>\nendobj\n\
+9 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n\
+trailer\n<< /Root 1 0 R >>\n%%EOF\n";
+
+        let err =
+            extract_pdf_sections_in_worker(pdf, DEFAULT_MAX_PDF_PAGES, DEFAULT_MAX_PDF_TEXT_BYTES)
+                .expect_err("cyclic /Parent without /MediaBox must be rejected");
+
+        assert!(matches!(err, EngramError::InvalidInput(_)));
+        assert!(err.to_string().contains("malformed page data"));
     }
 }

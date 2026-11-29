@@ -20,6 +20,7 @@ CHECKER = ROOT / "scripts" / "check-security-exceptions.py"
 CONFIG = ROOT / "docs" / "security" / "advisory-exceptions.toml"
 AUDIT = ROOT / ".cargo" / "audit.toml"
 DENY = ROOT / "deny.toml"
+LOCKFILE = ROOT / "Cargo.lock"
 
 SPEC = importlib.util.spec_from_file_location("check_security_exceptions", CHECKER)
 assert SPEC is not None and SPEC.loader is not None
@@ -28,14 +29,23 @@ sys.modules[SPEC.name] = MODULE
 SPEC.loader.exec_module(MODULE)
 
 
-def validate(records, today: date, *, as_of: date | None = None) -> None:
+def validate(
+    records,
+    today: date,
+    *,
+    as_of: date | None = None,
+    lockfile_crates: frozenset[str] | None = None,
+) -> None:
+    kwargs: dict[str, object] = {"as_of": as_of}
+    if lockfile_crates is not None:
+        kwargs["lockfile_crates"] = lockfile_crates
     MODULE.validate_records(
         records,
         MODULE.advisory_ignores(AUDIT),
         MODULE.advisory_ignores(DENY),
         MODULE.cargo_deny_ban_skips(DENY),
         today,
-        as_of=as_of,
+        **kwargs,
     )
 
 
@@ -45,7 +55,54 @@ class HorizonTests(unittest.TestCase):
         self.records = MODULE.parse_config(CONFIG)
 
     def test_repository_records_are_valid_on_the_review_date(self) -> None:
-        validate(self.records, self.review_date, as_of=self.review_date)
+        validate(
+            self.records,
+            self.review_date,
+            as_of=self.review_date,
+            lockfile_crates=MODULE.locked_crates(LOCKFILE),
+        )
+
+    def test_ttf_parser_absent_from_lockfile_and_exceptions(self) -> None:
+        self.assertNotIn("ttf-parser", MODULE.locked_crates(LOCKFILE))
+        self.assertNotIn("pdf-extract", MODULE.locked_crates(LOCKFILE))
+        self.assertNotIn(MODULE.PDF_ADVISORY, {record.advisory for record in self.records})
+
+    def test_reintroduced_ttf_parser_without_governed_record_is_rejected(self) -> None:
+        without_pdf = tuple(r for r in self.records if r.advisory != MODULE.PDF_ADVISORY)
+        with self.assertRaises(MODULE.CheckError) as ctx:
+            validate(
+                without_pdf,
+                self.review_date,
+                as_of=self.review_date,
+                lockfile_crates=frozenset({"ttf-parser"}),
+            )
+        self.assertIn(MODULE.PDF_ADVISORY, str(ctx.exception))
+        self.assertIn("ttf-parser", str(ctx.exception))
+
+    def test_pdf_record_if_present_must_remain_scoped_warning(self) -> None:
+        without_pdf = tuple(r for r in self.records if r.advisory != MODULE.PDF_ADVISORY)
+        bad_pdf = MODULE.ExceptionRecord(
+            advisory=MODULE.PDF_ADVISORY,
+            crate="ttf-parser",
+            versions=("0.25.1",),
+            tools=frozenset({MODULE.AUDIT_WARNING}),
+            dependency_path=("engram-core -> lopdf -> ttf-parser",),
+            feature="default workspace",
+            exposure="test",
+            owner="Ronaldo",
+            expires=self.review_date + timedelta(days=10),
+            remediation="remove ttf-parser",
+            feature_gated=False,
+            default_graph=True,
+        )
+        with self.assertRaises(MODULE.CheckError) as ctx:
+            validate(
+                (*without_pdf, bad_pdf),
+                self.review_date,
+                as_of=self.review_date,
+                lockfile_crates=frozenset({"ttf-parser"}),
+            )
+        self.assertIn(MODULE.PDF_ADVISORY, str(ctx.exception))
 
     def test_every_record_expires_within_ninety_days(self) -> None:
         for record in self.records:
