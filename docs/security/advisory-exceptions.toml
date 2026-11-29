@@ -6,12 +6,12 @@
 # feature-gated warnings out of global ignore lists, and rejects any expiry more
 # than 90 days ahead.
 #
-# Last advisory-db verification: 2026-10-26, commit a78282a (2026-10-26,
-# 1378 advisories). The retained records were checked with `cargo audit` against a
+# Last advisory-db verification: 2026-11-29, commit 3eebb90 (2026-11-28,
+# 1571 advisories). The retained records were checked with `cargo audit` against a
 # freshly fetched database and `cargo tree --all-features -i`, and expire on
 # 2026-12-31 because no semver-compatible dependency update fixes them. A fixable
 # advisory must be resolved through the dependency update task rather than an
-# exception renewal.
+# exception renewal (for example, RUSTSEC-2026-0592 resolved via url 2.5.9).
 #
 # 2026-10-26 supply-chain remediation (no new exceptions): zip 2.4.2 (direct
 # dependency, now 9.0.5) and zip 6.0.0 (build dependency of libduckdb-sys 1.4.4,
@@ -32,10 +32,10 @@
 
 [metadata]
 schema_version = 1
-as_of = 2026-10-26
+as_of = 2026-11-29
 owner = "Ronaldo"
-advisory_db_commit = "a78282a1414d6c28cc228c4eae3570451affb0dc"
-advisory_db_date = 2026-10-26
+advisory_db_commit = "3eebb903ba6c43f60c57dc0e15fa61eef06231d1"
+advisory_db_date = 2026-11-28
 
 [[exceptions]]
 advisory = "RUSTSEC-2024-0436"

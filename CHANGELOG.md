@@ -18,6 +18,7 @@ Prepared patch candidate over `v0.24.0` (`f4be2c401789917c0bb1d27469ac0d992d8d71
 
 ### Security
 
+- **Dependency advisory remediation (`#284`, `RUSTSEC-2026-0592`)** — Updated `url` `2.5.8` → `2.5.9` (`form_urlencoded` `1.2.2` → `1.2.3`) in `Cargo.lock` so `Url::origin()` and `url::quirks::origin()` no longer recurse unboundedly on nested `blob:` URLs.
 - **Workspace-confined context-quality queries (`#282`)** — `detect_conflicts`, `find_near_duplicates`, and `generate_quality_report` now confine candidate pairing and report conflict/duplicate counts strictly to the target `workspace` (preventing cross-workspace tag-overlap or identical-text pairing and cross-workspace report count exposure).
 - **Time-bounded `chrono` maintenance advisory exception (`#281`, `RUSTSEC-2026-0543`)** — Recorded a governed `cargo-deny` exception in `docs/security/advisory-exceptions.toml` and `deny.toml` through `2026-12-31` while upstream `chrono` / `jiff` / `time` migration and `duckdb`/`arrow` transitive paths are evaluated.
 
