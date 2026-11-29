@@ -394,3 +394,22 @@ em `2026-11-29`, autorizou a **Opção A** após a publicação do advisory `RUS
 - **Fora de escopo / pendências preservadas**: assinatura/push da tag `v0.24.1`, criação do GitHub Release
   `v0.24.1`, publicação externa em `crates.io`, PyPI, npm ou Homebrew, remoção de branches/worktrees e
   receipts humanos `H1` permanecem **pendentes** (nunca fabricados).
+
+## Execução da Wave 1 (`W1-PDF`: `lopdf 0.47` sem `ttf-parser`) e `ed25519-dalek 3.0` (`RUSTSEC-2026-0620`) (2026-11-29)
+
+Após o merge do PR `#284` (`8ddc788a`, CI push `46280593398` e dry-runs `46280644893`/`46280647522` verdes),
+o owner selecionou atacar a **Wave 1 (`W1-PDF`)** (`2`, chat, `2026-11-29`) e, após a publicação em tempo
+real do advisory criptográfico `RUSTSEC-2026-0620` (`curve25519-dalek < 5.1.0`), autorizou a **Opção 1**
+(`1`, chat, `2026-11-29`):
+- **Escopo autorizado**: atualizar `lopdf` `0.42.0` → `0.47.0` (`default-features = false`) e remover
+  `pdf-extract` e `ttf-parser` (`0.25.1`, `RUSTSEC-2026-0192`) em `Cargo.toml`/`Cargo.lock` e
+  `src/intelligence/document_ingest.rs` (com teto de descompressão de stream em `64 MiB` e validação
+  limitada de `/MediaBox` direto, indireto e herdado via `/Parent`), aposentar `RUSTSEC-2026-0192` em
+  `docs/security/advisory-exceptions.toml` (`3` → `2` registros) com guarda fail-closed `locked_crates` em
+  `scripts/check-security-exceptions.py`, atualizar `ed25519-dalek` `2.1` → `3.0.0` (`curve25519-dalek`
+  `4.1.3` → `5.1.0`, fechando `RUSTSEC-2026-0620` sem alterar assinaturas RFC 8032 nem `ZeroizeOnDrop`),
+  documentar em [`2026-11-29-w1-pdf-and-ed25519-remediation.md`](canvas/2026-11-29-w1-pdf-and-ed25519-remediation.md),
+  abrir o PR contra `main`, validar todos os checks obrigatórios verdes e fazer merge na `main`.
+- **Fora de escopo / pendências preservadas**: assinatura/push de tags de release, criação de GitHub Release,
+  publicação externa em `crates.io`, PyPI, npm ou Homebrew, remoção de branches/worktrees e receipts humanos
+  `H1` permanecem **pendentes** (nunca fabricados).
