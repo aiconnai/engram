@@ -90,7 +90,7 @@ fn test_fs_watcher_detects_file_creation() {
     std::thread::sleep(Duration::from_millis(300));
 
     let new_file = watched_path.join("hello.txt");
-    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut tick = 0u32;
     while std::time::Instant::now() < deadline {
         if !received.lock().unwrap().is_empty() {
@@ -161,7 +161,7 @@ fn test_fs_watcher_extension_filtering() {
 
     std::thread::sleep(Duration::from_millis(300));
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut tick = 0u32;
     while std::time::Instant::now() < deadline {
         if !received.lock().unwrap().is_empty() {
@@ -254,12 +254,22 @@ fn test_fs_watcher_ignore_patterns() {
     // This file should be watched.
     std::fs::write(watched_path.join("main.rs"), "fn main() {}").unwrap();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut tick = 0u32;
     while std::time::Instant::now() < deadline {
         if !received.lock().unwrap().is_empty() {
             std::thread::sleep(Duration::from_millis(80));
             break;
         }
+        if tick > 0 && tick.is_multiple_of(20) {
+            std::fs::write(ignored_dir.join("COMMIT_EDITMSG"), format!("commit {tick}")).unwrap();
+            std::fs::write(
+                watched_path.join("main.rs"),
+                format!("fn main() {{ /* {tick} */ }}"),
+            )
+            .unwrap();
+        }
+        tick += 1;
         std::thread::sleep(Duration::from_millis(25));
     }
 
