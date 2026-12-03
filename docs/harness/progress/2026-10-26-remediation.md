@@ -858,3 +858,12 @@ spend) to deliver Etapa A and Etapa B in focused PRs before cutting `v0.24.1`:
   - Documented in [`2026-12-03-adr-06-bidirectional-sync-and-mcp-contracts.md`](../../adr/2026-12-03-adr-06-bidirectional-sync-and-mcp-contracts.md),
     [`2026-12-03-etapa-a-observable-contracts.md`](../canvas/2026-12-03-etapa-a-observable-contracts.md), `docs/AI_GUIDE.md`,
     and `CHANGELOG.md`.
+  - Post-review hardening (`b3682c80`..`36a1cacc`): restricted `SyncWorker::stop()` final `Push` to `dirty.has_pending()` with
+    `oneshot` completion wait, hardened `.engram-sync-baseline` with `O_NOFOLLOW | O_CLOEXEC`, `4 KiB` read cap, and `0600` +
+    symlink regression tests (`101/101` `sync::` PASS), added `engram-watcher` `resolve_effective_api_key` and `> 1 MiB`
+    response cap tests (`14/14` bin + `2/2` E2E PASS), and centralized `src/http_client.rs` loopback-safe `reqwest` client
+    construction + `MEDIA_ENV_LOCK`.
+  - Full `sensors.sh` at `2026-12-03T22:27:47Z` (`duration_sec=417`, `mode=full`, zero exclusions, on `36a1cacc`) PASSED, and
+    independent post-review ([`2026-12-03-remediation-2026-10-26-post.md`](../reviews/2026-12-03-remediation-2026-10-26-post.md))
+    recorded `REVIEW_VERDICT: PASS` across `d3f5a6be..36a1cacc`. Merge into `main`, tag signing (`v0.24.1`), GitHub Release,
+    external registries, and human `H1` receipts remain pending separate human decisions.
