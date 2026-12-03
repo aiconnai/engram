@@ -101,7 +101,7 @@ impl OpenAIEmbedder {
     /// Create a new OpenAI embedder with default settings
     pub fn new(api_key: String) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: crate::http_client::loopback_safe_client(),
             api_key,
             base_url: "https://api.openai.com/v1".to_string(),
             model: "text-embedding-3-small".to_string(),
@@ -124,7 +124,7 @@ impl OpenAIEmbedder {
         dimensions: Option<usize>,
     ) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: crate::http_client::loopback_safe_client(),
             api_key,
             base_url: base_url.unwrap_or_else(|| "https://api.openai.com/v1".to_string()),
             model: model.unwrap_or_else(|| "text-embedding-3-small".to_string()),
@@ -136,7 +136,7 @@ impl OpenAIEmbedder {
     /// Legacy constructor for backwards compatibility
     pub fn with_model(api_key: String, model: String, dimensions: usize) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: crate::http_client::loopback_safe_client(),
             api_key,
             base_url: "https://api.openai.com/v1".to_string(),
             model,

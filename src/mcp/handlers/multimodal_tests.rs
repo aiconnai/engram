@@ -161,10 +161,9 @@ fn test_validate_media_path_rejects_dotdot() {
 
 #[test]
 fn test_validate_media_path_rejects_traversal_with_base_dir() {
-    // Set a base dir and verify that a traversal path is rejected
-    std::env::set_var("ENGRAM_MEDIA_BASE_DIR", "/tmp");
-    let result = super::validate_media_path("../../../etc/passwd");
-    std::env::remove_var("ENGRAM_MEDIA_BASE_DIR");
+    let result = with_media_base_dir_str(Some("/tmp"), || {
+        super::validate_media_path("../../../etc/passwd")
+    });
     assert!(
         result.is_err(),
         "path traversal outside base dir must be rejected"
@@ -173,10 +172,7 @@ fn test_validate_media_path_rejects_traversal_with_base_dir() {
 
 #[test]
 fn test_validate_media_path_accepts_valid_path_no_base() {
-    std::env::remove_var("ENGRAM_MEDIA_BASE_DIR");
-    // A nonexistent path should fail at canonicalize, which is expected.
-    // A valid existing path should pass.
-    let result = super::validate_media_path("/tmp");
+    let result = with_media_base_dir_str(None, || super::validate_media_path("/tmp"));
     assert!(
         result.is_ok(),
         "existing path without base dir must be accepted: {:?}",
@@ -241,11 +237,8 @@ fn test_search_by_image_tool_is_registered() {
     );
 }
 
-/// Serializes the tests below that change `ENGRAM_MEDIA_BASE_DIR`.
-static MEDIA_BASE_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 fn with_media_base_dir_str<T>(base: Option<&str>, body: impl FnOnce() -> T) -> T {
-    let _guard = MEDIA_BASE_DIR_LOCK
+    let _guard = crate::mcp::permission::MEDIA_ENV_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let previous = std::env::var_os("ENGRAM_MEDIA_BASE_DIR");
