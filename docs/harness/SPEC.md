@@ -429,3 +429,13 @@ Após o merge do PR `#285` (`5f9d2d53`, `9/9` workflows push na `main` verdes), 
 - **Fora de escopo / pendências preservadas**: Wave 3 (`W3A`/`W3B`/`W3C` `chrono -> jiff`), assinatura/push de
   tags de release, criação de GitHub Release, publicação externa em `crates.io`, PyPI, npm ou Homebrew,
   remoção de branches/worktrees e receipts humanos `H1` permanecem **pendentes** (nunca fabricados).
+
+## Execução da Etapa B (`V-06`..`V-10`: `StorageLock` pré-abertura, supervisor de ciclo de vida, garantias de HNSW e isolamento do `engram-pdf-worker`) (2026-12-03)
+
+Após seleção da **Opção 1** pelo owner (`2026-12-03`, execução das Etapas A e B antes do corte da `v0.24.1` via PRs separados contra `main`):
+- **Escopo autorizado da Etapa B**:
+  - `V-06` (`I-01` / `I-08`): adquirir `StorageLock` sobre o diretório pai canônico (`0700` para diretórios criados, `0600` + `O_NOFOLLOW | O_CLOEXEC` para `.lock`) **antes** de `Storage::open` em `engram-server` e nos fluxos mutantes/contínuos do `engram-cli`, preservando comandos read-only livres de contenção;
+  - `V-07`: supervisionar threads/runtimes de background e coordenar o encerramento gracioso do listener HTTP (`serve_http_with_shutdown`) quando `stdio` encerra por `EOF` em `TransportMode::Both` (incluindo execução supervisionada de `dream-phase` sem `tokio::spawn` fora de runtime e retenção de `StorageLock` caso algum writer local exceda o deadline de drain);
+  - `V-08`, `V-09`, `V-10`: fechar a janela `persist -> observer -> checkpoint` com barreira de quiescência e backfill leve de IDs vivos em `warmup_hnsw_for_model`, tornar observáveis falhas de leitura/escrita de checkpoints (`checkpoint_hnsw_logged`), e isolar índices HNSW por `(model, dimensions, metric)`;
+  - endurecer `engram-pdf-worker` com `env_clear()` (`LLVM_PROFILE_FILE=/dev/null`) e semáforo de concorrência (`MAX_CONCURRENT_PDF_WORKERS = 4`), mantendo `SCHEMA_VERSION = 49` inalterado, documentar em [`2026-12-03-etapa-b-runtime-lifecycle.md`](canvas/2026-12-03-etapa-b-runtime-lifecycle.md) e abrir PR contra `main` após `sensors.sh` e review independente `PASS`.
+- **Fora de escopo / pendências preservadas**: merge dos novos PRs na `main`, assinatura/push da tag `v0.24.1`, criação de GitHub Release, publicação externa em `crates.io`, PyPI, npm ou Homebrew, remoção de branches/worktrees e receipts humanos `H1` permanecem **pendentes** (nunca fabricados).

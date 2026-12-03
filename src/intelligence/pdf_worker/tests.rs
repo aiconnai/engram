@@ -178,4 +178,50 @@ mod crash_and_cleanup {
         let alive = unsafe { libc::kill(pid, 0) } == 0;
         assert!(!alive, "worker {pid} survived the supervisor");
     }
+
+    #[test]
+    fn build_worker_command_clears_parent_secrets_and_sets_llvm_profile_sink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let probe_worker = dir.path().join("probe-worker.sh");
+        std::fs::write(&probe_worker, b"#!/bin/sh\n/usr/bin/env\n").unwrap();
+        std::fs::set_permissions(&probe_worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        std::env::set_var("ENGRAM_TEST_PARENT_SECRET_PROBE", "super-secret-value");
+        let mut cmd = build_worker_command(&probe_worker, 10, 4096);
+        let output = cmd.output().expect("spawn probe worker");
+        std::env::remove_var("ENGRAM_TEST_PARENT_SECRET_PROBE");
+
+        assert!(output.status.success());
+        let child_env = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !child_env.contains("ENGRAM_TEST_PARENT_SECRET_PROBE"),
+            "parent secret env leaked to PDF worker: {child_env}"
+        );
+        assert!(
+            !child_env.contains("super-secret-value"),
+            "parent secret value leaked to PDF worker: {child_env}"
+        );
+        assert!(
+            child_env.contains("LLVM_PROFILE_FILE=/dev/null"),
+            "expected LLVM_PROFILE_FILE=/dev/null in child env, got: {child_env}"
+        );
+    }
+
+    #[test]
+    fn pdf_worker_semaphore_enforces_concurrency_cap_and_releases_on_drop() {
+        let sem = PdfWorkerSemaphore::new();
+        let p1 = sem.acquire(2, Duration::from_millis(50)).expect("slot 1");
+        let p2 = sem.acquire(2, Duration::from_millis(50)).expect("slot 2");
+        assert!(
+            sem.acquire(2, Duration::from_millis(40)).is_none(),
+            "3rd concurrent worker must time out when cap=2 is saturated"
+        );
+        drop(p1);
+        let p3 = sem
+            .acquire(2, Duration::from_millis(50))
+            .expect("slot freed on drop");
+        drop((p2, p3));
+    }
 }

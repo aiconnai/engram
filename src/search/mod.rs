@@ -145,123 +145,325 @@ impl Default for SearchConfig {
 
 /// Warm up and populate an HNSW index from SQLite checkpoints and stored embedding BLOBs.
 ///
-/// If a valid HNSW checkpoint exists for the model/dimension, it is restored in $O(1)$ time,
-/// and only embeddings created or updated *after* the checkpoint timestamp are incrementally ingested.
-/// Otherwise, all valid embeddings in the database are replayed into the index.
+/// If a valid HNSW checkpoint exists for the `"default"` model/dimension/metric, it is restored in
+/// $O(1)$ time, incremental updates are applied, and any live SQLite vector missing from the
+/// checkpoint (for example committed prior to in-memory observer execution) is backfilled.
+/// Otherwise, all valid embeddings matching the index dimension are replayed into the index.
+///
+/// Prefer [`warmup_hnsw_for_model`] in multi-model runtimes so checkpoints and vector replay are
+/// strictly scoped to `(model, dimensions, metric)`.
 ///
 /// Returns the number of vectors in the warmed up index.
 pub fn warmup_hnsw_from_db(
     conn: &rusqlite::Connection,
     hnsw: &mut HnswIndex<i64>,
 ) -> crate::error::Result<usize> {
-    replay_hnsw_from_db(conn, hnsw)?;
+    replay_hnsw_internal(conn, hnsw, "default", None)?;
     // A restored checkpoint can predate deletes, expiries, supersedes and
     // content rewrites: drop everything the database no longer considers live.
     hnsw_sync::reconcile_hnsw_with_db(conn, hnsw)?;
     Ok(hnsw.len())
 }
 
-fn replay_hnsw_from_db(
+/// Model-scoped HNSW warmup enforcing `(model, dimensions, metric)` vector-space identity (V-10)
+/// and live-ID gap recovery for pre-checkpoint commits without observer mirroring (V-08).
+pub fn warmup_hnsw_for_model(
     conn: &rusqlite::Connection,
     hnsw: &mut HnswIndex<i64>,
+    model: &str,
+) -> crate::error::Result<usize> {
+    replay_hnsw_internal(conn, hnsw, model, Some(model))?;
+    hnsw_sync::reconcile_hnsw_for_model(conn, hnsw, model)?;
+    Ok(hnsw.len())
+}
+
+fn vector_metric_str(metric: VectorMetric) -> &'static str {
+    match metric {
+        VectorMetric::Cosine => "cosine",
+        VectorMetric::DotProduct => "dot_product",
+        VectorMetric::Euclidean => "euclidean",
+    }
+}
+
+fn decode_embedding_blob(bytes: &[u8], expected_dim: usize) -> Option<Vec<f32>> {
+    if bytes.len() != expected_dim.checked_mul(4)? {
+        return None;
+    }
+    let mut vector = Vec::with_capacity(expected_dim);
+    for chunk in bytes.chunks_exact(4) {
+        let arr: [u8; 4] = chunk.try_into().ok()?;
+        vector.push(f32::from_le_bytes(arr));
+    }
+    (vector.len() == expected_dim).then_some(vector)
+}
+
+fn replay_hnsw_internal(
+    conn: &rusqlite::Connection,
+    hnsw: &mut HnswIndex<i64>,
+    checkpoint_model: &str,
+    embedding_model_filter: Option<&str>,
 ) -> crate::error::Result<usize> {
     let dim = hnsw.config().dim;
-    let model = "default";
+    let expected_metric = hnsw.config().metric;
+    let expected_metric_str = vector_metric_str(expected_metric);
 
-    // 1. Try restoring from latest checkpoint
-    if let Ok(Some(ckpt)) = crate::storage::queries::get_latest_hnsw_checkpoint(conn, model, dim) {
-        if let Ok(loaded_index) = HnswIndex::load_from_bytes(&ckpt.checkpoint_blob) {
-            if loaded_index.config().dim == dim {
-                *hnsw = loaded_index;
-                let checkpoint_time = ckpt.created_at;
+    // Clear caller-supplied index before full replay or mismatched checkpoint fallback so stale
+    // in-memory entries from a previous configuration never survive.
+    *hnsw = HnswIndex::new(hnsw.config().clone());
 
-                // Incremental catch-up for embeddings newer than checkpoint
-                let mut stmt = conn.prepare(
-                    "SELECT e.memory_id, e.embedding, e.dimensions
-                     FROM embeddings e
-                     INNER JOIN memories m ON e.memory_id = m.id
-                     WHERE m.valid_to IS NULL AND m.has_embedding = 1
-                       AND (e.created_at > ?1 OR m.updated_at > ?1)",
-                )?;
+    // 1. Try restoring from latest checkpoint matching (checkpoint_model, dim, metric)
+    match crate::storage::queries::get_latest_hnsw_checkpoint(conn, checkpoint_model, dim) {
+        Ok(Some(ckpt)) => {
+            if ckpt.metric != expected_metric_str {
+                tracing::warn!(
+                    model = %checkpoint_model,
+                    checkpoint_metric = %ckpt.metric,
+                    expected_metric = %expected_metric_str,
+                    "Ignoring HNSW checkpoint due to distance metric mismatch; rebuilding from SQLite"
+                );
+            } else {
+                match HnswIndex::load_from_bytes(&ckpt.checkpoint_blob) {
+                    Ok(loaded_index)
+                        if loaded_index.config().dim == dim
+                            && loaded_index.config().metric == expected_metric =>
+                    {
+                        *hnsw = loaded_index;
+                        let checkpoint_time = ckpt.created_at;
 
-                let mut count = 0;
-                let mut rows = stmt.query([&checkpoint_time])?;
+                        // 1a. Timestamp catch-up for embeddings created or updated at/after checkpoint
+                        let catchup_count = catch_up_since_checkpoint(
+                            conn,
+                            hnsw,
+                            dim,
+                            &checkpoint_time,
+                            embedding_model_filter,
+                        )?;
 
-                while let Some(row) = rows.next()? {
-                    let memory_id: i64 = row.get(0)?;
-                    let bytes: Vec<u8> = row.get(1)?;
-                    let dimensions: usize = row.get(2)?;
+                        // 1b. Close V-08 commit->observer->checkpoint window: scan lightweight live IDs
+                        // (without reading BLOBs) and backfill any committed vector absent from `hnsw`.
+                        let backfilled =
+                            backfill_missing_live_vectors(conn, hnsw, dim, embedding_model_filter)?;
 
-                    if dimensions != dim || bytes.len() != dimensions * 4 {
-                        continue;
+                        tracing::debug!(
+                            model = %checkpoint_model,
+                            vectors = hnsw.len(),
+                            catchup_count,
+                            backfilled,
+                            "HNSW checkpoint restored and reconciled against SQLite"
+                        );
+                        return Ok(hnsw.len());
                     }
-
-                    let mut vector = Vec::with_capacity(dimensions);
-                    for chunk in bytes.chunks_exact(4) {
-                        let arr: [u8; 4] = match chunk.try_into() {
-                            Ok(a) => a,
-                            Err(_) => break,
-                        };
-                        vector.push(f32::from_le_bytes(arr));
+                    Ok(loaded_index) => {
+                        tracing::warn!(
+                            model = %checkpoint_model,
+                            loaded_dim = loaded_index.config().dim,
+                            expected_dim = dim,
+                            "Ignoring HNSW checkpoint due to serialized config mismatch; rebuilding from SQLite"
+                        );
                     }
+                    Err(e) => {
+                        tracing::warn!(
+                            model = %checkpoint_model,
+                            error = %crate::observability::redact::redacted(&e),
+                            "Corrupt or incompatible HNSW checkpoint BLOB; rebuilding from SQLite"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(
+                model = %checkpoint_model,
+                error = %crate::observability::redact::redacted(&e),
+                "Failed to read HNSW checkpoint table; rebuilding from SQLite"
+            );
+        }
+    }
 
-                    if vector.len() == dimensions {
+    // 2. Full replay fallback from canonical SQLite embeddings
+    full_replay_from_sqlite(conn, hnsw, dim, embedding_model_filter)
+}
+
+fn catch_up_since_checkpoint(
+    conn: &rusqlite::Connection,
+    hnsw: &mut HnswIndex<i64>,
+    dim: usize,
+    checkpoint_time: &str,
+    embedding_model_filter: Option<&str>,
+) -> crate::error::Result<usize> {
+    let mut count = 0;
+    match embedding_model_filter {
+        Some(model) => {
+            let mut stmt = conn.prepare(
+                "SELECT e.memory_id, e.embedding, e.dimensions
+                 FROM embeddings e
+                 INNER JOIN memories m ON e.memory_id = m.id
+                 WHERE m.valid_to IS NULL AND m.has_embedding = 1
+                   AND e.model = ?1 AND e.dimensions = ?2
+                   AND (e.created_at >= ?3 OR m.updated_at >= ?3)",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![model, dim as i64, checkpoint_time])?;
+            while let Some(row) = rows.next()? {
+                let memory_id: i64 = row.get(0)?;
+                let bytes: Vec<u8> = row.get(1)?;
+                let dimensions: usize = row.get(2)?;
+                if dimensions == dim {
+                    if let Some(vector) = decode_embedding_blob(&bytes, dim) {
                         hnsw.insert(memory_id, &vector);
                         count += 1;
                     }
                 }
+            }
+        }
+        None => {
+            let mut stmt = conn.prepare(
+                "SELECT e.memory_id, e.embedding, e.dimensions
+                 FROM embeddings e
+                 INNER JOIN memories m ON e.memory_id = m.id
+                 WHERE m.valid_to IS NULL AND m.has_embedding = 1
+                   AND e.dimensions = ?1
+                   AND (e.created_at >= ?2 OR m.updated_at >= ?2)",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![dim as i64, checkpoint_time])?;
+            while let Some(row) = rows.next()? {
+                let memory_id: i64 = row.get(0)?;
+                let bytes: Vec<u8> = row.get(1)?;
+                let dimensions: usize = row.get(2)?;
+                if dimensions == dim {
+                    if let Some(vector) = decode_embedding_blob(&bytes, dim) {
+                        hnsw.insert(memory_id, &vector);
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(count)
+}
 
-                tracing::debug!(
-                    "HNSW checkpoint restored ({} vectors); caught up {} incremental updates",
-                    hnsw.len(),
-                    count
-                );
-
-                return Ok(hnsw.len());
+fn backfill_missing_live_vectors(
+    conn: &rusqlite::Connection,
+    hnsw: &mut HnswIndex<i64>,
+    dim: usize,
+    embedding_model_filter: Option<&str>,
+) -> crate::error::Result<usize> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut missing_ids = Vec::new();
+    match embedding_model_filter {
+        Some(model) => {
+            let mut stmt = conn.prepare(
+                "SELECT e.memory_id
+                 FROM embeddings e
+                 INNER JOIN memories m ON e.memory_id = m.id
+                 WHERE m.valid_to IS NULL AND m.has_embedding = 1
+                   AND (m.expires_at IS NULL OR m.expires_at > ?1)
+                   AND e.model = ?2 AND e.dimensions = ?3",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![now, model, dim as i64])?;
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                if !hnsw.contains(&id) {
+                    missing_ids.push(id);
+                }
+            }
+        }
+        None => {
+            let mut stmt = conn.prepare(
+                "SELECT e.memory_id
+                 FROM embeddings e
+                 INNER JOIN memories m ON e.memory_id = m.id
+                 WHERE m.valid_to IS NULL AND m.has_embedding = 1
+                   AND (m.expires_at IS NULL OR m.expires_at > ?1)
+                   AND e.dimensions = ?2",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![now, dim as i64])?;
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                if !hnsw.contains(&id) {
+                    missing_ids.push(id);
+                }
             }
         }
     }
 
-    // 2. Full replay fallback when no checkpoint exists or dimensions mismatch
-    let mut stmt = conn.prepare(
-        "SELECT e.memory_id, e.embedding, e.dimensions
-         FROM embeddings e
-         INNER JOIN memories m ON e.memory_id = m.id
-         WHERE m.valid_to IS NULL AND m.has_embedding = 1",
-    )?;
-
-    let mut count = 0;
-    let mut rows = stmt.query([])?;
-
-    while let Some(row) = rows.next()? {
-        let memory_id: i64 = row.get(0)?;
-        let bytes: Vec<u8> = row.get(1)?;
-        let dimensions: usize = row.get(2)?;
-
-        if dimensions != hnsw.config().dim {
-            continue;
-        }
-
-        let expected_bytes = dimensions * 4;
-        if bytes.len() != expected_bytes {
-            continue;
-        }
-
-        let mut vector = Vec::with_capacity(dimensions);
-        for chunk in bytes.chunks_exact(4) {
-            let arr: [u8; 4] = match chunk.try_into() {
-                Ok(a) => a,
-                Err(_) => break,
-            };
-            vector.push(f32::from_le_bytes(arr));
-        }
-
-        if vector.len() == dimensions {
-            hnsw.insert(memory_id, &vector);
-            count += 1;
-        }
+    if missing_ids.is_empty() {
+        return Ok(0);
     }
 
+    let mut backfilled = 0;
+    let mut fetch_stmt =
+        conn.prepare("SELECT embedding, dimensions FROM embeddings WHERE memory_id = ?1")?;
+    for id in missing_ids {
+        let maybe_blob: Option<(Vec<u8>, usize)> = fetch_stmt
+            .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .ok();
+        if let Some((bytes, dimensions)) = maybe_blob {
+            if dimensions == dim {
+                if let Some(vector) = decode_embedding_blob(&bytes, dim) {
+                    hnsw.insert(id, &vector);
+                    backfilled += 1;
+                }
+            }
+        }
+    }
+    Ok(backfilled)
+}
+
+fn full_replay_from_sqlite(
+    conn: &rusqlite::Connection,
+    hnsw: &mut HnswIndex<i64>,
+    dim: usize,
+    embedding_model_filter: Option<&str>,
+) -> crate::error::Result<usize> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut count = 0;
+    match embedding_model_filter {
+        Some(model) => {
+            let mut stmt = conn.prepare(
+                "SELECT e.memory_id, e.embedding, e.dimensions
+                 FROM embeddings e
+                 INNER JOIN memories m ON e.memory_id = m.id
+                 WHERE m.valid_to IS NULL AND m.has_embedding = 1
+                   AND (m.expires_at IS NULL OR m.expires_at > ?1)
+                   AND e.model = ?2 AND e.dimensions = ?3",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![now, model, dim as i64])?;
+            while let Some(row) = rows.next()? {
+                let memory_id: i64 = row.get(0)?;
+                let bytes: Vec<u8> = row.get(1)?;
+                let dimensions: usize = row.get(2)?;
+                if dimensions == dim {
+                    if let Some(vector) = decode_embedding_blob(&bytes, dim) {
+                        hnsw.insert(memory_id, &vector);
+                        count += 1;
+                    }
+                }
+            }
+        }
+        None => {
+            let mut stmt = conn.prepare(
+                "SELECT e.memory_id, e.embedding, e.dimensions
+                 FROM embeddings e
+                 INNER JOIN memories m ON e.memory_id = m.id
+                 WHERE m.valid_to IS NULL AND m.has_embedding = 1
+                   AND (m.expires_at IS NULL OR m.expires_at > ?1)
+                   AND e.dimensions = ?2",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![now, dim as i64])?;
+            while let Some(row) = rows.next()? {
+                let memory_id: i64 = row.get(0)?;
+                let bytes: Vec<u8> = row.get(1)?;
+                let dimensions: usize = row.get(2)?;
+                if dimensions == dim {
+                    if let Some(vector) = decode_embedding_blob(&bytes, dim) {
+                        hnsw.insert(memory_id, &vector);
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
     Ok(count)
 }
 
@@ -272,11 +474,7 @@ pub fn checkpoint_hnsw_to_db(
     model: &str,
 ) -> crate::error::Result<i64> {
     let blob = hnsw.save_to_bytes()?;
-    let metric_str = match hnsw.config().metric {
-        VectorMetric::Cosine => "cosine",
-        VectorMetric::DotProduct => "dot_product",
-        VectorMetric::Euclidean => "euclidean",
-    };
+    let metric_str = vector_metric_str(hnsw.config().metric);
     let checkpoint_id = crate::storage::queries::save_hnsw_checkpoint(
         conn,
         model,
@@ -285,8 +483,41 @@ pub fn checkpoint_hnsw_to_db(
         hnsw.len(),
         &blob,
     )?;
-    let _ = crate::storage::queries::prune_old_hnsw_checkpoints(conn, model, hnsw.config().dim, 2);
+    if let Err(e) =
+        crate::storage::queries::prune_old_hnsw_checkpoints(conn, model, hnsw.config().dim, 2)
+    {
+        tracing::warn!(
+            model = %model,
+            error = %crate::observability::redact::redacted(&e),
+            "Failed to prune old HNSW checkpoints"
+        );
+    }
     Ok(checkpoint_id)
+}
+
+/// Persist an HNSW checkpoint under the `storage -> hnsw_index` lock order and
+/// emit structured error logs on failure instead of silently discarding errors (V-09).
+pub fn checkpoint_hnsw_logged(
+    storage: &crate::storage::Storage,
+    hnsw: &parking_lot::RwLock<HnswIndex<i64>>,
+    model: &str,
+) -> crate::error::Result<Option<i64>> {
+    let result = storage.with_connection(|conn| {
+        let index = hnsw.read();
+        if index.is_empty() {
+            return Ok(None);
+        }
+        checkpoint_hnsw_to_db(conn, &index, model).map(Some)
+    });
+
+    if let Err(ref e) = result {
+        tracing::error!(
+            model = %model,
+            error = %crate::observability::redact::redacted(e),
+            "Failed to persist HNSW checkpoint to SQLite"
+        );
+    }
+    result
 }
 
 #[cfg(test)]

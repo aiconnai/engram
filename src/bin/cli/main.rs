@@ -43,7 +43,17 @@ fn main() -> Result<()> {
         return model::handle_model_action(action);
     }
 
-    let storage = open_storage(&cli.db_path)?;
+    let expanded_db_path = shellexpand::tilde(&cli.db_path).into_owned();
+    let _storage_lock = if command_requires_exclusive_storage_lock(&cli.command) {
+        Some(engram::storage::StorageLock::acquire(
+            &expanded_db_path,
+            "engram-cli",
+        )?)
+    } else {
+        None
+    };
+
+    let storage = open_storage(&expanded_db_path)?;
 
     match cli.command {
         Commands::Create {
@@ -139,4 +149,35 @@ fn open_storage(db_path: &str) -> Result<Storage> {
     };
 
     Storage::open(config)
+}
+
+fn command_requires_exclusive_storage_lock(command: &Commands) -> bool {
+    match command {
+        Commands::Maintenance { action } => match action {
+            maintenance::MaintenanceAction::Status { .. } => false,
+            maintenance::MaintenanceAction::Compact { apply, .. } => *apply,
+            maintenance::MaintenanceAction::Rebuild { apply, .. } => *apply,
+            maintenance::MaintenanceAction::QueueHygiene { apply, dry_run, .. } => {
+                *apply && !*dry_run
+            }
+        },
+        Commands::Import { action } => match action {
+            portability::ImportAction::Markdown {
+                confirm, dry_run, ..
+            } => !portability::resolve_effective_dry_run(*confirm, *dry_run),
+        },
+        #[cfg(feature = "snapshot")]
+        Commands::Snapshot { action } => match action {
+            snapshot::SnapshotAction::Load { strategy, .. } => {
+                let normalized = strategy.trim();
+                !normalized.eq_ignore_ascii_case("dry_run")
+                    && !normalized.eq_ignore_ascii_case("dry-run")
+            }
+            snapshot::SnapshotAction::Create { .. } | snapshot::SnapshotAction::Inspect { .. } => {
+                false
+            }
+        },
+        Commands::Mine { watch, .. } => *watch,
+        _ => false,
+    }
 }

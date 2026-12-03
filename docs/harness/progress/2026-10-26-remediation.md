@@ -833,3 +833,18 @@ Following PR `#285` merge (`5f9d2d53`), owner selected **Wave 2 (`W2-ONNX`)** (`
   ([`2026-11-29-remediation-2026-10-26-v4-post.md`](../reviews/2026-11-29-remediation-2026-10-26-v4-post.md)) recorded
   `REVIEW_VERDICT: PASS` with zero findings. Authorized next: push PR `#286` and merge into `main` once CI is green;
   Wave 3 (`chrono -> jiff`), tag signing, GitHub Release, external registries, and human `H1` receipts remain pending.
+
+### Etapa B Runtime Lifecycle, `StorageLock`, HNSW Recovery & PDF Worker Hardening (`2026-12-03`)
+
+Following the code-grounded `v1.0` architectural review of `d3f5a6be`, owner authorized **Option 1** (`1`, chat, `2026-12-03`:
+execute Etapa A and Etapa B in separate PRs against `main` with `sensors.sh` + independent read-only review `PASS`):
+- Implemented `V-06` (`StorageLock` on canonicalized parent path with `0700` missing dirs and `0600` `O_NOFOLLOW | O_CLOEXEC`
+  acquired **before** `Storage::open` in `engram-server` and mutating/watch `engram-cli` commands while keeping read-only CLI
+  commands unlocked), `V-07` (`BackgroundSupervisor` + `serve_http_with_shutdown` coordinating `TransportMode::Both` `stdio`
+  EOF and daemon shutdown, supervised `dream-phase` without bare `tokio::spawn` panics, and `StorageLock` retention via
+  `std::mem::forget` if a local writer exceeds the `5s` drain deadline), `V-08`..`V-10` (`HnswMutationGate`, `warmup_hnsw_for_model`
+  with `(model, dimensions, metric)` identity and lightweight missing-live-ID backfill, and `checkpoint_hnsw_logged`), and
+  `engram-pdf-worker` `env_clear()` (`LLVM_PROFILE_FILE=/dev/null`) + `MAX_CONCURRENT_PDF_WORKERS = 4`
+  ([`2026-12-03-etapa-b-runtime-lifecycle.md`](../canvas/2026-12-03-etapa-b-runtime-lifecycle.md)).
+- Merge into `main`, tag signing (`v0.24.1`), GitHub Release, external registries, branch/worktree deletion, and human `H1`
+  receipts remain pending separate human decisions.
