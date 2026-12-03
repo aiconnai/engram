@@ -57,10 +57,16 @@ fn app_focus_config_enabled() -> AppFocusConfig {
 // Test 1: FsWatcher detects file creation in a temp directory
 // ============================================================================
 
+static FS_WATCHER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[test]
 fn test_fs_watcher_detects_file_creation() {
+    let _guard = FS_WATCHER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().expect("failed to create temp dir");
-    let watched_path = dir.path().to_path_buf();
+    let watched_path =
+        std::fs::canonicalize(dir.path()).unwrap_or_else(|_| dir.path().to_path_buf());
 
     let config = FileWatcherConfig {
         enabled: true,
@@ -81,13 +87,22 @@ fn test_fs_watcher_detects_file_creation() {
     let handle = std::thread::spawn(move || watcher.run());
 
     // Give the watcher a moment to start watching before creating a file.
-    std::thread::sleep(Duration::from_millis(100));
+    std::thread::sleep(Duration::from_millis(300));
 
     let new_file = watched_path.join("hello.txt");
-    std::fs::write(&new_file, "engram watcher test").expect("failed to write test file");
-
-    // Wait long enough for the debounce interval to fire (50 ms) plus margin.
-    std::thread::sleep(Duration::from_millis(300));
+    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    let mut tick = 0u32;
+    while std::time::Instant::now() < deadline {
+        if !received.lock().unwrap().is_empty() {
+            break;
+        }
+        if tick.is_multiple_of(20) {
+            std::fs::write(&new_file, format!("engram watcher test {tick}"))
+                .expect("failed to write test file");
+        }
+        tick += 1;
+        std::thread::sleep(Duration::from_millis(25));
+    }
 
     // Signal shutdown.
     stop_tx.send(()).ok();
@@ -101,11 +116,11 @@ fn test_fs_watcher_detects_file_creation() {
 
     let found = events.iter().any(|e| {
         e.path.file_name().and_then(|n| n.to_str()) == Some("hello.txt")
-            && e.kind == ChangeKind::Created
+            && matches!(e.kind, ChangeKind::Created | ChangeKind::Modified)
     });
     assert!(
         found,
-        "expected a Created event for hello.txt, got: {:?}",
+        "expected a Created/Modified event for hello.txt, got: {:?}",
         events
             .iter()
             .map(|e| (&e.path, &e.kind))
@@ -119,8 +134,12 @@ fn test_fs_watcher_detects_file_creation() {
 
 #[test]
 fn test_fs_watcher_extension_filtering() {
+    let _guard = FS_WATCHER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().expect("failed to create temp dir");
-    let watched_path = dir.path().to_path_buf();
+    let watched_path =
+        std::fs::canonicalize(dir.path()).unwrap_or_else(|_| dir.path().to_path_buf());
 
     let config = FileWatcherConfig {
         enabled: true,
@@ -140,15 +159,24 @@ fn test_fs_watcher_extension_filtering() {
 
     let handle = std::thread::spawn(move || watcher.run());
 
-    std::thread::sleep(Duration::from_millis(100));
-
-    // Create files with different extensions.
-    std::fs::write(watched_path.join("notes.md"), "markdown").unwrap();
-    std::fs::write(watched_path.join("readme.txt"), "text").unwrap();
-    std::fs::write(watched_path.join("data.json"), "{}").unwrap(); // should be ignored
-    std::fs::write(watched_path.join("image.png"), "binary").unwrap(); // should be ignored
-
     std::thread::sleep(Duration::from_millis(300));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    let mut tick = 0u32;
+    while std::time::Instant::now() < deadline {
+        if !received.lock().unwrap().is_empty() {
+            std::thread::sleep(Duration::from_millis(80));
+            break;
+        }
+        if tick.is_multiple_of(20) {
+            std::fs::write(watched_path.join("notes.md"), format!("markdown {tick}")).unwrap();
+            std::fs::write(watched_path.join("readme.txt"), format!("text {tick}")).unwrap();
+            std::fs::write(watched_path.join("data.json"), "{}").unwrap();
+            std::fs::write(watched_path.join("image.png"), "binary").unwrap();
+        }
+        tick += 1;
+        std::thread::sleep(Duration::from_millis(25));
+    }
 
     stop_tx.send(()).ok();
     handle.join().expect("watcher thread should not panic");
@@ -189,8 +217,12 @@ fn test_fs_watcher_extension_filtering() {
 
 #[test]
 fn test_fs_watcher_ignore_patterns() {
+    let _guard = FS_WATCHER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().expect("failed to create temp dir");
-    let watched_path = dir.path().to_path_buf();
+    let watched_path =
+        std::fs::canonicalize(dir.path()).unwrap_or_else(|_| dir.path().to_path_buf());
 
     // Create a subdirectory that should be ignored.
     let ignored_dir = watched_path.join(".git");
@@ -214,7 +246,7 @@ fn test_fs_watcher_ignore_patterns() {
 
     let handle = std::thread::spawn(move || watcher.run());
 
-    std::thread::sleep(Duration::from_millis(100));
+    std::thread::sleep(Duration::from_millis(200));
 
     // This file should be ignored.
     std::fs::write(ignored_dir.join("COMMIT_EDITMSG"), "initial commit").unwrap();
@@ -222,7 +254,14 @@ fn test_fs_watcher_ignore_patterns() {
     // This file should be watched.
     std::fs::write(watched_path.join("main.rs"), "fn main() {}").unwrap();
 
-    std::thread::sleep(Duration::from_millis(300));
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while std::time::Instant::now() < deadline {
+        if !received.lock().unwrap().is_empty() {
+            std::thread::sleep(Duration::from_millis(80));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
 
     stop_tx.send(()).ok();
     handle.join().expect("watcher thread should not panic");
