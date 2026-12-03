@@ -76,6 +76,7 @@ impl SyncWorker {
         }
 
         // Spawn worker task
+        let baseline_state: Arc<Mutex<Option<SyncBaselineRecord>>> = Arc::new(Mutex::new(None));
         tokio::spawn(async move {
             let mut dirty = DirtyTracker::new(debounce);
             let tick = debounce.clamp(Duration::from_millis(10), Duration::from_secs(1));
@@ -86,7 +87,15 @@ impl SyncWorker {
                     Some(cmd) = receiver.recv() => {
                         match cmd {
                             SyncCommand::Sync(direction, force) => {
-                                let ok = Self::do_sync(&db_path, &cloud, &conn, direction, force).await;
+                                let ok = Self::do_sync(
+                                    &db_path,
+                                    &cloud,
+                                    &conn,
+                                    &baseline_state,
+                                    direction,
+                                    force,
+                                )
+                                .await;
                                 dirty.on_explicit_sync(ok);
                             }
                             SyncCommand::MarkDirty => {
@@ -94,14 +103,30 @@ impl SyncWorker {
                             }
                             SyncCommand::Stop => {
                                 // Final sync before stopping
-                                Self::do_sync(&db_path, &cloud, &conn, SyncDirection::Push, false).await;
+                                Self::do_sync(
+                                    &db_path,
+                                    &cloud,
+                                    &conn,
+                                    &baseline_state,
+                                    SyncDirection::Push,
+                                    false,
+                                )
+                                .await;
                                 break;
                             }
                         }
                     }
                     _ = check_interval.tick() => {
                         if dirty.is_due(Instant::now()) {
-                            let ok = Self::do_sync(&db_path, &cloud, &conn, SyncDirection::Push, false).await;
+                            let ok = Self::do_sync(
+                                &db_path,
+                                &cloud,
+                                &conn,
+                                &baseline_state,
+                                SyncDirection::Push,
+                                false,
+                            )
+                            .await;
                             if ok {
                                 dirty.on_success();
                             } else if let RetryDecision::GiveUp = dirty.on_failure(Instant::now()) {
@@ -123,11 +148,12 @@ impl SyncWorker {
 
     /// Perform the actual sync operation
     async fn do_sync(
-        db_path: &PathBuf,
+        db_path: &std::path::Path,
         cloud: &CloudStorage,
         conn: &Arc<Mutex<Connection>>,
+        baseline_state: &Arc<Mutex<Option<SyncBaselineRecord>>>,
         direction: SyncDirection,
-        _force: bool,
+        force: bool,
     ) -> bool {
         let started_at = Utc::now();
 
@@ -139,26 +165,10 @@ impl SyncWorker {
         }
 
         let result = match direction {
-            SyncDirection::Push => push_database(conn, db_path, cloud).await,
-            SyncDirection::Pull => match refuse_live_database(conn, db_path) {
-                Ok(()) => cloud.download(db_path).await,
-                Err(e) => Err(e),
-            },
+            SyncDirection::Push => push_database(conn, db_path, cloud, baseline_state).await,
+            SyncDirection::Pull => pull_database(conn, db_path, cloud, baseline_state).await,
             SyncDirection::Bidirectional => {
-                // Check which is newer
-                match cloud.metadata().await {
-                    Ok(_remote_meta) => {
-                        let _local_modified =
-                            std::fs::metadata(db_path).and_then(|m| m.modified()).ok();
-
-                        // Simple heuristic: push if local is newer or no remote
-                        push_database(conn, db_path, cloud).await
-                    }
-                    Err(_) => {
-                        // No remote, push
-                        push_database(conn, db_path, cloud).await
-                    }
-                }
+                sync_bidirectional(conn, db_path, cloud, baseline_state, force).await
             }
         };
 
@@ -355,6 +365,7 @@ async fn push_database(
     conn: &Arc<Mutex<Connection>>,
     db_path: &std::path::Path,
     cloud: &CloudStorage,
+    baseline_state: &Arc<Mutex<Option<SyncBaselineRecord>>>,
 ) -> Result<u64> {
     if crate::storage::active_artifacts::is_descriptor_alias_path(db_path) {
         return Err(EngramError::Sync(format!(
@@ -387,8 +398,277 @@ async fn push_database(
                 )));
             }
         }
-        cloud.upload(db_path).await
+        let receipt = cloud.upload_with_receipt(db_path, None).await?;
+        save_sync_baseline(
+            db_path,
+            baseline_state,
+            SyncBaselineRecord {
+                sha256_hex: receipt.sha256_hex,
+                etag: receipt.etag,
+            },
+        );
+        Ok(receipt.bytes)
     }
+}
+
+async fn pull_database(
+    conn: &Arc<Mutex<Connection>>,
+    db_path: &std::path::Path,
+    cloud: &CloudStorage,
+    baseline_state: &Arc<Mutex<Option<SyncBaselineRecord>>>,
+) -> Result<u64> {
+    refuse_live_database(conn, db_path)?;
+    let (bytes, sha256_hex, etag) = cloud.download_with_receipt(db_path).await?;
+    save_sync_baseline(
+        db_path,
+        baseline_state,
+        SyncBaselineRecord { sha256_hex, etag },
+    );
+    Ok(bytes)
+}
+
+/// Verified common ancestor recorded on successful offline Push/Pull/Bidirectional syncs.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct SyncBaselineRecord {
+    sha256_hex: String,
+    etag: Option<String>,
+}
+
+fn baseline_sidecar_path(db_path: &std::path::Path) -> Option<PathBuf> {
+    let file_name = db_path.file_name()?.to_str()?;
+    if file_name.is_empty() || file_name == ":memory:" {
+        return None;
+    }
+    let parent = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    Some(parent.join(format!(".{file_name}.engram-sync-baseline")))
+}
+
+fn load_sync_baseline(
+    db_path: &std::path::Path,
+    baseline_state: &Arc<Mutex<Option<SyncBaselineRecord>>>,
+) -> Option<SyncBaselineRecord> {
+    if let Some(in_mem) = baseline_state.lock().clone() {
+        return Some(in_mem);
+    }
+    let path = baseline_sidecar_path(db_path)?;
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let parsed: SyncBaselineRecord = serde_json::from_str(&raw).ok()?;
+    *baseline_state.lock() = Some(parsed.clone());
+    Some(parsed)
+}
+
+fn save_sync_baseline(
+    db_path: &std::path::Path,
+    baseline_state: &Arc<Mutex<Option<SyncBaselineRecord>>>,
+    record: SyncBaselineRecord,
+) {
+    *baseline_state.lock() = Some(record.clone());
+    let Some(sidecar) = baseline_sidecar_path(db_path) else {
+        return;
+    };
+    if let Ok(meta) = std::fs::symlink_metadata(&sidecar) {
+        if meta.file_type().is_symlink() {
+            return;
+        }
+    }
+    let Ok(serialized) = serde_json::to_vec(&record) else {
+        return;
+    };
+    let Some(parent) = sidecar.parent() else {
+        return;
+    };
+    let tmp = parent.join(format!(
+        ".engram-sync-baseline-{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        use std::io::Write;
+        file.write_all(&serialized)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, &sidecar)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Offline bidirectional snapshot convergence (ADR-06):
+/// - Refuses live databases up front (since pull requires atomic file replacement, INVARIANTS #27).
+/// - Propagates remote existence/read/decryption failures instead of treating errors as "no remote".
+/// - Bootstraps via Push when only local exists and Pull when only remote exists.
+/// - Uses the last verified sync baseline (`sha256` + conditional `ETag`) to pull when only remote
+///   advanced, push when only local advanced, and reject unlinked or two-way divergence unless
+///   `force = true` explicitly authorizes overwriting remote with local.
+async fn sync_bidirectional(
+    conn: &Arc<Mutex<Connection>>,
+    db_path: &std::path::Path,
+    cloud: &CloudStorage,
+    baseline_state: &Arc<Mutex<Option<SyncBaselineRecord>>>,
+    force: bool,
+) -> Result<u64> {
+    refuse_live_database(conn, db_path)?;
+
+    let local_exists = tokio::fs::try_exists(db_path).await?;
+    if local_exists {
+        super::cloud::refuse_hot_sqlite_target(db_path)?;
+    }
+
+    let remote_opt = cloud.fetch_validated_remote().await?;
+
+    match (local_exists, remote_opt) {
+        (false, None) => Err(EngramError::Sync(
+            "cannot run bidirectional sync: neither local database nor remote cloud object exists"
+                .to_string(),
+        )),
+        (true, None) => {
+            let receipt = cloud
+                .upload_with_receipt(db_path, Some(super::cloud::UploadCondition::DoesNotExist))
+                .await?;
+            save_sync_baseline(
+                db_path,
+                baseline_state,
+                SyncBaselineRecord {
+                    sha256_hex: receipt.sha256_hex,
+                    etag: receipt.etag,
+                },
+            );
+            Ok(receipt.bytes)
+        }
+        (false, Some(remote)) => {
+            let remote_sha = remote.sha256_hex;
+            let remote_etag = remote.etag;
+            let bytes = cloud
+                .install_validated_download(db_path, remote.body)
+                .await?;
+            save_sync_baseline(
+                db_path,
+                baseline_state,
+                SyncBaselineRecord {
+                    sha256_hex: remote_sha,
+                    etag: remote_etag,
+                },
+            );
+            Ok(bytes)
+        }
+        (true, Some(remote)) => {
+            let local_bytes = tokio::fs::read(db_path).await?;
+            let local_sha = super::cloud::sha256_hex(&local_bytes);
+            if local_sha == remote.sha256_hex {
+                save_sync_baseline(
+                    db_path,
+                    baseline_state,
+                    SyncBaselineRecord {
+                        sha256_hex: local_sha,
+                        etag: remote.etag,
+                    },
+                );
+                return Ok(0);
+            }
+
+            let baseline = load_sync_baseline(db_path, baseline_state);
+            match baseline {
+                Some(base) => {
+                    let local_changed = base.sha256_hex != local_sha;
+                    let remote_changed = base.sha256_hex != remote.sha256_hex;
+                    match (local_changed, remote_changed) {
+                        (false, true) => {
+                            let remote_sha = remote.sha256_hex;
+                            let remote_etag = remote.etag;
+                            let bytes = cloud
+                                .install_validated_download(db_path, remote.body)
+                                .await?;
+                            save_sync_baseline(
+                                db_path,
+                                baseline_state,
+                                SyncBaselineRecord {
+                                    sha256_hex: remote_sha,
+                                    etag: remote_etag,
+                                },
+                            );
+                            Ok(bytes)
+                        }
+                        (true, false) => {
+                            conditional_push_over_remote(
+                                db_path,
+                                cloud,
+                                baseline_state,
+                                remote.etag,
+                            )
+                            .await
+                        }
+                        (true, true) => {
+                            if !force {
+                                return Err(EngramError::Sync(
+                                    "bidirectional sync conflict: both local and remote databases changed since last sync; pass force=true to overwrite remote with local or run explicit Pull"
+                                        .to_string(),
+                                ));
+                            }
+                            conditional_push_over_remote(
+                                db_path,
+                                cloud,
+                                baseline_state,
+                                remote.etag,
+                            )
+                            .await
+                        }
+                        (false, false) => Ok(0),
+                    }
+                }
+                None => {
+                    if !force {
+                        return Err(EngramError::Sync(
+                            "bidirectional sync conflict: local and remote databases differ with no shared sync baseline; run explicit Pull, Push, or Bidirectional with force=true"
+                                .to_string(),
+                        ));
+                    }
+                    conditional_push_over_remote(db_path, cloud, baseline_state, remote.etag).await
+                }
+            }
+        }
+    }
+}
+
+async fn conditional_push_over_remote(
+    db_path: &std::path::Path,
+    cloud: &CloudStorage,
+    baseline_state: &Arc<Mutex<Option<SyncBaselineRecord>>>,
+    observed_etag: Option<String>,
+) -> Result<u64> {
+    let etag = observed_etag.ok_or_else(|| {
+        EngramError::CloudStorage(
+            "remote cloud object has no version identifier; refusing unconditional overwrite"
+                .to_string(),
+        )
+    })?;
+    let receipt = cloud
+        .upload_with_receipt(db_path, Some(super::cloud::UploadCondition::Matches(etag)))
+        .await?;
+    save_sync_baseline(
+        db_path,
+        baseline_state,
+        SyncBaselineRecord {
+            sha256_hex: receipt.sha256_hex,
+            etag: receipt.etag,
+        },
+    );
+    Ok(receipt.bytes)
 }
 
 struct SyncSnapshotDir(PathBuf);

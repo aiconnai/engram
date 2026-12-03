@@ -634,3 +634,267 @@ async fn explicit_sync_is_not_retried_automatically() {
     assert!(before.etag.is_some());
     worker.stop().await.unwrap();
 }
+
+// ── worker: ADR-06 Bidirectional + force (V-13 / V-14) ──────────────────
+
+#[tokio::test]
+async fn v13_bidirectional_refuses_live_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live.db");
+    let conn = rusqlite::Connection::open(&live).unwrap();
+    run_migrations(&conn).unwrap();
+    let conn = Arc::new(PlMutex::new(conn));
+
+    let store = InMemoryCloudStore::default();
+    let seed = CloudStorage::test_fixture_plaintext("bucket", "p.db", store.clone());
+    let src = dir.path().join("src.db");
+    write(&src, b"remote newer snapshot");
+    seed.upload(&src).await.unwrap();
+
+    let cloud = CloudStorage::test_fixture_plaintext("bucket", "p.db", store.clone());
+    let worker = SyncWorker::start_with_cloud(live.clone(), cloud, 50, conn.clone());
+    worker
+        .sync(SyncDirection::Bidirectional, false)
+        .await
+        .unwrap();
+    wait_until(|| get_sync_status(&conn.lock()).unwrap().last_error.is_some()).await;
+
+    let error = get_sync_status(&conn.lock()).unwrap().last_error.unwrap();
+    assert!(
+        error.contains("live database"),
+        "expected live database refusal, got: {error}"
+    );
+    assert_eq!(
+        store.snapshot().unwrap().body,
+        b"remote newer snapshot",
+        "live bidirectional refusal must never overwrite remote"
+    );
+}
+
+#[tokio::test]
+async fn v13_bidirectional_bootstraps_push_then_pull_then_pulls_remote_advance_and_pushes_local_advance(
+) {
+    let store = InMemoryCloudStore::default();
+
+    // Node A creates local_a (v1) while remote is absent -> Bidirectional pushes v1.
+    let dir_a = tempfile::tempdir().unwrap();
+    let db_a = dir_a.path().join("engram.db");
+    write(&db_a, b"SQLite format 3\0generation-1");
+    let conn_a = state_conn();
+    let cloud_a = CloudStorage::test_fixture_plaintext("bucket", "p.db", store.clone());
+    let worker_a = SyncWorker::start_with_cloud(db_a.clone(), cloud_a, 50, conn_a.clone());
+    worker_a
+        .sync(SyncDirection::Bidirectional, false)
+        .await
+        .unwrap();
+    wait_until(|| get_sync_status(&conn_a.lock()).unwrap().last_sync.is_some()).await;
+    assert_eq!(
+        store.snapshot().unwrap().body,
+        b"SQLite format 3\0generation-1"
+    );
+
+    // Node B has no local file yet -> Bidirectional pulls v1 from remote.
+    let dir_b = tempfile::tempdir().unwrap();
+    let db_b = dir_b.path().join("engram.db");
+    let conn_b = state_conn();
+    let cloud_b = CloudStorage::test_fixture_plaintext("bucket", "p.db", store.clone());
+    let worker_b = SyncWorker::start_with_cloud(db_b.clone(), cloud_b, 50, conn_b.clone());
+    worker_b
+        .sync(SyncDirection::Bidirectional, false)
+        .await
+        .unwrap();
+    wait_until(|| get_sync_status(&conn_b.lock()).unwrap().last_sync.is_some()).await;
+    assert_eq!(
+        std::fs::read(&db_b).unwrap(),
+        b"SQLite format 3\0generation-1"
+    );
+
+    // Node B advances locally to v2 -> Bidirectional pushes v2.
+    conn_b
+        .lock()
+        .execute("UPDATE sync_state SET last_sync = NULL WHERE id = 1", [])
+        .unwrap();
+    write(&db_b, b"SQLite format 3\0generation-2-from-B");
+    worker_b
+        .sync(SyncDirection::Bidirectional, false)
+        .await
+        .unwrap();
+    wait_until(|| get_sync_status(&conn_b.lock()).unwrap().last_sync.is_some()).await;
+    assert_eq!(
+        store.snapshot().unwrap().body,
+        b"SQLite format 3\0generation-2-from-B"
+    );
+
+    // Node A has NOT changed locally (still v1), while remote is now v2 ->
+    // Bidirectional MUST PULL v2 onto Node A (never push stale v1 over v2!).
+    conn_a
+        .lock()
+        .execute("UPDATE sync_state SET last_sync = NULL WHERE id = 1", [])
+        .unwrap();
+    worker_a
+        .sync(SyncDirection::Bidirectional, false)
+        .await
+        .unwrap();
+    wait_until(|| get_sync_status(&conn_a.lock()).unwrap().last_sync.is_some()).await;
+    assert_eq!(
+        std::fs::read(&db_a).unwrap(),
+        b"SQLite format 3\0generation-2-from-B",
+        "Node A must pull remote advance instead of pushing stale v1"
+    );
+    assert_eq!(
+        store.snapshot().unwrap().body,
+        b"SQLite format 3\0generation-2-from-B"
+    );
+}
+
+#[tokio::test]
+async fn v13_v14_bidirectional_detects_divergence_and_unlinked_conflict_unless_forced() {
+    let store = InMemoryCloudStore::default();
+
+    // Unlinked local + remote with different bytes and no baseline -> conflict when force=false.
+    let seed_dir = tempfile::tempdir().unwrap();
+    let seed_file = seed_dir.path().join("seed.db");
+    write(&seed_file, b"SQLite format 3\0remote-independent");
+    CloudStorage::test_fixture_plaintext("bucket", "p.db", store.clone())
+        .upload(&seed_file)
+        .await
+        .unwrap();
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let db_a = dir_a.path().join("engram.db");
+    write(&db_a, b"SQLite format 3\0local-independent");
+    let conn_a = state_conn();
+    let cloud_a = CloudStorage::test_fixture_plaintext("bucket", "p.db", store.clone());
+    let worker_a = SyncWorker::start_with_cloud(db_a.clone(), cloud_a, 50, conn_a.clone());
+
+    worker_a
+        .sync(SyncDirection::Bidirectional, false)
+        .await
+        .unwrap();
+    wait_until(|| {
+        get_sync_status(&conn_a.lock())
+            .unwrap()
+            .last_error
+            .is_some()
+    })
+    .await;
+    let err = get_sync_status(&conn_a.lock()).unwrap().last_error.unwrap();
+    assert!(
+        err.contains("conflict"),
+        "expected conflict error on unlinked divergence, got: {err}"
+    );
+    assert_eq!(
+        store.snapshot().unwrap().body,
+        b"SQLite format 3\0remote-independent",
+        "remote must stay untouched on conflict"
+    );
+    assert_eq!(
+        std::fs::read(&db_a).unwrap(),
+        b"SQLite format 3\0local-independent",
+        "local must stay untouched on conflict"
+    );
+
+    // With force=true, local explicitly resolves the conflict by conditional push,
+    // establishing the shared baseline.
+    worker_a
+        .sync(SyncDirection::Bidirectional, true)
+        .await
+        .unwrap();
+    wait_until(|| {
+        get_sync_status(&conn_a.lock())
+            .unwrap()
+            .last_error
+            .is_none()
+    })
+    .await;
+    assert_eq!(
+        store.snapshot().unwrap().body,
+        b"SQLite format 3\0local-independent"
+    );
+
+    // Now simulate true two-way divergence from that shared baseline:
+    // external writer updates remote to v_remote_2 while Node A updates local to v_local_2.
+    write(&seed_file, b"SQLite format 3\0remote-diverged-2");
+    CloudStorage::test_fixture_plaintext("bucket", "p.db", store.clone())
+        .upload(&seed_file)
+        .await
+        .unwrap();
+    write(&db_a, b"SQLite format 3\0local-diverged-2");
+
+    worker_a
+        .sync(SyncDirection::Bidirectional, false)
+        .await
+        .unwrap();
+    wait_until(|| {
+        get_sync_status(&conn_a.lock())
+            .unwrap()
+            .last_error
+            .is_some()
+    })
+    .await;
+    let div_err = get_sync_status(&conn_a.lock()).unwrap().last_error.unwrap();
+    assert!(
+        div_err.contains("conflict"),
+        "expected two-way conflict error, got: {div_err}"
+    );
+    assert_eq!(
+        store.snapshot().unwrap().body,
+        b"SQLite format 3\0remote-diverged-2"
+    );
+}
+
+#[tokio::test]
+async fn v14_bidirectional_preserves_baseline_across_worker_restart_and_fails_closed_on_remote_error(
+) {
+    let store = InMemoryCloudStore::default();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("engram.db");
+    write(&db, b"SQLite format 3\0v1");
+
+    // Worker 1 bootstraps remote v1, then exits.
+    {
+        let conn1 = state_conn();
+        let cloud1 = CloudStorage::test_fixture_plaintext("bucket", "p.db", store.clone());
+        let w1 = SyncWorker::start_with_cloud(db.clone(), cloud1, 50, conn1.clone());
+        w1.sync(SyncDirection::Bidirectional, false).await.unwrap();
+        wait_until(|| get_sync_status(&conn1.lock()).unwrap().last_sync.is_some()).await;
+    }
+
+    // Remote advances externally to v2 while local db stays at v1.
+    let ext_dir = tempfile::tempdir().unwrap();
+    let ext_db = ext_dir.path().join("ext.db");
+    write(&ext_db, b"SQLite format 3\0v2-remote");
+    CloudStorage::test_fixture_plaintext("bucket", "p.db", store.clone())
+        .upload(&ext_db)
+        .await
+        .unwrap();
+
+    // Fresh Worker 2 (simulating process restart) loads persisted sidecar baseline
+    // and pulls v2-remote without needing force=true.
+    let conn2 = state_conn();
+    let cloud2 = CloudStorage::test_fixture_plaintext("bucket", "p.db", store.clone());
+    let w2 = SyncWorker::start_with_cloud(db.clone(), cloud2, 50, conn2.clone());
+    w2.sync(SyncDirection::Bidirectional, false).await.unwrap();
+    wait_until(|| get_sync_status(&conn2.lock()).unwrap().last_sync.is_some()).await;
+    assert_eq!(std::fs::read(&db).unwrap(), b"SQLite format 3\0v2-remote");
+
+    // V-14: If remote holds an unreadable/encrypted object that plaintext mode rejects,
+    // Bidirectional MUST fail closed and NEVER overwrite remote with local!
+    store.delete();
+    let foreign_src = ext_dir.path().join("encrypted.db");
+    write(&foreign_src, b"SQLite format 3\0secret-encrypted");
+    CloudStorage::test_fixture("bucket", "p.db", provider_from_byte(7), store.clone())
+        .upload(&foreign_src)
+        .await
+        .unwrap();
+    let encrypted_etag = store.snapshot().unwrap().etag.clone();
+
+    write(&db, b"SQLite format 3\0local-attempt");
+    w2.sync(SyncDirection::Bidirectional, true).await.unwrap();
+    wait_until(|| get_sync_status(&conn2.lock()).unwrap().last_error.is_some()).await;
+    assert_eq!(
+        store.snapshot().unwrap().etag,
+        encrypted_etag,
+        "remote validation error in Bidirectional must never fall through to push"
+    );
+}
