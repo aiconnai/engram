@@ -22,7 +22,7 @@ pub enum SyncCommand {
     /// Mark data as dirty (triggers debounced sync)
     MarkDirty,
     /// Stop the worker
-    Stop,
+    Stop(tokio::sync::oneshot::Sender<()>),
 }
 
 /// Background sync worker
@@ -101,17 +101,22 @@ impl SyncWorker {
                             SyncCommand::MarkDirty => {
                                 dirty.mark_dirty(Instant::now());
                             }
-                            SyncCommand::Stop => {
-                                // Final sync before stopping
-                                Self::do_sync(
-                                    &db_path,
-                                    &cloud,
-                                    &conn,
-                                    &baseline_state,
-                                    SyncDirection::Push,
-                                    false,
-                                )
-                                .await;
+                            SyncCommand::Stop(ack_tx) => {
+                                // Only flush a final push when local MarkDirty changes are pending;
+                                // never push unconditionally on stop after a Bidirectional conflict,
+                                // live-DB refusal, or idle/pull-only session (ADR-06).
+                                if dirty.has_pending() {
+                                    Self::do_sync(
+                                        &db_path,
+                                        &cloud,
+                                        &conn,
+                                        &baseline_state,
+                                        SyncDirection::Push,
+                                        false,
+                                    )
+                                    .await;
+                                }
+                                let _ = ack_tx.send(());
                                 break;
                             }
                         }
@@ -233,12 +238,14 @@ impl SyncWorker {
         Ok(())
     }
 
-    /// Stop the worker
+    /// Stop the worker and wait for any pending dirty push to complete.
     pub async fn stop(&self) -> Result<()> {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
         self.sender
-            .send(SyncCommand::Stop)
+            .send(SyncCommand::Stop(ack_tx))
             .await
             .map_err(|_| EngramError::Sync("Worker channel closed".to_string()))?;
+        let _ = ack_rx.await;
         Ok(())
     }
 }
@@ -270,6 +277,10 @@ impl DirtyTracker {
             dirty_since: None,
             failures: 0,
         }
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        self.dirty_since.is_some()
     }
 
     /// Local data changed: (re)start the quiet-period timer. Failures are kept,
@@ -446,22 +457,109 @@ fn baseline_sidecar_path(db_path: &std::path::Path) -> Option<PathBuf> {
     Some(parent.join(format!(".{file_name}.engram-sync-baseline")))
 }
 
+const MAX_BASELINE_SIDECAR_BYTES: u64 = 4096;
+
+struct TempBaselineGuard(Option<PathBuf>);
+
+impl TempBaselineGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempBaselineGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 fn load_sync_baseline(
     db_path: &std::path::Path,
     baseline_state: &Arc<Mutex<Option<SyncBaselineRecord>>>,
 ) -> Option<SyncBaselineRecord> {
-    if let Some(in_mem) = baseline_state.lock().clone() {
-        return Some(in_mem);
+    let Some(path) = baseline_sidecar_path(db_path) else {
+        return baseline_state.lock().clone();
+    };
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
     }
-    let path = baseline_sidecar_path(db_path)?;
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+
+    let file = match opts.open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            *baseline_state.lock() = None;
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!(
+                path = %crate::observability::redact::path_label(&path),
+                error = %crate::observability::redact::io_class(&e),
+                "Refusing or failing to open sync baseline sidecar"
+            );
+            return None;
+        }
+    };
+
+    match file.metadata() {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            tracing::warn!(
+                path = %crate::observability::redact::path_label(&path),
+                "Refusing non-regular sync baseline sidecar"
+            );
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!(
+                path = %crate::observability::redact::path_label(&path),
+                error = %crate::observability::redact::io_class(&e),
+                "Failed to stat sync baseline sidecar"
+            );
+            return None;
+        }
+    }
+
+    use std::io::Read;
+    let mut raw = Vec::new();
+    if let Err(e) = file
+        .take(MAX_BASELINE_SIDECAR_BYTES + 1)
+        .read_to_end(&mut raw)
+    {
+        tracing::warn!(
+            path = %crate::observability::redact::path_label(&path),
+            error = %crate::observability::redact::io_class(&e),
+            "Failed to read sync baseline sidecar"
+        );
         return None;
     }
-    let raw = std::fs::read_to_string(&path).ok()?;
-    let parsed: SyncBaselineRecord = serde_json::from_str(&raw).ok()?;
-    *baseline_state.lock() = Some(parsed.clone());
-    Some(parsed)
+    if raw.len() as u64 > MAX_BASELINE_SIDECAR_BYTES {
+        tracing::warn!(
+            path = %crate::observability::redact::path_label(&path),
+            "Ignoring oversized sync baseline sidecar"
+        );
+        return None;
+    }
+
+    match serde_json::from_slice::<SyncBaselineRecord>(&raw) {
+        Ok(parsed) => {
+            *baseline_state.lock() = Some(parsed.clone());
+            Some(parsed)
+        }
+        Err(_) => {
+            tracing::warn!(
+                path = %crate::observability::redact::path_label(&path),
+                "Ignoring malformed sync baseline sidecar"
+            );
+            None
+        }
+    }
 }
 
 fn save_sync_baseline(
@@ -469,12 +567,16 @@ fn save_sync_baseline(
     baseline_state: &Arc<Mutex<Option<SyncBaselineRecord>>>,
     record: SyncBaselineRecord,
 ) {
-    *baseline_state.lock() = Some(record.clone());
     let Some(sidecar) = baseline_sidecar_path(db_path) else {
+        *baseline_state.lock() = Some(record);
         return;
     };
     if let Ok(meta) = std::fs::symlink_metadata(&sidecar) {
-        if meta.file_type().is_symlink() {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            tracing::warn!(
+                path = %crate::observability::redact::path_label(&sidecar),
+                "Refusing to overwrite non-regular or symlink sync baseline sidecar"
+            );
             return;
         }
     }
@@ -488,24 +590,58 @@ fn save_sync_baseline(
         ".engram-sync-baseline-{}.tmp",
         uuid::Uuid::new_v4().simple()
     ));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+
+    let mut file = match opts.open(&tmp) {
+        Ok(file) => file,
+        Err(e) => {
+            tracing::warn!(
+                path = %crate::observability::redact::path_label(&sidecar),
+                error = %crate::observability::redact::io_class(&e),
+                "Failed to create temporary sync baseline sidecar"
+            );
+            return;
         }
-        let mut file = opts.open(&tmp)?;
+    };
+    let mut temp_guard = TempBaselineGuard(Some(tmp.clone()));
+
+    let persist_res = (|| -> std::io::Result<()> {
         use std::io::Write;
         file.write_all(&serialized)?;
         file.sync_all()?;
         drop(file);
+        if let Ok(meta) = std::fs::symlink_metadata(&sidecar) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to replace symlink baseline sidecar",
+                ));
+            }
+        }
         std::fs::rename(&tmp, &sidecar)?;
         Ok(())
     })();
-    if write_res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+
+    match persist_res {
+        Ok(()) => {
+            temp_guard.disarm();
+            *baseline_state.lock() = Some(record);
+        }
+        Err(e) => {
+            tracing::warn!(
+                path = %crate::observability::redact::path_label(&sidecar),
+                error = %crate::observability::redact::io_class(&e),
+                "Failed to persist sync baseline sidecar"
+            );
+        }
     }
 }
 

@@ -29,13 +29,62 @@ pub(crate) fn http_client() -> reqwest::Client {
 }
 
 pub(crate) fn http_client_with(connect: Duration, total: Duration) -> reqwest::Client {
-    reqwest::Client::builder()
+    configure_loopback_safe_env_proxies(reqwest::Client::builder())
         .connect_timeout(connect)
         .timeout(total)
         .build()
         // Building only fails if the TLS backend cannot initialise; the
         // default client would fail the same way on first use.
         .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// Preserve `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` for external endpoints
+/// while ensuring kernel loopback (`127.0.0.1`, `localhost`, `::1`) never
+/// leaks through an external HTTP proxy when `NO_PROXY` is unset.
+fn configure_loopback_safe_env_proxies(
+    mut builder: reqwest::ClientBuilder,
+) -> reqwest::ClientBuilder {
+    const LOOPBACK_NO_PROXY: &str = "127.0.0.1,localhost,::1,[::1]";
+
+    let existing_no_proxy = std::env::var("NO_PROXY")
+        .ok()
+        .or_else(|| std::env::var("no_proxy").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let combined_no_proxy = match existing_no_proxy {
+        Some(existing) => format!("{LOOPBACK_NO_PROXY},{existing}"),
+        None => LOOPBACK_NO_PROXY.to_string(),
+    };
+    let no_proxy = reqwest::NoProxy::from_string(&combined_no_proxy);
+
+    builder = builder.no_proxy();
+
+    if let Some(http_proxy) = env_non_empty(&["HTTP_PROXY", "http_proxy"]) {
+        if let Ok(proxy) = reqwest::Proxy::http(&http_proxy) {
+            builder = builder.proxy(proxy.no_proxy(no_proxy.clone()));
+        }
+    }
+    if let Some(https_proxy) = env_non_empty(&["HTTPS_PROXY", "https_proxy"]) {
+        if let Ok(proxy) = reqwest::Proxy::https(&https_proxy) {
+            builder = builder.proxy(proxy.no_proxy(no_proxy.clone()));
+        }
+    }
+    if let Some(all_proxy) = env_non_empty(&["ALL_PROXY", "all_proxy"]) {
+        if let Ok(proxy) = reqwest::Proxy::all(&all_proxy) {
+            builder = builder.proxy(proxy.no_proxy(no_proxy));
+        }
+    }
+
+    builder
+}
+
+fn env_non_empty(keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        std::env::var(key)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    })
 }
 
 #[cfg(test)]

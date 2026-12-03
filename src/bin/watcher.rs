@@ -643,13 +643,57 @@ async fn drain_or_abort_consumer(
     }
 }
 
+fn build_watcher_http_client() -> reqwest::Client {
+    const LOOPBACK_NO_PROXY: &str = "127.0.0.1,localhost,::1,[::1]";
+    let existing = std::env::var("NO_PROXY")
+        .ok()
+        .or_else(|| std::env::var("no_proxy").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let combined = match existing {
+        Some(ex) => format!("{LOOPBACK_NO_PROXY},{ex}"),
+        None => LOOPBACK_NO_PROXY.to_string(),
+    };
+    let no_proxy = reqwest::NoProxy::from_string(&combined);
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10));
+    for (keys, kind) in [
+        (["HTTP_PROXY", "http_proxy"], 0u8),
+        (["HTTPS_PROXY", "https_proxy"], 1u8),
+        (["ALL_PROXY", "all_proxy"], 2u8),
+    ] {
+        if let Some(val) = keys.iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        }) {
+            let proxy = match kind {
+                0 => reqwest::Proxy::http(&val),
+                1 => reqwest::Proxy::https(&val),
+                _ => reqwest::Proxy::all(&val),
+            };
+            if let Ok(p) = proxy {
+                builder = builder.proxy(p.no_proxy(no_proxy.clone()));
+            }
+        }
+    }
+    builder.build().expect("Failed to build HTTP client")
+}
+
 fn resolve_effective_api_key(
     config_key: Option<String>,
     env_key: Option<String>,
 ) -> Option<String> {
     config_key
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| env_key.filter(|v| !v.trim().is_empty()))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            env_key
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -700,10 +744,7 @@ async fn main() {
         "Engram watcher daemon starting"
     );
 
-    let http_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .expect("Failed to build HTTP client");
+    let http_client = build_watcher_http_client();
 
     let (event_tx, mut event_rx, metrics) =
         bounded_watcher_queue(DEFAULT_QUEUE_CAPACITY, DEFAULT_MAX_QUEUE_BYTES);
@@ -1109,5 +1150,109 @@ mod tests {
             0,
             "aborting consumer must release reserved bytes via Drop"
         );
+    }
+
+    #[test]
+    fn resolve_effective_api_key_trims_and_prefers_config_over_env() {
+        assert_eq!(
+            resolve_effective_api_key(Some("  cfg-key  ".into()), Some("env-key".into())),
+            Some("cfg-key".into())
+        );
+        assert_eq!(
+            resolve_effective_api_key(Some("   ".into()), Some("  env-key  ".into())),
+            Some("env-key".into())
+        );
+        assert_eq!(
+            resolve_effective_api_key(None, Some("env-fallback".into())),
+            Some("env-fallback".into())
+        );
+        assert_eq!(
+            resolve_effective_api_key(Some("".into()), Some("  ".into())),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn sender_rejects_oversized_mcp_responses_above_one_mib() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Case 0: Known Content-Length > MAX_MCP_RESPONSE_BYTES via Axum
+        let app = Router::new().route(
+            "/v1/mcp",
+            post(|| async {
+                let oversized = "x".repeat(MAX_MCP_RESPONSE_BYTES + 64);
+                axum::response::IntoResponse::into_response(oversized)
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = build_watcher_http_client();
+        let metrics = WatcherMetrics::default();
+        let url = format!("http://{addr}");
+        let sender = MemorySender {
+            client: &client,
+            engram_url: &url,
+            api_key: None,
+            workspace: "watcher",
+            dry_run: false,
+            metrics: &metrics,
+        };
+
+        assert_eq!(
+            sender.send("ev1".into(), "note", vec![]).await,
+            Err(WatcherSendError::ResponseTooLarge)
+        );
+        server_task.abort();
+
+        // Case 1: Chunked Transfer-Encoding (no Content-Length) streaming > MAX_MCP_RESPONSE_BYTES
+        let chunk_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let chunk_addr = chunk_listener.local_addr().unwrap();
+        let chunk_server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = chunk_listener.accept().await {
+                let mut req_buf = vec![0u8; 4096];
+                let _ = sock.read(&mut req_buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n")
+                    .await;
+                let chunk_len = (MAX_MCP_RESPONSE_BYTES / 2) + 128;
+                let header = format!("{chunk_len:x}\r\n");
+                let payload = vec![b'y'; chunk_len];
+                for _ in 0..2 {
+                    if sock.write_all(header.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    if sock.write_all(&payload).await.is_err() {
+                        break;
+                    }
+                    if sock.write_all(b"\r\n").await.is_err() {
+                        break;
+                    }
+                }
+                let _ = sock.write_all(b"0\r\n\r\n").await;
+            }
+        });
+
+        let chunk_url = format!("http://{chunk_addr}");
+        let chunk_sender = MemorySender {
+            client: &client,
+            engram_url: &chunk_url,
+            api_key: None,
+            workspace: "watcher",
+            dry_run: false,
+            metrics: &metrics,
+        };
+        assert_eq!(
+            chunk_sender.send("ev2".into(), "note", vec![]).await,
+            Err(WatcherSendError::ResponseTooLarge)
+        );
+        assert_eq!(metrics.send_failed.load(Ordering::Relaxed), 2);
+        assert_eq!(metrics.sent_ok.load(Ordering::Relaxed), 0);
+
+        let _ = chunk_server.await;
     }
 }

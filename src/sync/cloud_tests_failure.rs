@@ -669,6 +669,27 @@ async fn v13_bidirectional_refuses_live_database() {
         b"remote newer snapshot",
         "live bidirectional refusal must never overwrite remote"
     );
+
+    // Stopping the worker after live-DB refusal must NOT trigger an unsolicited Push,
+    // overwrite remote, create a baseline sidecar, or clear sync_state.last_error.
+    worker.stop().await.unwrap();
+    assert_eq!(
+        store.snapshot().unwrap().body,
+        b"remote newer snapshot",
+        "worker.stop() after live-DB refusal must preserve remote snapshot"
+    );
+    assert!(
+        !dir.path().join(".live.db.engram-sync-baseline").exists(),
+        "failed live-DB bidirectional sync must not write a baseline sidecar on stop()"
+    );
+    assert!(
+        get_sync_status(&conn.lock())
+            .unwrap()
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("live database")),
+        "worker.stop() must not erase sync_state.last_error"
+    );
 }
 
 #[tokio::test]
@@ -745,6 +766,8 @@ async fn v13_bidirectional_bootstraps_push_then_pull_then_pulls_remote_advance_a
         store.snapshot().unwrap().body,
         b"SQLite format 3\0generation-2-from-B"
     );
+    worker_a.stop().await.unwrap();
+    worker_b.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -841,6 +864,30 @@ async fn v13_v14_bidirectional_detects_divergence_and_unlinked_conflict_unless_f
         store.snapshot().unwrap().body,
         b"SQLite format 3\0remote-diverged-2"
     );
+
+    // Stopping worker_a right after a rejected two-way conflict MUST NOT push local-diverged-2,
+    // advance the baseline sidecar, or erase last_error!
+    let baseline_path = dir_a.path().join(".engram.db.engram-sync-baseline");
+    let baseline_before_stop = std::fs::read_to_string(&baseline_path).unwrap();
+    worker_a.stop().await.unwrap();
+    assert_eq!(
+        store.snapshot().unwrap().body,
+        b"SQLite format 3\0remote-diverged-2",
+        "worker.stop() after Bidirectional conflict must never overwrite remote"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&baseline_path).unwrap(),
+        baseline_before_stop,
+        "worker.stop() after Bidirectional conflict must preserve shared baseline"
+    );
+    assert!(
+        get_sync_status(&conn_a.lock())
+            .unwrap()
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("conflict")),
+        "worker.stop() after Bidirectional conflict must preserve last_error"
+    );
 }
 
 #[tokio::test]
@@ -896,5 +943,101 @@ async fn v14_bidirectional_preserves_baseline_across_worker_restart_and_fails_cl
         store.snapshot().unwrap().etag,
         encrypted_etag,
         "remote validation error in Bidirectional must never fall through to push"
+    );
+    w2.stop().await.unwrap();
+    assert_eq!(
+        store.snapshot().unwrap().etag,
+        encrypted_etag,
+        "worker.stop() after remote validation error must preserve remote object"
+    );
+    assert!(
+        get_sync_status(&conn2.lock()).unwrap().last_error.is_some(),
+        "worker.stop() must preserve last_error after remote validation failure"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn baseline_sidecar_enforces_0600_mode_and_refuses_symlinks_on_load_and_save() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let store = InMemoryCloudStore::default();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("engram.db");
+    let sidecar = dir.path().join(".engram.db.engram-sync-baseline");
+    write(&db, b"SQLite format 3\0v1");
+
+    let conn = state_conn();
+    let cloud = CloudStorage::test_fixture_plaintext("bucket", "p.db", store.clone());
+    let worker = SyncWorker::start_with_cloud(db.clone(), cloud, 50, conn.clone());
+    worker
+        .sync(SyncDirection::Bidirectional, false)
+        .await
+        .unwrap();
+    wait_until(|| get_sync_status(&conn.lock()).unwrap().last_sync.is_some()).await;
+    worker.stop().await.unwrap();
+
+    let mode = std::fs::symlink_metadata(&sidecar)
+        .expect("baseline sidecar created")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "baseline sidecar must be owner-only 0600, got {mode:03o}"
+    );
+
+    // Replace sidecar with a symlink pointing to a victim file:
+    // 1) load_sync_baseline must refuse the symlink (treating local+remote divergence as unlinked conflict);
+    // 2) save_sync_baseline (on force=true) must refuse to overwrite the symlink or clobber the victim file!
+    let victim = dir.path().join("victim.json");
+    let saved_json = std::fs::read(&sidecar).unwrap();
+    write(&victim, &saved_json);
+    std::fs::remove_file(&sidecar).unwrap();
+    symlink(&victim, &sidecar).unwrap();
+
+    // Advance remote externally so if load_sync_baseline followed the symlink, Node would Pull;
+    // because load_sync_baseline refuses the symlink with O_NOFOLLOW, local+remote look unlinked -> conflict!
+    let ext = dir.path().join("ext.db");
+    write(&ext, b"SQLite format 3\0v2-remote");
+    CloudStorage::test_fixture_plaintext("bucket", "p.db", store.clone())
+        .upload(&ext)
+        .await
+        .unwrap();
+
+    let conn2 = state_conn();
+    let cloud2 = CloudStorage::test_fixture_plaintext("bucket", "p.db", store.clone());
+    let worker2 = SyncWorker::start_with_cloud(db.clone(), cloud2, 50, conn2.clone());
+    worker2
+        .sync(SyncDirection::Bidirectional, false)
+        .await
+        .unwrap();
+    wait_until(|| get_sync_status(&conn2.lock()).unwrap().last_error.is_some()).await;
+    let err = get_sync_status(&conn2.lock()).unwrap().last_error.unwrap();
+    assert!(
+        err.contains("conflict"),
+        "symlink baseline sidecar must be refused on load, producing unlinked conflict: {err}"
+    );
+
+    // Force push succeeds remotely, and save_sync_baseline must NOT follow the symlink to clobber `victim`!
+    write(&db, b"SQLite format 3\0v3-forced");
+    worker2
+        .sync(SyncDirection::Bidirectional, true)
+        .await
+        .unwrap();
+    wait_until(|| get_sync_status(&conn2.lock()).unwrap().last_error.is_none()).await;
+    worker2.stop().await.unwrap();
+
+    assert!(
+        std::fs::symlink_metadata(&sidecar)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "symlink must remain untouched"
+    );
+    assert_eq!(
+        std::fs::read(&victim).unwrap(),
+        saved_json,
+        "victim target of symlink must never be modified by save_sync_baseline"
     );
 }
