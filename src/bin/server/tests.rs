@@ -389,7 +389,11 @@ crate::engram_server_only! {
                 engram::embedding::enqueue_embedding_job(conn, id)?;
                 let embedding = embedder.embed(&input.content)?;
                 engram::embedding::persist_computed_embedding(
-                    conn, id, &input.content, &embedding, "test",
+                    conn,
+                    id,
+                    &input.content,
+                    &embedding,
+                    embedder.model_name(),
                 )?;
                 Ok(id)
             })
@@ -414,6 +418,43 @@ crate::engram_server_only! {
         let embedder = create_embedder(&EmbeddingConfig::default()).unwrap();
         for enabled in [false, true] {
             let (storage, id) = storage_with_one_embedded_memory(&embedder);
+            // Also seed a second memory persisted under a foreign model name with the same
+            // dimensions to verify V-10 model isolation during EngramHandler::new warmup.
+            let foreign_id = storage
+                .with_connection(|conn| {
+                    let input = CreateMemoryInput {
+                        content: "foreign vector space".to_string(),
+                        memory_type: MemoryType::Note,
+                        tags: vec![],
+                        metadata: Default::default(),
+                        importance: None,
+                        scope: Default::default(),
+                        workspace: None,
+                        tier: MemoryTier::Permanent,
+                        defer_embedding: true,
+                        ttl_seconds: None,
+                        dedup_mode: Default::default(),
+                        dedup_threshold: None,
+                        event_time: None,
+                        event_duration_seconds: None,
+                        trigger_pattern: None,
+                        summary_of_id: None,
+                        media_url: None,
+                    };
+                    let fid = engram::storage::queries::create_memory(conn, &input)?.id;
+                    engram::embedding::enqueue_embedding_job(conn, fid)?;
+                    let embedding = embedder.embed(&input.content)?;
+                    engram::embedding::persist_computed_embedding(
+                        conn,
+                        fid,
+                        &input.content,
+                        &embedding,
+                        "foreign-other-model",
+                    )?;
+                    Ok(fid)
+                })
+                .unwrap();
+
             let (progress_tx, _rx) = std::sync::mpsc::channel();
             let handler = EngramHandler::new(
                 storage,
@@ -426,6 +467,10 @@ crate::engram_server_only! {
                 handler.hnsw_index.read().contains(&id),
                 enabled,
                 "warmup must run iff hnsw_enabled (enabled={enabled})"
+            );
+            assert!(
+                !handler.hnsw_index.read().contains(&foreign_id),
+                "foreign model embedding must never be loaded into active model HNSW index"
             );
         }
     }

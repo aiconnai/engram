@@ -239,11 +239,8 @@ fn test_search_by_image_tool_is_registered() {
     );
 }
 
-/// Serializes the tests below that change `ENGRAM_MEDIA_BASE_DIR`.
-static MEDIA_BASE_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 fn with_media_base_dir_str<T>(base: Option<&str>, body: impl FnOnce() -> T) -> T {
-    let _guard = MEDIA_BASE_DIR_LOCK
+    let _guard = crate::mcp::permission::MEDIA_ENV_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let previous = std::env::var_os("ENGRAM_MEDIA_BASE_DIR");

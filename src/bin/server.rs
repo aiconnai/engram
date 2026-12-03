@@ -1594,6 +1594,7 @@ fn main() -> Result<()> {
 
     if drain_report.has_live_local_writer {
         tracing::warn!(
+            target = "engram::server",
             "Skipping final HNSW checkpoint and retaining StorageLock until process exit because a local writer thread exceeded shutdown deadline"
         );
         std::mem::forget(storage_lock);
@@ -1606,7 +1607,10 @@ fn main() -> Result<()> {
             &handler.hnsw_index,
             handler.embedder.model_name(),
         );
-        tracing::info!("Coordinated runtime shutdown complete");
+        tracing::info!(
+            target = "engram::server",
+            "Coordinated runtime shutdown complete"
+        );
         drop(handler);
         drop(storage);
         drop(storage_lock);

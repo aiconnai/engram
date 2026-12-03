@@ -20,6 +20,8 @@ pub mod error;
 pub mod graph;
 #[cfg(feature = "hooks")]
 pub mod hooks;
+#[cfg(feature = "http-client")]
+pub(crate) mod http_client;
 #[cfg(feature = "langfuse")]
 pub mod integrations;
 pub mod intelligence;

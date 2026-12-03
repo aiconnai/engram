@@ -159,11 +159,12 @@ fn v07_transport_both_stdio_eof_triggers_coordinated_http_and_daemon_shutdown() 
     let mut child = cmd.spawn().expect("spawn engram-server --transport both");
     let child_stdin = child.stdin.take().expect("piped stdin");
     let logs = Arc::new(Mutex::new(String::new()));
+    let mut reader_handles = Vec::new();
     if let Some(out) = child.stdout.take() {
-        spawn_reader(out, Arc::clone(&logs));
+        reader_handles.push(spawn_reader(out, Arc::clone(&logs)));
     }
     if let Some(err) = child.stderr.take() {
-        spawn_reader(err, Arc::clone(&logs));
+        reader_handles.push(spawn_reader(err, Arc::clone(&logs)));
     }
 
     wait_for_log(
@@ -214,6 +215,9 @@ fn v07_transport_both_stdio_eof_triggers_coordinated_http_and_daemon_shutdown() 
     }
 
     let status = exit_status.unwrap();
+    for handle in reader_handles {
+        let _ = handle.join();
+    }
     let captured_logs = logs.lock().unwrap().clone();
     assert!(
         status.success(),
@@ -247,7 +251,10 @@ fn run_cli(db_path: &str, args: &[&str]) -> std::process::Output {
     cmd.output().expect("run engram-cli")
 }
 
-fn spawn_reader(stream: impl Read + Send + 'static, logs: Arc<Mutex<String>>) {
+fn spawn_reader(
+    stream: impl Read + Send + 'static,
+    logs: Arc<Mutex<String>>,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut reader = BufReader::new(stream);
         loop {
@@ -261,7 +268,7 @@ fn spawn_reader(stream: impl Read + Send + 'static, logs: Arc<Mutex<String>>) {
                 }
             }
         }
-    });
+    })
 }
 
 fn wait_for_log(child: &mut Child, logs: &Arc<Mutex<String>>, needle: &str, timeout: Duration) {
