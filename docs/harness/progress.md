@@ -6,10 +6,10 @@
 | Active sprint | `Remediação pós-levantamento 2026-10-26` |
 | Active task | `remediation-2026-10-26` |
 | Active plan | `docs/harness/progress/2026-10-26-remediation.md` |
-| Last review | `2026-11-29 — post-review independente v4 Wave 2 W2-ONNX (tokenizers 1.0.0-rc.5 pure-Rust sem paste/onig_sys, .cargo/audit.toml vazio, RUSTSEC-2024-0436 aposentado) (subagente read-only com inputs obrigatórios de CODE_REVIEW_POLICY.md, REVIEW_VERDICT PASS): docs/harness/reviews/2026-11-29-remediation-2026-10-26-v4-post.md (cobre 5f9d2d53..70cb3c16 na branch fix/remove-paste-tokenizers). Parecer técnico independente, NÃO substitui receipts humanos H1 pendentes.` |
-| Last sensors | `2026-11-29T18:59:50Z status=pass mode=full duration_sec=539, sem exclusões, no commit 70cb3c16 (branch fix/remove-paste-tokenizers sobre main 5f9d2d53).` |
-| Last commit | `70cb3c16` |
-| Last live-state check | `2026-11-29 — bash docs/harness/bin/check-live-state.sh --progress docs/harness/progress.md após full PASS 539s em 70cb3c16; doctor PASS. Tag v0.24.1, registries externos e receipts humanos H1 pendentes.` |
+| Last review | `2026-12-03 — post-review independente v2 Etapa B (StorageLock pré-abertura, BackgroundSupervisor + TransportMode::Both, HNSW V-08..V-10 e isolamento engram-pdf-worker) (subagente read-only com inputs obrigatórios de CODE_REVIEW_POLICY.md, REVIEW_VERDICT PASS): docs/harness/reviews/2026-12-03-remediation-2026-10-26-v2-post.md (cobre d3f5a6be..3a69c8bc na branch fix/etapa-b-runtime-lifecycle). Parecer técnico independente, NÃO substitui receipts humanos H1 pendentes.` |
+| Last sensors | `2026-12-03T22:29:42Z status=pass mode=full duration_sec=452, sem exclusões, no commit 3a69c8bc (branch fix/etapa-b-runtime-lifecycle sobre main d3f5a6be).` |
+| Last commit | `3a69c8bc` |
+| Last live-state check | `2026-12-03 — bash docs/harness/bin/check-live-state.sh --progress docs/harness/progress.md após full PASS 452s em 3a69c8bc; doctor PASS. Tag v0.24.1, registries externos e receipts humanos H1 pendentes.` |
 
 > Resumo vivo, **≤150 linhas** (task H6). Orçamentos, medição e regras de retenção:
 > [`context-budget.md`](./context-budget.md). O texto anterior deste arquivo foi movido
@@ -25,7 +25,7 @@
 - **Handoff (2026-10-27), ler antes de agir**: [`progress/2026-10-27-remediation-handoff.md`](./progress/2026-10-27-remediation-handoff.md).
 - **Autorização atual** (owner, chat, 2026-12-03 `1`): executar **Etapa A** e **Etapa B** antes do corte da `v0.24.1` sobre `d3f5a6be`, abrindo PRs separados contra `main` com `sensors.sh` + review independente `PASS` ([Canvas Etapa B](canvas/2026-12-03-etapa-b-runtime-lifecycle.md)).
 - **Limites**: merge do PR em `main` exige todos os checks obrigatórios verdes no `HEAD` exato (nunca `--admin`); sem push de novas tags, criação de GitHub Release ou publicação externa em `crates.io`, `PyPI`, `npm` e `Homebrew` sem aprovação humana separada; receipts humanos `H1` permanecem pendentes (nunca fabricados); sem remoção de branches/worktrees, dados reais ou inferência paga. [Negativo do harness](./WHAT_WE_DONT_DO.md); [Gates](./GATES.md); [SPEC](./SPEC.md).
-- **Última evidência**: [Wave 2 `W2-ONNX` `tokenizers 1.0.0-rc.5`](./progress/2026-10-26-remediation.md#wave-2-w2-onnx-tokenizers-100-rc5--paste-retirement-2026-11-29): `70cb3c16` elimina `paste`, `macro_rules_attribute` e `onig_sys` de `Cargo.lock`, esvazia `.cargo/audit.toml`, reduz `advisory-exceptions.toml` a `1` registro (`RUSTSEC-2026-0543` `chrono`), passa `14/14` testes ONNX + `sensors.sh` `539s` e no [post-review v4 PASS](./reviews/2026-11-29-remediation-2026-10-26-v4-post.md).
+- **Última evidência**: [Etapa B ciclo de vida, `StorageLock` e HNSW](./progress/2026-10-26-remediation.md#etapa-b-runtime-lifecycle-storagelock-hnsw-recovery--pdf-worker-hardening-2026-12-03): `3a69c8bc` (`V-06`..`V-10`, `runtime_lifecycle_tests` `3/3`, `hnsw_sync` `10/10`, `pdf_worker` `11/11` + `2/2`, `engram-server` `9/9`, `engram-cli` `20/20`, `sensors.sh` full `452s` PASS e [post-review v2 PASS](./reviews/2026-12-03-remediation-2026-10-26-v2-post.md) sobre `main` `d3f5a6be`).
 - **Como retomar**: `bash docs/harness/bin/bootstrap.sh` → leitura obrigatória na ordem de
   `AGENTS.md`/`CLAUDE.md` (inalterada) → este arquivo → active plan →
   `bash docs/harness/bin/doctor.sh`. Seção histórica inteira, sem cortar parágrafo:

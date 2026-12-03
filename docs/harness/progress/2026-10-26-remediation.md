@@ -846,5 +846,12 @@ execute Etapa A and Etapa B in separate PRs against `main` with `sensors.sh` + i
   with `(model, dimensions, metric)` identity and lightweight missing-live-ID backfill, and `checkpoint_hnsw_logged`), and
   `engram-pdf-worker` `env_clear()` (`LLVM_PROFILE_FILE=/dev/null`) + `MAX_CONCURRENT_PDF_WORKERS = 4`
   ([`2026-12-03-etapa-b-runtime-lifecycle.md`](../canvas/2026-12-03-etapa-b-runtime-lifecycle.md)).
+- Post-review hardening (`ce99c41b` → `3a69c8bc`): aligned shutdown tracing target (`engram::server`) and reader-thread joins in
+  `runtime_lifecycle_tests` (`3/3` PASS), updated `server::tests::storage_with_one_embedded_memory` to `embedder.model_name()`
+  with foreign-model exclusion verification (`9/9` PASS), delegated `SnapshotAction::Load` CLI lock classification to
+  `LoadStrategy::from_str` (`20/20` PASS), and shared `src/http_client.rs` + `MEDIA_ENV_LOCK`.
+- Full `sensors.sh` at `2026-12-03T22:29:42Z` (`duration_sec=452`, `mode=full`, zero exclusions, on `3a69c8bc`) PASSED, and
+  independent post-review ([`2026-12-03-remediation-2026-10-26-v2-post.md`](../reviews/2026-12-03-remediation-2026-10-26-v2-post.md))
+  recorded `REVIEW_VERDICT: PASS` across `d3f5a6be..3a69c8bc`.
 - Merge into `main`, tag signing (`v0.24.1`), GitHub Release, external registries, branch/worktree deletion, and human `H1`
   receipts remain pending separate human decisions.
