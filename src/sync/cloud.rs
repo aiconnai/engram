@@ -34,7 +34,34 @@ mod backend;
 mod encryption_policy;
 #[cfg(test)]
 use backend::InMemoryCloudStore;
-use backend::{CloudBackend, CloudObject, UploadCondition};
+pub(super) use backend::UploadCondition;
+use backend::{CloudBackend, CloudObject};
+
+#[derive(Debug, Clone)]
+pub(super) struct UploadReceipt {
+    pub(super) bytes: u64,
+    pub(super) etag: Option<String>,
+    pub(super) sha256_hex: String,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ValidatedRemoteObject {
+    pub(super) body: Vec<u8>,
+    pub(super) etag: Option<String>,
+    pub(super) sha256_hex: String,
+}
+
+pub(super) fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 impl CloudStorage {
     /// Create from S3-compatible URI (s3://bucket/path/to/file.db)
     pub async fn from_uri(uri: &str, encrypt: bool) -> Result<Self> {
@@ -99,10 +126,22 @@ impl CloudStorage {
     /// [`Self::upload_snapshot`] (to upload the live database) or
     /// [`Self::upload_checked`] (to upload a separate file).
     pub async fn upload(&self, local_path: &Path) -> Result<u64> {
+        Ok(self.upload_with_receipt(local_path, None).await?.bytes)
+    }
+
+    pub(super) async fn upload_with_receipt(
+        &self,
+        local_path: &Path,
+        condition_override: Option<UploadCondition>,
+    ) -> Result<UploadReceipt> {
         refuse_hot_sqlite_target(local_path)?;
-        let condition = self.ensure_remote_object_is_replaceable().await?;
+        let condition = match condition_override {
+            Some(cond) => cond,
+            None => self.ensure_remote_object_is_replaceable().await?,
+        };
         let data = tokio::fs::read(local_path).await?;
         let size = data.len() as u64;
+        let sha256 = sha256_hex(&data);
 
         let (body, metadata) = if self.encrypt {
             (
@@ -119,7 +158,8 @@ impl CloudStorage {
             )
         };
 
-        self.backend
+        let etag = self
+            .backend
             .put_object(&self.bucket, &self.key, body, metadata, condition)
             .await?;
 
@@ -129,7 +169,11 @@ impl CloudStorage {
             crate::observability::redact::opaque(&self.bucket),
             crate::observability::redact::opaque(&self.key)
         );
-        Ok(size)
+        Ok(UploadReceipt {
+            bytes: size,
+            etag,
+            sha256_hex: sha256,
+        })
     }
 
     /// [`Self::upload`] for callers that hold the open [`crate::storage::Storage`]:
@@ -165,9 +209,32 @@ impl CloudStorage {
     /// directory entry: never point it at a database that is open (in this or
     /// another process); see the G1 note on [`Self::upload`].
     pub async fn download(&self, local_path: &Path) -> Result<u64> {
+        Ok(self.download_with_receipt(local_path).await?.0)
+    }
+
+    pub(super) async fn download_with_receipt(
+        &self,
+        local_path: &Path,
+    ) -> Result<(u64, String, Option<String>)> {
         refuse_hot_sqlite_target(local_path)?;
         let object = self.backend.get_object(&self.bucket, &self.key).await?;
+        let validated = self.validate_downloaded_object(object)?;
+        let size = self
+            .install_validated_download(local_path, validated.body)
+            .await?;
+        Ok((size, validated.sha256_hex, validated.etag))
+    }
 
+    pub(super) async fn fetch_validated_remote(&self) -> Result<Option<ValidatedRemoteObject>> {
+        if !self.backend.object_exists(&self.bucket, &self.key).await? {
+            return Ok(None);
+        }
+        let object = self.backend.get_object(&self.bucket, &self.key).await?;
+        self.validate_downloaded_object(object).map(Some)
+    }
+
+    fn validate_downloaded_object(&self, object: CloudObject) -> Result<ValidatedRemoteObject> {
+        let etag = object.etag.clone();
         let decrypted = if self.encrypt {
             self.decrypt_encrypted_object(&object)?
         } else if Self::has_encryption_identity(&object) {
@@ -181,7 +248,20 @@ impl CloudStorage {
         } else {
             object.body
         };
+        let sha = sha256_hex(&decrypted);
+        Ok(ValidatedRemoteObject {
+            body: decrypted,
+            etag,
+            sha256_hex: sha,
+        })
+    }
 
+    pub(super) async fn install_validated_download(
+        &self,
+        local_path: &Path,
+        decrypted: Vec<u8>,
+    ) -> Result<u64> {
+        refuse_hot_sqlite_target(local_path)?;
         let size = decrypted.len() as u64;
 
         // Ensure parent directory exists
@@ -276,7 +356,7 @@ impl CloudStorage {
 /// database: a non-empty `-wal`, or a `-shm` / `-journal` file, next to it
 /// means another connection (or an unclean shutdown) still owns state that
 /// opening/closing or replacing would corrupt (G1 / INVARIANTS #27).
-fn refuse_hot_sqlite_target(target: &Path) -> Result<()> {
+pub(super) fn refuse_hot_sqlite_target(target: &Path) -> Result<()> {
     let sidecar = |suffix: &str| {
         let mut name = target.as_os_str().to_os_string();
         name.push(suffix);

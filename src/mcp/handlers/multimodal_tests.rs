@@ -161,7 +161,6 @@ fn test_validate_media_path_rejects_dotdot() {
 
 #[test]
 fn test_validate_media_path_rejects_traversal_with_base_dir() {
-    // Set a base dir under the shared env lock and verify that a traversal path is rejected
     let result = with_media_base_dir_str(Some("/tmp"), || {
         super::validate_media_path("../../../etc/passwd")
     });
@@ -173,7 +172,6 @@ fn test_validate_media_path_rejects_traversal_with_base_dir() {
 
 #[test]
 fn test_validate_media_path_accepts_valid_path_no_base() {
-    // A valid existing path without base dir should pass.
     let result = with_media_base_dir_str(None, || super::validate_media_path("/tmp"));
     assert!(
         result.is_ok(),
