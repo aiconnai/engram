@@ -413,6 +413,34 @@ pub async fn serve_http(
     http_rate_limit_burst: u64,
     http_rate_limit_key: Option<String>,
 ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    serve_http_with_shutdown(
+        handler,
+        addr,
+        api_key,
+        realtime,
+        http_rate_limit_rps,
+        http_rate_limit_burst,
+        http_rate_limit_key,
+        crate::mcp::shutdown_signal(),
+    )
+    .await
+}
+
+/// Start the axum HTTP server on `addr` with an explicit graceful-shutdown future.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_http_with_shutdown<F>(
+    handler: Arc<dyn McpHandler>,
+    addr: SocketAddr,
+    api_key: Option<String>,
+    realtime: Option<RealtimeManager>,
+    http_rate_limit_rps: u64,
+    http_rate_limit_burst: u64,
+    http_rate_limit_key: Option<String>,
+    shutdown: F,
+) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     let api_key = normalize_api_key(api_key);
     if !addr.ip().is_loopback() && api_key.is_none() {
         return Err(std::io::Error::new(
@@ -439,7 +467,7 @@ pub async fn serve_http(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(crate::mcp::shutdown_signal())
+    .with_graceful_shutdown(shutdown)
     .await?;
     Ok(())
 }

@@ -434,8 +434,8 @@ Após o merge do PR `#285` (`5f9d2d53`, `9/9` workflows push na `main` verdes), 
 
 Após o merge do PR `#286` (`d3f5a6be`, `9/9` workflows push na `main` verdes) e a revisão arquitetural `v1.0`, o owner
 autorizou (`1`, chat, `2026-12-03`, decisões `A3` e `A4`) executar **Etapa A + Etapa B** pela via nativa AGY antes do
-`v0.24.1` e abrir PRs pequenas com gates completos:
-- **Escopo autorizado (Etapa A)**: corrigir `engram-watcher` (`src/bin/watcher.rs`) para enviar o envelope canônico MCP
+`v0.24.1` e abrir PRs pequenas com gates completos (com autorização posterior de merge `1` em `2026-12-04` após `27/27` checks verdes):
+- **Escopo autorizado (Etapa A, mesclado no PR `#287` em `7ca53b8b`)**: corrigir `engram-watcher` (`src/bin/watcher.rs`) para enviar o envelope canônico MCP
   `"method": "tools/call"` (`memory_create`) a `/v1/mcp` com fallback `ENGRAM_HTTP_API_KEY`, validar correlação de `id`,
   ausência de erro JSON-RPC/`ToolCallResult.isError` e `id > 0` antes de registrar sucesso (`V-01`..`V-03`), substituir
   `unbounded_channel` por fila limitada não-bloqueante (`1.024` itens / `16 MiB` UTF-8 com guard RAII `Drop` e drenagem
@@ -444,9 +444,14 @@ autorizou (`1`, chat, `2026-12-03`, decisões `A3` e `A4`) executar **Etapa A + 
   push, convergindo snapshots offline via `SHA-256` + `ETag` condicional contra sidecar atômico `0600` e exigindo
   `force=true` em divergência, `V-13`..`V-14`), documentar em
   [`2026-12-03-adr-06-bidirectional-sync-and-mcp-contracts.md`](../adr/2026-12-03-adr-06-bidirectional-sync-and-mcp-contracts.md)
-  e [`2026-12-03-etapa-a-observable-contracts.md`](canvas/2026-12-03-etapa-a-observable-contracts.md), e abrir PR contra
-  `main` após `sensors.sh` e review independente.
-- **Fora de escopo / pendências preservadas**: merge em `main` aguarda checks obrigatórios verdes e decisão do owner;
-  Etapa B (`StorageLock`, supervisor de shutdown e barreira/modelo HNSW) segue em PR separada; tags de release,
-  GitHub Release, publicação externa em registries, remoção de branches/worktrees e receipts humanos `H1` permanecem
-  **pendentes** (nunca fabricados).
+  e [`2026-12-03-etapa-a-observable-contracts.md`](canvas/2026-12-03-etapa-a-observable-contracts.md), e mesclar na `main` (`#287`).
+
+## Execução da Etapa B (`V-06`..`V-10`: `StorageLock` pré-abertura, supervisor de ciclo de vida, garantias de HNSW e isolamento do `engram-pdf-worker`) (`2026-12-03`..`2026-12-04`)
+
+Após o merge do PR `#287` (`7ca53b8b`) na `main` e autorização do owner (`1`, chat, `2026-12-04`) para mesclar os PRs `#287` e `#288` com todos os checks obrigatórios verdes:
+- **Escopo autorizado da Etapa B (`#288`)**:
+  - `V-06` (`I-01` / `I-08`): adquirir `StorageLock` sobre o diretório pai canônico (`0700` para diretórios criados, `0600` + `O_NOFOLLOW | O_CLOEXEC` para `.lock`) **antes** de `Storage::open` em `engram-server` e nos fluxos mutantes/contínuos do `engram-cli`, preservando comandos read-only livres de contenção;
+  - `V-07`: supervisionar threads/runtimes de background e coordenar o encerramento gracioso do listener HTTP (`serve_http_with_shutdown`) quando `stdio` encerra por `EOF` em `TransportMode::Both` (incluindo execução supervisionada de `dream-phase` sem `tokio::spawn` fora de runtime e retenção de `StorageLock` caso algum writer local exceda o deadline de drain);
+  - `V-08`, `V-09`, `V-10`: fechar a janela `persist -> observer -> checkpoint` com barreira de quiescência e backfill leve de IDs vivos em `warmup_hnsw_for_model`, tornar observáveis falhas de leitura/escrita de checkpoints (`checkpoint_hnsw_logged`), e isolar índices HNSW por `(model, dimensions, metric)`;
+  - endurecer `engram-pdf-worker` com `env_clear()` (`LLVM_PROFILE_FILE=/dev/null`) e semáforo de concorrência (`MAX_CONCURRENT_PDF_WORKERS = 4`), mantendo `SCHEMA_VERSION = 49` inalterado, documentar em [`2026-12-03-etapa-b-runtime-lifecycle.md`](canvas/2026-12-03-etapa-b-runtime-lifecycle.md) e mesclar `#288` na `main` após CI verde.
+- **Fora de escopo / pendências preservadas**: assinatura/push da tag `v0.24.1`, criação de GitHub Release, publicação externa em `crates.io`, PyPI, npm ou Homebrew, remoção de branches/worktrees e receipts humanos `H1` permanecem **pendentes** (nunca fabricados).

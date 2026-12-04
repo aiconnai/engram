@@ -280,9 +280,16 @@ impl EngramHandler {
 
         // HNSW is opt-in: skip the warmup (full DB replay) when it is disabled.
         if search_config.hnsw_enabled {
-            let _ = storage.with_connection(|conn| {
-                engram::search::warmup_hnsw_from_db(conn, &mut hnsw_index.write())
-            });
+            let model_name = embedder.model_name();
+            if let Err(e) = storage.with_connection(|conn| {
+                engram::search::warmup_hnsw_for_model(conn, &mut hnsw_index.write(), model_name)
+            }) {
+                tracing::warn!(
+                    model = %model_name,
+                    error = %engram::observability::redact::redacted(&e),
+                    "HNSW warmup from SQLite failed; continuing with empty in-memory index"
+                );
+            }
         }
 
         Self {
@@ -741,6 +748,244 @@ impl McpHandler for EngramHandler {
 /// Drain cycles between two HNSW-vs-SQLite reconciliations.
 const HNSW_SYNC_EVERY_N_CYCLES: u32 = 10;
 
+/// Bounded wait for supervised background workers and secondary transports on shutdown.
+const SHUTDOWN_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Clone)]
+struct ShutdownToken {
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    sleep_lock: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    async_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl ShutdownToken {
+    fn new() -> Self {
+        let (async_tx, _) = tokio::sync::watch::channel(false);
+        Self {
+            flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sleep_lock: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+            async_tx,
+        }
+    }
+
+    fn initiate(&self) {
+        self.flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        {
+            let (lock, cvar) = &*self.sleep_lock;
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            cvar.notify_all();
+        }
+        let _ = self.async_tx.send(true);
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.flag.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn wait_interval(&self, duration: std::time::Duration) -> bool {
+        if self.is_shutting_down() {
+            return false;
+        }
+        let (lock, cvar) = &*self.sleep_lock;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard {
+            return false;
+        }
+        let (guard, _) = cvar
+            .wait_timeout_while(guard, duration, |stopped| !*stopped)
+            .unwrap_or_else(|e| e.into_inner());
+        !*guard && !self.is_shutting_down()
+    }
+
+    fn subscribe_async(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.async_tx.subscribe()
+    }
+}
+
+async fn wait_for_shutdown_watch(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
+struct WorkerDoneGuard {
+    done: Arc<std::sync::atomic::AtomicBool>,
+    notify: Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
+}
+
+impl Drop for WorkerDoneGuard {
+    fn drop(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (lock, cvar) = &*self.notify;
+        let mut completed = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *completed = completed.saturating_add(1);
+        cvar.notify_all();
+    }
+}
+
+struct SupervisedWorker {
+    name: &'static str,
+    mutates_local_storage: bool,
+    done: Arc<std::sync::atomic::AtomicBool>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+struct ShutdownDrainReport {
+    has_live_local_writer: bool,
+}
+
+struct BackgroundSupervisor {
+    token: ShutdownToken,
+    done_notify: Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
+    workers: Vec<SupervisedWorker>,
+}
+
+impl BackgroundSupervisor {
+    fn new() -> Self {
+        Self {
+            token: ShutdownToken::new(),
+            done_notify: Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new())),
+            workers: Vec::new(),
+        }
+    }
+
+    fn token(&self) -> ShutdownToken {
+        self.token.clone()
+    }
+
+    fn spawn<F>(&mut self, name: &'static str, mutates_local_storage: bool, f: F)
+    where
+        F: FnOnce(ShutdownToken) + Send + 'static,
+    {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = WorkerDoneGuard {
+            done: Arc::clone(&done),
+            notify: Arc::clone(&self.done_notify),
+        };
+        let token = self.token.clone();
+        let handle = std::thread::Builder::new()
+            .name(format!("engram-{name}"))
+            .spawn(move || {
+                let _done_guard = guard;
+                f(token);
+            })
+            .expect("Failed to spawn supervised background worker");
+        self.workers.push(SupervisedWorker {
+            name,
+            mutates_local_storage,
+            done,
+            handle,
+        });
+    }
+
+    fn shutdown_and_drain(&mut self, timeout: std::time::Duration) -> ShutdownDrainReport {
+        self.token.initiate();
+        let total = self.workers.len();
+        if total > 0 {
+            let deadline = std::time::Instant::now() + timeout;
+            let (lock, cvar) = &*self.done_notify;
+            let mut completed = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while *completed < total {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let wait = deadline.saturating_duration_since(now);
+                let (guard, timed_out) = cvar
+                    .wait_timeout(completed, wait)
+                    .unwrap_or_else(|e| e.into_inner());
+                completed = guard;
+                if timed_out.timed_out() {
+                    break;
+                }
+            }
+        }
+
+        let mut has_live_local_writer = false;
+        for worker in self.workers.drain(..) {
+            if worker.done.load(std::sync::atomic::Ordering::SeqCst) {
+                if worker.handle.join().is_err() {
+                    tracing::error!(
+                        worker = worker.name,
+                        "Supervised background worker panicked"
+                    );
+                }
+            } else {
+                tracing::warn!(
+                    worker = worker.name,
+                    mutates_local_storage = worker.mutates_local_storage,
+                    "Background worker did not finish before shutdown deadline"
+                );
+                if worker.mutates_local_storage {
+                    has_live_local_writer = true;
+                }
+            }
+        }
+        ShutdownDrainReport {
+            has_live_local_writer,
+        }
+    }
+}
+
+/// Coordinates post-commit HNSW observer updates against checkpoint serialization (V-08 / V-09).
+struct HnswMutationGate {
+    inflight: std::sync::Mutex<usize>,
+    cvar: std::sync::Condvar,
+}
+
+struct HnswMutationPermit<'a>(&'a HnswMutationGate);
+
+impl Drop for HnswMutationPermit<'_> {
+    fn drop(&mut self) {
+        let mut count = self.0.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.0.cvar.notify_all();
+        }
+    }
+}
+
+impl HnswMutationGate {
+    fn new() -> Self {
+        Self {
+            inflight: std::sync::Mutex::new(0),
+            cvar: std::sync::Condvar::new(),
+        }
+    }
+
+    fn enter(&self) -> HnswMutationPermit<'_> {
+        let mut count = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        *count += 1;
+        HnswMutationPermit(self)
+    }
+
+    fn wait_quiescent(&self, timeout: std::time::Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut count = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        while *count > 0 {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let wait = deadline.saturating_duration_since(now);
+            let (guard, timed_out) = self
+                .cvar
+                .wait_timeout(count, wait)
+                .unwrap_or_else(|e| e.into_inner());
+            count = guard;
+            if timed_out.timed_out() {
+                break;
+            }
+        }
+    }
+}
+
 /// Search configuration for the server: defaults plus the explicit HNSW opt-in.
 fn search_config_for(hnsw_enabled: bool) -> SearchConfig {
     SearchConfig {
@@ -784,13 +1029,15 @@ fn main() -> Result<()> {
         sync_debounce_ms: args.sync_debounce_ms,
     };
 
-    // Open storage
+    // Singleton lock: acquire BEFORE opening, creating, or migrating SQLite (#24, V-06 / I-01).
+    // Held until all supervised writers and final HNSW checkpoint complete.
+    let storage_lock = engram::storage::StorageLock::acquire(&config.db_path, "engram-server")?;
+
+    // Open storage under exclusive singleton ownership
     let storage = Storage::open(config.clone())?;
 
-    // Singleton lock: only one mutating worker/server may own a storage path
-    // (#24). Held for the lifetime of `main`; released automatically on exit.
-    // A second server on the same path exits here with a clear error.
-    let _storage_lock = engram::storage::StorageLock::acquire(&config.db_path, "engram-server")?;
+    let mut supervisor = BackgroundSupervisor::new();
+    let hnsw_mutation_gate = Arc::new(HnswMutationGate::new());
 
     // Check for storage mode warning
     if let Some(warning) = storage.storage_mode_warning() {
@@ -827,10 +1074,16 @@ fn main() -> Result<()> {
                 meili_indexer_for_handler = Some(indexer.clone());
 
                 let indexer_bg = indexer.clone();
-                std::thread::spawn(move || {
+                supervisor.spawn("meili-indexer", false, move |token| {
                     let rt =
                         tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
-                    rt.block_on(indexer_bg.start());
+                    let mut rx = token.subscribe_async();
+                    rt.block_on(async move {
+                        tokio::select! {
+                            _ = indexer_bg.start() => {}
+                            _ = wait_for_shutdown_watch(&mut rx) => {}
+                        }
+                    });
                 });
             } else {
                 tracing::info!(
@@ -905,17 +1158,16 @@ fn main() -> Result<()> {
         let cleanup_storage = storage.clone();
         let cleanup_hnsw = handler.hnsw_index.clone();
         let cleanup_hnsw_enabled = handler.search_config.hnsw_enabled;
+        let cleanup_model = handler.embedder.model_name().to_string();
         let interval = std::time::Duration::from_secs(args.cleanup_interval_seconds);
 
-        std::thread::spawn(move || {
+        supervisor.spawn("memory-cleanup", true, move |token| {
             tracing::info!(
                 "Memory cleanup thread started (interval: {}s)",
                 interval.as_secs()
             );
 
-            loop {
-                std::thread::sleep(interval);
-
+            while token.wait_interval(interval) {
                 match cleanup_storage.with_transaction(|conn| {
                     engram::storage::queries::cleanup_expired_memories(conn)
                 }) {
@@ -923,9 +1175,10 @@ fn main() -> Result<()> {
                         if deleted > 0 {
                             tracing::info!("Cleaned up {} expired memories", deleted);
                             if cleanup_hnsw_enabled {
-                                engram::search::hnsw_sync::sync_hnsw_logged(
+                                engram::search::hnsw_sync::sync_hnsw_for_model_logged(
                                     &cleanup_storage,
                                     &cleanup_hnsw,
+                                    &cleanup_model,
                                 );
                             }
                         }
@@ -938,6 +1191,7 @@ fn main() -> Result<()> {
                     }
                 }
             }
+            tracing::info!("Memory cleanup thread stopped");
         });
     }
 
@@ -953,11 +1207,13 @@ fn main() -> Result<()> {
         let drain_embedder = embedder.clone();
         let drain_hnsw = handler.hnsw_index.clone();
         let sync_hnsw = handler.hnsw_index.clone();
+        let drain_gate = Arc::clone(&hnsw_mutation_gate);
+        let drain_model = handler.embedder.model_name().to_string();
         let hnsw_enabled = handler.search_config.hnsw_enabled;
         let interval = std::time::Duration::from_secs(args.embedding_drain_interval_seconds);
         let batch_size = args.embedding_drain_batch_size;
 
-        std::thread::spawn(move || {
+        supervisor.spawn("embedding-drain", true, move |token| {
             tracing::info!(
                 "Embedding drain thread started (interval: {}s, batch: {})",
                 interval.as_secs(),
@@ -974,33 +1230,38 @@ fn main() -> Result<()> {
 
             let mut cycles_since_hnsw_sync: u32 = 0;
             loop {
-                // run_embedding_drain_cycle owns its lock discipline — it
-                // releases the connection lock around the embed_batch call
-                // so other DB ops aren't blocked by the network round-trip.
-                // Logs the outcome with the error class only (provider
-                // messages can echo memory text); see `observability::redact`.
-                engram::embedding::run_embedding_drain_cycle_logged(
-                    &drain_storage,
-                    drain_embedder.as_ref(),
-                    batch_size,
-                    &hygiene,
-                    &index_persisted,
-                );
-                // Memories also leave the searchable set through paths that
-                // never touch the index (expiry, supersede, merge, GC, content
-                // rewrites): reconcile against SQLite and bound tombstones.
-                // Search re-validates every candidate against SQLite, so this
-                // only reclaims memory and beam width: run it every few cycles
-                // rather than scanning the whole index twice a minute.
+                if token.is_shutting_down() {
+                    break;
+                }
+                {
+                    let _permit = drain_gate.enter();
+                    engram::embedding::run_embedding_drain_cycle_logged(
+                        &drain_storage,
+                        drain_embedder.as_ref(),
+                        batch_size,
+                        &hygiene,
+                        &index_persisted,
+                    );
+                }
+                if token.is_shutting_down() {
+                    break;
+                }
                 if hnsw_enabled {
                     if cycles_since_hnsw_sync == 0 {
-                        engram::search::hnsw_sync::sync_hnsw_logged(&drain_storage, &sync_hnsw);
+                        engram::search::hnsw_sync::sync_hnsw_for_model_logged(
+                            &drain_storage,
+                            &sync_hnsw,
+                            &drain_model,
+                        );
                     }
                     cycles_since_hnsw_sync =
                         (cycles_since_hnsw_sync + 1) % HNSW_SYNC_EVERY_N_CYCLES;
                 }
-                std::thread::sleep(interval);
+                if !token.wait_interval(interval) {
+                    break;
+                }
             }
+            tracing::info!("Embedding drain thread stopped");
         });
     }
 
@@ -1012,7 +1273,7 @@ fn main() -> Result<()> {
         let max_imp = args.compression_max_importance;
         let min_acc = args.compression_min_access;
 
-        std::thread::spawn(move || {
+        supervisor.spawn("compression-scheduler", true, move |token| {
             tracing::info!(
                 "Compression scheduler started (interval: {}s, max_age: {}d, max_importance: {}, min_access: {})",
                 interval.as_secs(),
@@ -1021,9 +1282,7 @@ fn main() -> Result<()> {
                 min_acc,
             );
 
-            loop {
-                std::thread::sleep(interval);
-
+            while token.wait_interval(interval) {
                 match compression_storage.with_transaction(|conn| {
                     engram::storage::queries::compress_old_memories(
                         conn, max_age, max_imp, min_acc, 100, // batch limit per cycle
@@ -1045,24 +1304,45 @@ fn main() -> Result<()> {
                     }
                 }
             }
+            tracing::info!("Compression scheduler stopped");
         });
     }
 
-    // Start Dream Phase scheduler if enabled
+    // Start Dream Phase scheduler if enabled (supervised OS thread so synchronous
+    // main() never panics calling bare tokio::spawn outside an active Tokio runtime).
     #[cfg(feature = "dream-phase")]
     if args.dream_interval_seconds > 0 {
-        let dream_storage = Arc::new(storage.clone());
+        let dream_storage = storage.clone();
+        let dream_interval = std::time::Duration::from_secs(args.dream_interval_seconds);
         let dream_config = engram::dream::DreamConfig {
-            interval: std::time::Duration::from_secs(args.dream_interval_seconds),
+            interval: dream_interval,
             ..Default::default()
         };
 
-        // The scheduler runs in its own Tokio task
-        engram::dream::spawn_scheduler(dream_storage, dream_config);
-        tracing::info!(
-            "Dream Phase scheduler started (interval: {}s)",
-            args.dream_interval_seconds
-        );
+        supervisor.spawn("dream-phase", true, move |token| {
+            tracing::info!(
+                "Dream Phase scheduler started (interval: {}s)",
+                dream_interval.as_secs()
+            );
+            while token.wait_interval(dream_interval) {
+                let report = engram::dream::run_once_all(&dream_storage, &dream_config);
+                tracing::info!(
+                    target = "engram::dream",
+                    workspaces = report.workspaces.len(),
+                    errors = report.errors.len(),
+                    duration_ms = (report.finished_at - report.started_at).num_milliseconds(),
+                    "Dream Phase pass complete"
+                );
+                for err in &report.errors {
+                    tracing::warn!(
+                        target = "engram::dream",
+                        error = %engram::observability::redact::opaque(err),
+                        "Dream Phase workspace failed"
+                    );
+                }
+            }
+            tracing::info!("Dream Phase scheduler stopped");
+        });
     }
 
     // Start background cloud sync worker if configured
@@ -1071,7 +1351,7 @@ fn main() -> Result<()> {
         if config.auto_sync && config.sync_debounce_ms > 0 && config.db_path != ":memory:" {
             let sync_config = config.clone();
             let cloud_uri = cloud_uri.clone();
-            std::thread::spawn(move || {
+            supervisor.spawn("cloud-sync", true, move |token| {
                 let pool = match engram::storage::StoragePool::new(sync_config.clone(), 1) {
                     Ok(p) => p,
                     Err(e) => {
@@ -1093,6 +1373,7 @@ fn main() -> Result<()> {
                         return;
                     }
                 };
+                let mut rx = token.subscribe_async();
                 rt.block_on(async move {
                     let db_path = std::path::PathBuf::from(&sync_config.db_path);
                     let interval =
@@ -1122,7 +1403,15 @@ fn main() -> Result<()> {
                         }
                     }
                     loop {
-                        tokio::time::sleep(interval).await;
+                        tokio::select! {
+                            _ = tokio::time::sleep(interval) => {}
+                            _ = wait_for_shutdown_watch(&mut rx) => {
+                                if let Some(w) = worker.take() {
+                                    let _ = w.stop().await;
+                                }
+                                break;
+                            }
+                        }
                         if worker.is_none() {
                             match engram::sync::SyncWorker::start(
                                 db_path.clone(),
@@ -1156,6 +1445,7 @@ fn main() -> Result<()> {
                             }
                         }
                     }
+                    tracing::info!("Cloud sync worker thread stopped");
                 });
             });
         }
@@ -1169,17 +1459,23 @@ fn main() -> Result<()> {
         if let Some(ref manager) = realtime_manager {
             let ws_manager = manager.clone();
             let ws_auth_key = args.ws_auth_key.clone();
-            std::thread::spawn(move || {
+            supervisor.spawn("websocket-server", false, move |token| {
                 let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
-                rt.block_on(async {
+                let mut rx = token.subscribe_async();
+                rt.block_on(async move {
                     let ws_server =
                         RealtimeServer::new(ws_manager, ws_addr).with_auth_key(ws_auth_key);
                     tracing::info!("WebSocket server starting on {}...", ws_addr);
-                    if let Err(e) = ws_server.start().await {
-                        tracing::error!(
-                            error = %engram::observability::redact::io_class(&e),
-                            "WebSocket server error"
-                        );
+                    tokio::select! {
+                        res = ws_server.start() => {
+                            if let Err(e) = res {
+                                tracing::error!(
+                                    error = %engram::observability::redact::io_class(&e),
+                                    "WebSocket server error"
+                                );
+                            }
+                        }
+                        _ = wait_for_shutdown_watch(&mut rx) => {}
                     }
                 });
             });
@@ -1196,20 +1492,33 @@ fn main() -> Result<()> {
     tracing::info!("  - IntegrationOrchestrator: Active");
 
     let res = match args.transport {
-        TransportMode::Stdio => server.run(),
+        TransportMode::Stdio => {
+            let r = server.run();
+            drop(server);
+            r
+        }
         TransportMode::Http => {
+            drop(server);
+            let http_handler = handler.clone();
             let http_addr = SocketAddr::new(args.http_bind_address, args.http_port);
+            let mut shutdown_rx = supervisor.token().subscribe_async();
             let rt = tokio::runtime::Runtime::new()
                 .map_err(|e| engram::error::EngramError::Internal(e.to_string()))?;
-            rt.block_on(async {
-                http_transport::serve_http(
-                    handler.clone(),
+            rt.block_on(async move {
+                http_transport::serve_http_with_shutdown(
+                    http_handler,
                     http_addr,
                     args.http_api_key,
                     realtime_manager,
                     args.http_rate_limit_rps,
                     args.http_rate_limit_burst,
                     args.http_rate_limit_key,
+                    async move {
+                        tokio::select! {
+                            _ = engram::mcp::shutdown_signal() => {}
+                            _ = wait_for_shutdown_watch(&mut shutdown_rx) => {}
+                        }
+                    },
                 )
                 .await
                 .map_err(|e| engram::error::EngramError::Internal(e.to_string()))
@@ -1220,19 +1529,29 @@ fn main() -> Result<()> {
             let http_addr = SocketAddr::new(args.http_bind_address, args.http_port);
             let http_api_key = args.http_api_key.clone();
             let http_realtime = realtime_manager.clone();
+            let rps = args.http_rate_limit_rps;
+            let burst = args.http_rate_limit_burst;
+            let rl_key = args.http_rate_limit_key.clone();
 
-            std::thread::spawn(move || {
+            supervisor.spawn("http-transport", true, move |token| {
                 let rt = tokio::runtime::Runtime::new()
                     .expect("Failed to create HTTP transport runtime");
-                rt.block_on(async {
-                    if let Err(e) = http_transport::serve_http(
+                let mut rx = token.subscribe_async();
+                rt.block_on(async move {
+                    if let Err(e) = http_transport::serve_http_with_shutdown(
                         http_handler,
                         http_addr,
                         http_api_key,
                         http_realtime,
-                        args.http_rate_limit_rps,
-                        args.http_rate_limit_burst,
-                        args.http_rate_limit_key,
+                        rps,
+                        burst,
+                        rl_key,
+                        async move {
+                            tokio::select! {
+                                _ = engram::mcp::shutdown_signal() => {}
+                                _ = wait_for_shutdown_watch(&mut rx) => {}
+                            }
+                        },
                     )
                     .await
                     {
@@ -1241,14 +1560,18 @@ fn main() -> Result<()> {
                             "HTTP transport error"
                         );
                     }
+                    token.initiate();
                 });
             });
 
-            // Run stdio in the main thread
-            server.run()
+            // Run stdio in the main thread; EOF triggers coordinated shutdown below.
+            let r = server.run();
+            drop(server);
+            r
         }
         #[cfg(feature = "grpc")]
         TransportMode::Grpc => {
+            drop(server);
             use engram::mcp::grpc_transport;
 
             let grpc_addr = SocketAddr::new(args.grpc_bind_address, args.grpc_port);
@@ -1267,14 +1590,31 @@ fn main() -> Result<()> {
         }
     };
 
-    // Save final HNSW checkpoint on shutdown if vectors exist (lock order: storage -> hnsw_index)
-    let _ = storage.with_connection(|conn| {
-        let hnsw = handler.hnsw_index.read();
-        if !hnsw.is_empty() {
-            engram::search::checkpoint_hnsw_to_db(conn, &hnsw, "default")?;
+    let drain_report = supervisor.shutdown_and_drain(SHUTDOWN_DRAIN_TIMEOUT);
+
+    if drain_report.has_live_local_writer {
+        tracing::warn!(
+            target = "engram::server",
+            "Skipping final HNSW checkpoint and retaining StorageLock until process exit because a local writer thread exceeded shutdown deadline"
+        );
+        std::mem::forget(storage_lock);
+    } else {
+        if handler.search_config.hnsw_enabled {
+            hnsw_mutation_gate.wait_quiescent(std::time::Duration::from_secs(1));
         }
-        Ok(())
-    });
+        let _ = engram::search::checkpoint_hnsw_logged(
+            &storage,
+            &handler.hnsw_index,
+            handler.embedder.model_name(),
+        );
+        tracing::info!(
+            target = "engram::server",
+            "Coordinated runtime shutdown complete"
+        );
+        drop(handler);
+        drop(storage);
+        drop(storage_lock);
+    }
 
     res
 }

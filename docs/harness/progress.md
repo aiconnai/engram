@@ -6,10 +6,10 @@
 | Active sprint | `Remediação pós-levantamento 2026-10-26` |
 | Active task | `remediation-2026-10-26` |
 | Active plan | `docs/harness/progress/2026-10-26-remediation.md` |
-| Last review | `2026-12-03 — post-review independente Etapa A (engram-watcher tools/call + fila 1024/16 MiB + ADR-06 Bidirectional/force + sidecar 0600 O_NOFOLLOW + http_client loopback-safe) (subagente read-only com inputs obrigatórios de CODE_REVIEW_POLICY.md, REVIEW_VERDICT PASS): docs/harness/reviews/2026-12-03-remediation-2026-10-26-post.md (cobre d3f5a6be..36a1cacc na branch fix/etapa-a-observable-contracts). Parecer técnico independente, NÃO substitui receipts humanos H1 pendentes.` |
-| Last sensors | `2026-12-03T22:27:47Z status=pass mode=full duration_sec=417, sem exclusões, no commit 36a1cacc (branch fix/etapa-a-observable-contracts sobre main d3f5a6be).` |
-| Last commit | `36a1cacc` |
-| Last live-state check | `2026-12-03 — bash docs/harness/bin/check-live-state.sh --progress docs/harness/progress.md após full PASS 417s em 36a1cacc; doctor PASS. Tag v0.24.1, registries externos e receipts humanos H1 pendentes.` |
+| Last review | `2026-12-03 — post-review independente v2 Etapa B (StorageLock pré-abertura, BackgroundSupervisor + TransportMode::Both, HNSW V-08..V-10 e isolamento engram-pdf-worker) (subagente read-only com inputs obrigatórios de CODE_REVIEW_POLICY.md, REVIEW_VERDICT PASS): docs/harness/reviews/2026-12-03-remediation-2026-10-26-v2-post.md (cobre d3f5a6be..3a69c8bc na branch fix/etapa-b-runtime-lifecycle). Parecer técnico independente, NÃO substitui receipts humanos H1 pendentes.` |
+| Last sensors | `2026-12-03T22:29:42Z status=pass mode=full duration_sec=452, sem exclusões, no commit 3a69c8bc (branch fix/etapa-b-runtime-lifecycle).` |
+| Last commit | `3a69c8bc` |
+| Last live-state check | `2026-12-04 — bash docs/harness/bin/check-live-state.sh --progress docs/harness/progress.md após merge da main 7ca53b8b (#287); doctor PASS. Tag v0.24.1, registries externos e receipts humanos H1 pendentes.` |
 
 > Resumo vivo, **≤150 linhas** (task H6). Orçamentos, medição e regras de retenção:
 > [`context-budget.md`](./context-budget.md). O texto anterior deste arquivo foi movido
@@ -23,9 +23,9 @@
   pipeline, claims públicos). [SPEC](./SPEC.md); [plano](./plans/2026-10-26-remediation-plan.md);
   log ativo [`progress/2026-10-26-remediation.md`](./progress/2026-10-26-remediation.md).
 - **Handoff (2026-10-27), ler antes de agir**: [`progress/2026-10-27-remediation-handoff.md`](./progress/2026-10-27-remediation-handoff.md).
-- **Autorização atual** (owner, chat, 2026-12-03 `1`, decisões `A3`/`A4`): após merge do `#286` (`d3f5a6be`), executar **Etapa A** (`engram-watcher` `tools/call` + fila limitada + `ADR-06` `Bidirectional`/`force`) e **Etapa B** (`StorageLock`, supervisor de shutdown e barreira/modelo HNSW) pela via nativa AGY e abrir PRs pequenas com `sensors.sh` + review independente. [ADR-06](../adr/2026-12-03-adr-06-bidirectional-sync-and-mcp-contracts.md); [Canvas](canvas/2026-12-03-etapa-a-observable-contracts.md).
-- **Limites**: merge do PR em `main` exige checks obrigatórios verdes no `HEAD` exato (nunca `--admin`) e decisão do owner; sem push de novas tags, GitHub Release ou publicação externa em `crates.io`, `PyPI`, `npm` e `Homebrew` sem aprovação humana separada; receipts humanos `H1` pendentes (nunca fabricados); sem remoção de branches/worktrees, dados reais ou inferência paga. [Negativo do harness](./WHAT_WE_DONT_DO.md); [Gates](./GATES.md); [SPEC](./SPEC.md).
-- **Última evidência**: [Etapa A contratos observáveis](./progress/2026-10-26-remediation.md#etapa-a--observable-watcher-mcp--offline-bidirectional-sync-contracts-2026-12-03): `36a1cacc` (`engram-watcher` `tools/call` + fila `1024`/`16 MiB` `14/14` bin + `2/2` E2E, `ADR-06` `Bidirectional` + `SyncWorker::stop` + sidecar `0600` `O_NOFOLLOW` `101/101` `sync::`, `sensors.sh` full `417s` PASS e [post-review PASS](./reviews/2026-12-03-remediation-2026-10-26-post.md) sobre `main` `d3f5a6be`).
+- **Autorização atual** (owner, chat, 2026-12-04 `1`): após merge do `#287` (`7ca53b8b`, Etapa A), atualizar `#288` (Etapa B) sobre `main` e mesclar com todos os checks obrigatórios verdes ([ADR-06](../adr/2026-12-03-adr-06-bidirectional-sync-and-mcp-contracts.md); [Canvas A](canvas/2026-12-03-etapa-a-observable-contracts.md); [Canvas B](canvas/2026-12-03-etapa-b-runtime-lifecycle.md)).
+- **Limites**: merge do PR em `main` exige todos os checks obrigatórios verdes no `HEAD` exato (nunca `--admin`); sem push de novas tags, criação de GitHub Release ou publicação externa em `crates.io`, `PyPI`, `npm` e `Homebrew` sem aprovação humana separada; receipts humanos `H1` permanecem pendentes (nunca fabricados); sem remoção de branches/worktrees, dados reais ou inferência paga. [Negativo do harness](./WHAT_WE_DONT_DO.md); [Gates](./GATES.md); [SPEC](./SPEC.md).
+- **Última evidência**: `#287` mesclado em `7ca53b8b` ([post-review A PASS](./reviews/2026-12-03-remediation-2026-10-26-post.md)) + [Etapa B ciclo de vida, `StorageLock` e HNSW](./progress/2026-10-26-remediation.md#etapa-b-runtime-lifecycle-storagelock-hnsw-recovery--pdf-worker-hardening-2026-12-03) (`V-06`..`V-10`, [post-review v2 PASS](./reviews/2026-12-03-remediation-2026-10-26-v2-post.md)).
 - **Como retomar**: `bash docs/harness/bin/bootstrap.sh` → leitura obrigatória na ordem de
   `AGENTS.md`/`CLAUDE.md` (inalterada) → este arquivo → active plan →
   `bash docs/harness/bin/doctor.sh`. Seção histórica inteira, sem cortar parágrafo:
