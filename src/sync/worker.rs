@@ -22,7 +22,7 @@ pub enum SyncCommand {
     /// Mark data as dirty (triggers debounced sync)
     MarkDirty,
     /// Stop the worker
-    Stop,
+    Stop(tokio::sync::oneshot::Sender<()>),
 }
 
 /// Background sync worker
@@ -76,6 +76,7 @@ impl SyncWorker {
         }
 
         // Spawn worker task
+        let baseline_state: Arc<Mutex<Option<SyncBaselineRecord>>> = Arc::new(Mutex::new(None));
         tokio::spawn(async move {
             let mut dirty = DirtyTracker::new(debounce);
             let tick = debounce.clamp(Duration::from_millis(10), Duration::from_secs(1));
@@ -86,22 +87,51 @@ impl SyncWorker {
                     Some(cmd) = receiver.recv() => {
                         match cmd {
                             SyncCommand::Sync(direction, force) => {
-                                let ok = Self::do_sync(&db_path, &cloud, &conn, direction, force).await;
+                                let ok = Self::do_sync(
+                                    &db_path,
+                                    &cloud,
+                                    &conn,
+                                    &baseline_state,
+                                    direction,
+                                    force,
+                                )
+                                .await;
                                 dirty.on_explicit_sync(ok);
                             }
                             SyncCommand::MarkDirty => {
                                 dirty.mark_dirty(Instant::now());
                             }
-                            SyncCommand::Stop => {
-                                // Final sync before stopping
-                                Self::do_sync(&db_path, &cloud, &conn, SyncDirection::Push, false).await;
+                            SyncCommand::Stop(ack_tx) => {
+                                // Only flush a final push when local MarkDirty changes are pending;
+                                // never push unconditionally on stop after a Bidirectional conflict,
+                                // live-DB refusal, or idle/pull-only session (ADR-06).
+                                if dirty.has_pending() {
+                                    Self::do_sync(
+                                        &db_path,
+                                        &cloud,
+                                        &conn,
+                                        &baseline_state,
+                                        SyncDirection::Push,
+                                        false,
+                                    )
+                                    .await;
+                                }
+                                let _ = ack_tx.send(());
                                 break;
                             }
                         }
                     }
                     _ = check_interval.tick() => {
                         if dirty.is_due(Instant::now()) {
-                            let ok = Self::do_sync(&db_path, &cloud, &conn, SyncDirection::Push, false).await;
+                            let ok = Self::do_sync(
+                                &db_path,
+                                &cloud,
+                                &conn,
+                                &baseline_state,
+                                SyncDirection::Push,
+                                false,
+                            )
+                            .await;
                             if ok {
                                 dirty.on_success();
                             } else if let RetryDecision::GiveUp = dirty.on_failure(Instant::now()) {
@@ -123,11 +153,12 @@ impl SyncWorker {
 
     /// Perform the actual sync operation
     async fn do_sync(
-        db_path: &PathBuf,
+        db_path: &std::path::Path,
         cloud: &CloudStorage,
         conn: &Arc<Mutex<Connection>>,
+        baseline_state: &Arc<Mutex<Option<SyncBaselineRecord>>>,
         direction: SyncDirection,
-        _force: bool,
+        force: bool,
     ) -> bool {
         let started_at = Utc::now();
 
@@ -139,26 +170,10 @@ impl SyncWorker {
         }
 
         let result = match direction {
-            SyncDirection::Push => push_database(conn, db_path, cloud).await,
-            SyncDirection::Pull => match refuse_live_database(conn, db_path) {
-                Ok(()) => cloud.download(db_path).await,
-                Err(e) => Err(e),
-            },
+            SyncDirection::Push => push_database(conn, db_path, cloud, baseline_state).await,
+            SyncDirection::Pull => pull_database(conn, db_path, cloud, baseline_state).await,
             SyncDirection::Bidirectional => {
-                // Check which is newer
-                match cloud.metadata().await {
-                    Ok(_remote_meta) => {
-                        let _local_modified =
-                            std::fs::metadata(db_path).and_then(|m| m.modified()).ok();
-
-                        // Simple heuristic: push if local is newer or no remote
-                        push_database(conn, db_path, cloud).await
-                    }
-                    Err(_) => {
-                        // No remote, push
-                        push_database(conn, db_path, cloud).await
-                    }
-                }
+                sync_bidirectional(conn, db_path, cloud, baseline_state, force).await
             }
         };
 
@@ -223,12 +238,14 @@ impl SyncWorker {
         Ok(())
     }
 
-    /// Stop the worker
+    /// Stop the worker and wait for any pending dirty push to complete.
     pub async fn stop(&self) -> Result<()> {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
         self.sender
-            .send(SyncCommand::Stop)
+            .send(SyncCommand::Stop(ack_tx))
             .await
             .map_err(|_| EngramError::Sync("Worker channel closed".to_string()))?;
+        let _ = ack_rx.await;
         Ok(())
     }
 }
@@ -260,6 +277,10 @@ impl DirtyTracker {
             dirty_since: None,
             failures: 0,
         }
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        self.dirty_since.is_some()
     }
 
     /// Local data changed: (re)start the quiet-period timer. Failures are kept,
@@ -355,6 +376,7 @@ async fn push_database(
     conn: &Arc<Mutex<Connection>>,
     db_path: &std::path::Path,
     cloud: &CloudStorage,
+    baseline_state: &Arc<Mutex<Option<SyncBaselineRecord>>>,
 ) -> Result<u64> {
     if crate::storage::active_artifacts::is_descriptor_alias_path(db_path) {
         return Err(EngramError::Sync(format!(
@@ -387,8 +409,402 @@ async fn push_database(
                 )));
             }
         }
-        cloud.upload(db_path).await
+        let receipt = cloud.upload_with_receipt(db_path, None).await?;
+        save_sync_baseline(
+            db_path,
+            baseline_state,
+            SyncBaselineRecord {
+                sha256_hex: receipt.sha256_hex,
+                etag: receipt.etag,
+            },
+        );
+        Ok(receipt.bytes)
     }
+}
+
+async fn pull_database(
+    conn: &Arc<Mutex<Connection>>,
+    db_path: &std::path::Path,
+    cloud: &CloudStorage,
+    baseline_state: &Arc<Mutex<Option<SyncBaselineRecord>>>,
+) -> Result<u64> {
+    refuse_live_database(conn, db_path)?;
+    let (bytes, sha256_hex, etag) = cloud.download_with_receipt(db_path).await?;
+    save_sync_baseline(
+        db_path,
+        baseline_state,
+        SyncBaselineRecord { sha256_hex, etag },
+    );
+    Ok(bytes)
+}
+
+/// Verified common ancestor recorded on successful offline Push/Pull/Bidirectional syncs.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct SyncBaselineRecord {
+    sha256_hex: String,
+    etag: Option<String>,
+}
+
+fn baseline_sidecar_path(db_path: &std::path::Path) -> Option<PathBuf> {
+    let file_name = db_path.file_name()?.to_str()?;
+    if file_name.is_empty() || file_name == ":memory:" {
+        return None;
+    }
+    let parent = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    Some(parent.join(format!(".{file_name}.engram-sync-baseline")))
+}
+
+const MAX_BASELINE_SIDECAR_BYTES: u64 = 4096;
+
+struct TempBaselineGuard(Option<PathBuf>);
+
+impl TempBaselineGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempBaselineGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn load_sync_baseline(
+    db_path: &std::path::Path,
+    baseline_state: &Arc<Mutex<Option<SyncBaselineRecord>>>,
+) -> Option<SyncBaselineRecord> {
+    let Some(path) = baseline_sidecar_path(db_path) else {
+        return baseline_state.lock().clone();
+    };
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+
+    let file = match opts.open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            *baseline_state.lock() = None;
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!(
+                path = %crate::observability::redact::path_label(&path),
+                error = %crate::observability::redact::io_class(&e),
+                "Refusing or failing to open sync baseline sidecar"
+            );
+            return None;
+        }
+    };
+
+    match file.metadata() {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            tracing::warn!(
+                path = %crate::observability::redact::path_label(&path),
+                "Refusing non-regular sync baseline sidecar"
+            );
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!(
+                path = %crate::observability::redact::path_label(&path),
+                error = %crate::observability::redact::io_class(&e),
+                "Failed to stat sync baseline sidecar"
+            );
+            return None;
+        }
+    }
+
+    use std::io::Read;
+    let mut raw = Vec::new();
+    if let Err(e) = file
+        .take(MAX_BASELINE_SIDECAR_BYTES + 1)
+        .read_to_end(&mut raw)
+    {
+        tracing::warn!(
+            path = %crate::observability::redact::path_label(&path),
+            error = %crate::observability::redact::io_class(&e),
+            "Failed to read sync baseline sidecar"
+        );
+        return None;
+    }
+    if raw.len() as u64 > MAX_BASELINE_SIDECAR_BYTES {
+        tracing::warn!(
+            path = %crate::observability::redact::path_label(&path),
+            "Ignoring oversized sync baseline sidecar"
+        );
+        return None;
+    }
+
+    match serde_json::from_slice::<SyncBaselineRecord>(&raw) {
+        Ok(parsed) => {
+            *baseline_state.lock() = Some(parsed.clone());
+            Some(parsed)
+        }
+        Err(_) => {
+            tracing::warn!(
+                path = %crate::observability::redact::path_label(&path),
+                "Ignoring malformed sync baseline sidecar"
+            );
+            None
+        }
+    }
+}
+
+fn save_sync_baseline(
+    db_path: &std::path::Path,
+    baseline_state: &Arc<Mutex<Option<SyncBaselineRecord>>>,
+    record: SyncBaselineRecord,
+) {
+    let Some(sidecar) = baseline_sidecar_path(db_path) else {
+        *baseline_state.lock() = Some(record);
+        return;
+    };
+    if let Ok(meta) = std::fs::symlink_metadata(&sidecar) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            tracing::warn!(
+                path = %crate::observability::redact::path_label(&sidecar),
+                "Refusing to overwrite non-regular or symlink sync baseline sidecar"
+            );
+            return;
+        }
+    }
+    let Ok(serialized) = serde_json::to_vec(&record) else {
+        return;
+    };
+    let Some(parent) = sidecar.parent() else {
+        return;
+    };
+    let tmp = parent.join(format!(
+        ".engram-sync-baseline-{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+
+    let mut file = match opts.open(&tmp) {
+        Ok(file) => file,
+        Err(e) => {
+            tracing::warn!(
+                path = %crate::observability::redact::path_label(&sidecar),
+                error = %crate::observability::redact::io_class(&e),
+                "Failed to create temporary sync baseline sidecar"
+            );
+            return;
+        }
+    };
+    let mut temp_guard = TempBaselineGuard(Some(tmp.clone()));
+
+    let persist_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        file.write_all(&serialized)?;
+        file.sync_all()?;
+        drop(file);
+        if let Ok(meta) = std::fs::symlink_metadata(&sidecar) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to replace symlink baseline sidecar",
+                ));
+            }
+        }
+        std::fs::rename(&tmp, &sidecar)?;
+        Ok(())
+    })();
+
+    match persist_res {
+        Ok(()) => {
+            temp_guard.disarm();
+            *baseline_state.lock() = Some(record);
+        }
+        Err(e) => {
+            tracing::warn!(
+                path = %crate::observability::redact::path_label(&sidecar),
+                error = %crate::observability::redact::io_class(&e),
+                "Failed to persist sync baseline sidecar"
+            );
+        }
+    }
+}
+
+/// Offline bidirectional snapshot convergence (ADR-06):
+/// - Refuses live databases up front (since pull requires atomic file replacement, INVARIANTS #27).
+/// - Propagates remote existence/read/decryption failures instead of treating errors as "no remote".
+/// - Bootstraps via Push when only local exists and Pull when only remote exists.
+/// - Uses the last verified sync baseline (`sha256` + conditional `ETag`) to pull when only remote
+///   advanced, push when only local advanced, and reject unlinked or two-way divergence unless
+///   `force = true` explicitly authorizes overwriting remote with local.
+async fn sync_bidirectional(
+    conn: &Arc<Mutex<Connection>>,
+    db_path: &std::path::Path,
+    cloud: &CloudStorage,
+    baseline_state: &Arc<Mutex<Option<SyncBaselineRecord>>>,
+    force: bool,
+) -> Result<u64> {
+    refuse_live_database(conn, db_path)?;
+
+    let local_exists = tokio::fs::try_exists(db_path).await?;
+    if local_exists {
+        super::cloud::refuse_hot_sqlite_target(db_path)?;
+    }
+
+    let remote_opt = cloud.fetch_validated_remote().await?;
+
+    match (local_exists, remote_opt) {
+        (false, None) => Err(EngramError::Sync(
+            "cannot run bidirectional sync: neither local database nor remote cloud object exists"
+                .to_string(),
+        )),
+        (true, None) => {
+            let receipt = cloud
+                .upload_with_receipt(db_path, Some(super::cloud::UploadCondition::DoesNotExist))
+                .await?;
+            save_sync_baseline(
+                db_path,
+                baseline_state,
+                SyncBaselineRecord {
+                    sha256_hex: receipt.sha256_hex,
+                    etag: receipt.etag,
+                },
+            );
+            Ok(receipt.bytes)
+        }
+        (false, Some(remote)) => {
+            let remote_sha = remote.sha256_hex;
+            let remote_etag = remote.etag;
+            let bytes = cloud
+                .install_validated_download(db_path, remote.body)
+                .await?;
+            save_sync_baseline(
+                db_path,
+                baseline_state,
+                SyncBaselineRecord {
+                    sha256_hex: remote_sha,
+                    etag: remote_etag,
+                },
+            );
+            Ok(bytes)
+        }
+        (true, Some(remote)) => {
+            let local_bytes = tokio::fs::read(db_path).await?;
+            let local_sha = super::cloud::sha256_hex(&local_bytes);
+            if local_sha == remote.sha256_hex {
+                save_sync_baseline(
+                    db_path,
+                    baseline_state,
+                    SyncBaselineRecord {
+                        sha256_hex: local_sha,
+                        etag: remote.etag,
+                    },
+                );
+                return Ok(0);
+            }
+
+            let baseline = load_sync_baseline(db_path, baseline_state);
+            match baseline {
+                Some(base) => {
+                    let local_changed = base.sha256_hex != local_sha;
+                    let remote_changed = base.sha256_hex != remote.sha256_hex;
+                    match (local_changed, remote_changed) {
+                        (false, true) => {
+                            let remote_sha = remote.sha256_hex;
+                            let remote_etag = remote.etag;
+                            let bytes = cloud
+                                .install_validated_download(db_path, remote.body)
+                                .await?;
+                            save_sync_baseline(
+                                db_path,
+                                baseline_state,
+                                SyncBaselineRecord {
+                                    sha256_hex: remote_sha,
+                                    etag: remote_etag,
+                                },
+                            );
+                            Ok(bytes)
+                        }
+                        (true, false) => {
+                            conditional_push_over_remote(
+                                db_path,
+                                cloud,
+                                baseline_state,
+                                remote.etag,
+                            )
+                            .await
+                        }
+                        (true, true) => {
+                            if !force {
+                                return Err(EngramError::Sync(
+                                    "bidirectional sync conflict: both local and remote databases changed since last sync; pass force=true to overwrite remote with local or run explicit Pull"
+                                        .to_string(),
+                                ));
+                            }
+                            conditional_push_over_remote(
+                                db_path,
+                                cloud,
+                                baseline_state,
+                                remote.etag,
+                            )
+                            .await
+                        }
+                        (false, false) => Ok(0),
+                    }
+                }
+                None => {
+                    if !force {
+                        return Err(EngramError::Sync(
+                            "bidirectional sync conflict: local and remote databases differ with no shared sync baseline; run explicit Pull, Push, or Bidirectional with force=true"
+                                .to_string(),
+                        ));
+                    }
+                    conditional_push_over_remote(db_path, cloud, baseline_state, remote.etag).await
+                }
+            }
+        }
+    }
+}
+
+async fn conditional_push_over_remote(
+    db_path: &std::path::Path,
+    cloud: &CloudStorage,
+    baseline_state: &Arc<Mutex<Option<SyncBaselineRecord>>>,
+    observed_etag: Option<String>,
+) -> Result<u64> {
+    let etag = observed_etag.ok_or_else(|| {
+        EngramError::CloudStorage(
+            "remote cloud object has no version identifier; refusing unconditional overwrite"
+                .to_string(),
+        )
+    })?;
+    let receipt = cloud
+        .upload_with_receipt(db_path, Some(super::cloud::UploadCondition::Matches(etag)))
+        .await?;
+    save_sync_baseline(
+        db_path,
+        baseline_state,
+        SyncBaselineRecord {
+            sha256_hex: receipt.sha256_hex,
+            etag: receipt.etag,
+        },
+    );
+    Ok(receipt.bytes)
 }
 
 struct SyncSnapshotDir(PathBuf);

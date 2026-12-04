@@ -429,3 +429,24 @@ Após o merge do PR `#285` (`5f9d2d53`, `9/9` workflows push na `main` verdes), 
 - **Fora de escopo / pendências preservadas**: Wave 3 (`W3A`/`W3B`/`W3C` `chrono -> jiff`), assinatura/push de
   tags de release, criação de GitHub Release, publicação externa em `crates.io`, PyPI, npm ou Homebrew,
   remoção de branches/worktrees e receipts humanos `H1` permanecem **pendentes** (nunca fabricados).
+
+## Execução da Etapa A — Contratos Observáveis (`engram-watcher` MCP + `ADR-06` `Bidirectional`) (`2026-12-03`)
+
+Após o merge do PR `#286` (`d3f5a6be`, `9/9` workflows push na `main` verdes) e a revisão arquitetural `v1.0`, o owner
+autorizou (`1`, chat, `2026-12-03`, decisões `A3` e `A4`) executar **Etapa A + Etapa B** pela via nativa AGY antes do
+`v0.24.1` e abrir PRs pequenas com gates completos:
+- **Escopo autorizado (Etapa A)**: corrigir `engram-watcher` (`src/bin/watcher.rs`) para enviar o envelope canônico MCP
+  `"method": "tools/call"` (`memory_create`) a `/v1/mcp` com fallback `ENGRAM_HTTP_API_KEY`, validar correlação de `id`,
+  ausência de erro JSON-RPC/`ToolCallResult.isError` e `id > 0` antes de registrar sucesso (`V-01`..`V-03`), substituir
+  `unbounded_channel` por fila limitada não-bloqueante (`1.024` itens / `16 MiB` UTF-8 com guard RAII `Drop` e drenagem
+  limitada no shutdown, `V-04`..`V-05`), formalizar e implementar `ADR-06` em `src/sync/worker.rs` + `src/sync/cloud*.rs`
+  (`SyncDirection::Bidirectional` recusando DB live conforme `INVARIANTS.md` #27, propagando erros remotos sem cair em
+  push, convergindo snapshots offline via `SHA-256` + `ETag` condicional contra sidecar atômico `0600` e exigindo
+  `force=true` em divergência, `V-13`..`V-14`), documentar em
+  [`2026-12-03-adr-06-bidirectional-sync-and-mcp-contracts.md`](../adr/2026-12-03-adr-06-bidirectional-sync-and-mcp-contracts.md)
+  e [`2026-12-03-etapa-a-observable-contracts.md`](canvas/2026-12-03-etapa-a-observable-contracts.md), e abrir PR contra
+  `main` após `sensors.sh` e review independente.
+- **Fora de escopo / pendências preservadas**: merge em `main` aguarda checks obrigatórios verdes e decisão do owner;
+  Etapa B (`StorageLock`, supervisor de shutdown e barreira/modelo HNSW) segue em PR separada; tags de release,
+  GitHub Release, publicação externa em registries, remoção de branches/worktrees e receipts humanos `H1` permanecem
+  **pendentes** (nunca fabricados).

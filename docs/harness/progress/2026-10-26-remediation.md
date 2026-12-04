@@ -833,3 +833,37 @@ Following PR `#285` merge (`5f9d2d53`), owner selected **Wave 2 (`W2-ONNX`)** (`
   ([`2026-11-29-remediation-2026-10-26-v4-post.md`](../reviews/2026-11-29-remediation-2026-10-26-v4-post.md)) recorded
   `REVIEW_VERDICT: PASS` with zero findings. Authorized next: push PR `#286` and merge into `main` once CI is green;
   Wave 3 (`chrono -> jiff`), tag signing, GitHub Release, external registries, and human `H1` receipts remain pending.
+- PR `#286` merged into `main` as `d3f5a6be51094249a0c48278931d849172b2abb0` with 27/27 PR checks PASS and all `9/9`
+  `push` workflows on `main` PASS.
+
+### Etapa A — Observable Watcher MCP & Offline `Bidirectional` Sync Contracts (`2026-12-03`)
+
+Following PR `#286` (`d3f5a6be`) and architectural review `v1.0`, owner selected Option `1` (`2026-12-03`, decisions `A3`
+and `A4`, native AGY execution after post-restart proxy overrides blocked `p-claude-api` launchers with `exit 78` at zero
+spend) to deliver Etapa A and Etapa B in focused PRs before cutting `v0.24.1`:
+- **Etapa A implementation (`fix/etapa-a-observable-contracts`)**:
+  - `src/bin/watcher.rs` + `tests/watcher_mcp_contract_tests.rs`: switched `MemorySender` from `"method": "memory_create"`
+    to canonical `"method": "tools/call"` (`params.name = "memory_create"`), added `ENGRAM_HTTP_API_KEY` fallback, bounded
+    response reads (`<= 1 MiB`), and strict verification of HTTP `200`, JSON-RPC `"2.0"`, exact `id`, `error.is_none()`,
+    `ToolCallResult.isError != Some(true)`, and positive created memory `id` (`V-01`..`V-03`); replaced `unbounded_channel`
+    with non-blocking `bounded_watcher_queue(1024, 16 MiB)` using RAII `QueuedEvent` `Drop` byte accounting and bounded
+    shutdown drain (`V-04`, `V-05`). Verified RED → GREEN (`12/12` `engram-watcher` bin tests + `2/2` end-to-end
+    `watcher_mcp_contract_tests` against real `engram-server`).
+  - `src/sync/worker.rs`, `src/sync/cloud.rs`, `src/sync/cloud_backend.rs`, `src/sync/cloud_tests_failure.rs`: implemented
+    `ADR-06` for `SyncDirection::Bidirectional` + `force` (refusing live databases per `INVARIANTS.md` #27, propagating
+    remote read/decryption failures without falling through to push, converging offline snapshots via `SHA-256` +
+    conditional `ETag` against an owner-only `0600` `.{db}.engram-sync-baseline` sidecar, and rejecting unlinked or
+    two-way divergence unless `force=true`, `V-13`, `V-14`). Verified RED → GREEN (`41/41` `sync::cloud::tests` + `6/6`
+    `sync::worker::tests`).
+  - Documented in [`2026-12-03-adr-06-bidirectional-sync-and-mcp-contracts.md`](../../adr/2026-12-03-adr-06-bidirectional-sync-and-mcp-contracts.md),
+    [`2026-12-03-etapa-a-observable-contracts.md`](../canvas/2026-12-03-etapa-a-observable-contracts.md), `docs/AI_GUIDE.md`,
+    and `CHANGELOG.md`.
+  - Post-review hardening (`b3682c80`..`36a1cacc`): restricted `SyncWorker::stop()` final `Push` to `dirty.has_pending()` with
+    `oneshot` completion wait, hardened `.engram-sync-baseline` with `O_NOFOLLOW | O_CLOEXEC`, `4 KiB` read cap, and `0600` +
+    symlink regression tests (`101/101` `sync::` PASS), added `engram-watcher` `resolve_effective_api_key` and `> 1 MiB`
+    response cap tests (`14/14` bin + `2/2` E2E PASS), and centralized `src/http_client.rs` loopback-safe `reqwest` client
+    construction + `MEDIA_ENV_LOCK`.
+  - Full `sensors.sh` at `2026-12-03T22:27:47Z` (`duration_sec=417`, `mode=full`, zero exclusions, on `36a1cacc`) PASSED, and
+    independent post-review ([`2026-12-03-remediation-2026-10-26-post.md`](../reviews/2026-12-03-remediation-2026-10-26-post.md))
+    recorded `REVIEW_VERDICT: PASS` across `d3f5a6be..36a1cacc`. Merge into `main`, tag signing (`v0.24.1`), GitHub Release,
+    external registries, and human `H1` receipts remain pending separate human decisions.

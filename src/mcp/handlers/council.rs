@@ -167,7 +167,7 @@ struct CouncilResult {
 }
 
 async fn run_council(req: CouncilRequest) -> Result<CouncilResult, String> {
-    let client = reqwest::Client::builder()
+    let client = crate::http_client::loopback_safe_builder()
         .timeout(req.timeout)
         .build()
         .map_err(|e| format!("Failed to create HTTP client: {e}"))?;

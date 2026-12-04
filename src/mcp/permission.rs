@@ -774,6 +774,9 @@ fn invalid_permission_mode(tool_name: &str, raw: &str) -> Value {
 }
 
 #[cfg(test)]
+pub(crate) static MEDIA_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::auth::{TokenClaims, UserId};
@@ -1030,12 +1033,10 @@ mod tests {
         assert_eq!(palace_ro["allowed_with_write_flags"], false);
     }
 
-    static MEDIA_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// Run `body` with `ENGRAM_MEDIA_BASE_DIR` set to `value` (or removed),
     /// restoring the previous value afterwards.
     fn with_media_base_dir<T>(value: Option<&str>, body: impl FnOnce() -> T) -> T {
-        let _guard = MEDIA_ENV_LOCK
+        let _guard = super::MEDIA_ENV_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let previous = std::env::var_os("ENGRAM_MEDIA_BASE_DIR");

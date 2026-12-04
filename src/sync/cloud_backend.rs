@@ -22,7 +22,8 @@ pub(super) struct CloudObject {
     pub(super) etag: Option<String>,
 }
 
-pub(super) enum UploadCondition {
+#[derive(Debug, Clone)]
+pub(in crate::sync) enum UploadCondition {
     DoesNotExist,
     Matches(String),
 }
@@ -35,7 +36,7 @@ impl CloudBackend {
         body: Vec<u8>,
         metadata: HashMap<String, String>,
         condition: UploadCondition,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         match self {
             CloudBackend::S3(client) => {
                 let request = client
@@ -48,11 +49,11 @@ impl CloudBackend {
                     UploadCondition::DoesNotExist => request.if_none_match("*"),
                     UploadCondition::Matches(etag) => request.if_match(etag),
                 };
-                request
+                let output = request
                     .send()
                     .await
                     .map_err(|e| EngramError::CloudStorage(e.to_string()))?;
-                Ok(())
+                Ok(output.e_tag().map(String::from))
             }
             #[cfg(test)]
             CloudBackend::Fixture(store) => store.put(
@@ -177,7 +178,11 @@ pub(super) struct InMemoryCloudStore {
 
 #[cfg(test)]
 impl InMemoryCloudStore {
-    pub(super) fn put(&self, mut object: CloudObject, condition: UploadCondition) -> Result<()> {
+    pub(super) fn put(
+        &self,
+        mut object: CloudObject,
+        condition: UploadCondition,
+    ) -> Result<Option<String>> {
         let mut stored = self
             .object
             .lock()
@@ -198,9 +203,10 @@ impl InMemoryCloudStore {
             .revision
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
-        object.etag = Some(format!("fixture-{revision}"));
+        let etag = format!("fixture-{revision}");
+        object.etag = Some(etag.clone());
         *stored = Some(object);
-        Ok(())
+        Ok(Some(etag))
     }
 
     pub(super) fn get(&self) -> Option<CloudObject> {
