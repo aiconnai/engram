@@ -881,6 +881,27 @@ merging PR `#288` (`1`, chat, `2026-12-04`) once all required checks are green:
   `LoadStrategy::from_str` (`20/20` PASS), and shared `src/http_client.rs` + `MEDIA_ENV_LOCK`.
 - Full `sensors.sh` at `2026-12-03T22:29:42Z` (`duration_sec=452`, `mode=full`, zero exclusions, on `3a69c8bc`) PASSED, and
   independent post-review ([`2026-12-03-remediation-2026-10-26-v2-post.md`](../reviews/2026-12-03-remediation-2026-10-26-v2-post.md))
-  recorded `REVIEW_VERDICT: PASS` across `d3f5a6be..3a69c8bc` (`27/27` PR checks PASS on `3a0a54d`).
+  recorded `REVIEW_VERDICT: PASS` across `d3f5a6be..3a69c8bc` (`27/27` PR checks PASS on `3a0a54d`; updated onto `#287` as
+  `4f516276` with `27/27` PR checks PASS and merged into `main` as `b5c66d837395c1854bb3cf717276e7b6b8ba2479`).
 - Tag signing (`v0.24.1`), GitHub Release, external registries, branch/worktree deletion, and human `H1` receipts remain pending
   separate human decisions.
+
+### `serde_json 1.0.157` Supply-Chain Remediation (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`) (`2026-12-08`)
+
+Following scheduled `CI` (`47888073597`) and `Nightly` (`48073483349`) advisory detections on `2026-12-07`..`2026-12-08`
+(`RUSTSEC-2026-0649` and `RUSTSEC-2026-0650` on `serde_json 1.0.149`), owner authorized Option `1` (`1`, chat, `2026-12-08`:
+update `serde_json >= 1.0.157`, run `sensors.sh` + independent review, open/merge PR once CI is green, and dispatch `v0.24.1`
+`release.yml` + `sdk-release.yml` dry-runs):
+- Updated `serde_json` `1.0.149` → `1.0.157` in both `Cargo.lock` and `fuzz/Cargo.lock` (4-line lockfile-only bump per
+  lockfile, zero transitive dependency churn, zero new advisory exceptions in `.cargo/audit.toml`, `deny.toml`, or
+  `docs/security/advisory-exceptions.toml`). Verified `cargo audit` (`Cargo.lock` and `fuzz/Cargo.lock`, `1629` advisories),
+  `cargo deny check --disable-fetch advisories bans licenses sources`, and `scripts/check-security-exceptions.py` (`PASS`,
+  `1` governed record).
+- Hardened `tests/watcher_integration.rs` (`test_fs_watcher_detects_file_creation` and `test_fs_watcher_ignore_patterns`) to
+  poll for the target file event predicates (`hello.txt` / `main.rs`) rather than `!received.is_empty()`, preventing macOS
+  `FSEvents` root tempdir `Created` notifications from exiting the loop before child file events arrive.
+- Full `sensors.sh` at `2026-12-08T17:07:14Z` (`duration_sec=448`, `mode=full`, zero exclusions, on `25a47a62`) PASSED, and
+  independent post-review ([`2026-12-08-remediation-2026-10-26-post.md`](../reviews/2026-12-08-remediation-2026-10-26-post.md))
+  recorded `REVIEW_VERDICT: PASS` across `b5c66d83..25a47a62`.
+- Tag signing (`v0.24.1`), GitHub Release, external registries (`crates.io`, `PyPI`, `npm`, `Homebrew`), branch/worktree
+  deletion, and human `H1` receipts remain pending separate human decisions.
