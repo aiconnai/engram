@@ -900,3 +900,8 @@ update `serde_json >= 1.0.157`, run `sensors.sh` + independent review, open/merg
 - Hardened `tests/watcher_integration.rs` (`test_fs_watcher_detects_file_creation` and `test_fs_watcher_ignore_patterns`) to
   poll for the target file event predicates (`hello.txt` / `main.rs`) rather than `!received.is_empty()`, preventing macOS
   `FSEvents` root tempdir `Created` notifications from exiting the loop before child file events arrive.
+- Full `sensors.sh` at `2026-12-08T17:07:14Z` (`duration_sec=448`, `mode=full`, zero exclusions, on `25a47a62`) PASSED, and
+  independent post-review ([`2026-12-08-remediation-2026-10-26-post.md`](../reviews/2026-12-08-remediation-2026-10-26-post.md))
+  recorded `REVIEW_VERDICT: PASS` across `b5c66d83..25a47a62`.
+- Tag signing (`v0.24.1`), GitHub Release, external registries (`crates.io`, `PyPI`, `npm`, `Homebrew`), branch/worktree
+  deletion, and human `H1` receipts remain pending separate human decisions.

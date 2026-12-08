@@ -6,10 +6,10 @@
 | Active sprint | `Remediação pós-levantamento 2026-10-26` |
 | Active task | `remediation-2026-10-26` |
 | Active plan | `docs/harness/progress/2026-10-26-remediation.md` |
-| Last review | `2026-12-03 — post-review independente v2 Etapa B (StorageLock pré-abertura, BackgroundSupervisor + TransportMode::Both, HNSW V-08..V-10 e isolamento engram-pdf-worker) (subagente read-only com inputs obrigatórios de CODE_REVIEW_POLICY.md, REVIEW_VERDICT PASS): docs/harness/reviews/2026-12-03-remediation-2026-10-26-v2-post.md (cobre d3f5a6be..3a69c8bc na branch fix/etapa-b-runtime-lifecycle). Parecer técnico independente, NÃO substitui receipts humanos H1 pendentes.` |
-| Last sensors | `2026-12-03T22:29:42Z status=pass mode=full duration_sec=452, sem exclusões, no commit 3a69c8bc (branch fix/etapa-b-runtime-lifecycle).` |
-| Last commit | `3a69c8bc` |
-| Last live-state check | `2026-12-04 — bash docs/harness/bin/check-live-state.sh --progress docs/harness/progress.md após merge da main 7ca53b8b (#287); doctor PASS. Tag v0.24.1, registries externos e receipts humanos H1 pendentes.` |
+| Last review | `2026-12-08 — post-review independente serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650) + watcher_integration FSEvents predicate hardening (subagente read-only com inputs obrigatórios de CODE_REVIEW_POLICY.md, REVIEW_VERDICT PASS): docs/harness/reviews/2026-12-08-remediation-2026-10-26-post.md (cobre b5c66d83..25a47a62 na branch fix/serde-json-rustsec-2026-0649-0650). Parecer técnico independente, NÃO substitui receipts humanos H1 pendentes.` |
+| Last sensors | `2026-12-08T17:07:14Z status=pass mode=full duration_sec=448, sem exclusões, no commit 25a47a62 (branch fix/serde-json-rustsec-2026-0649-0650).` |
+| Last commit | `25a47a62` |
+| Last live-state check | `2026-12-08 — bash docs/harness/bin/check-live-state.sh --progress docs/harness/progress.md; doctor PASS. Tag v0.24.1, registries externos e receipts humanos H1 pendentes.` |
 
 > Resumo vivo, **≤150 linhas** (task H6). Orçamentos, medição e regras de retenção:
 > [`context-budget.md`](./context-budget.md). O texto anterior deste arquivo foi movido
@@ -25,7 +25,7 @@
 - **Handoff (2026-10-27), ler antes de agir**: [`progress/2026-10-27-remediation-handoff.md`](./progress/2026-10-27-remediation-handoff.md).
 - **Autorização atual** (owner, chat, 2026-12-08 `1`): sobre `main` `b5c66d83` (`#288`), atualizar `serde_json` `1.0.149` → `1.0.157` em `Cargo.lock` e `fuzz/Cargo.lock` (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, zero novas exceções), validar `sensors.sh` + review independente, abrir/mesclar o PR na `main` com CI verde e disparar dry-runs `release.yml` (`v0.24.1`, `dry_run=true`) + `sdk-release.yml` (`channel=all`, `dry_run=true`).
 - **Limites**: merge do PR em `main` exige todos os checks obrigatórios verdes no `HEAD` exato (nunca `--admin`); sem push de novas tags, criação de GitHub Release ou publicação externa em `crates.io`, `PyPI`, `npm` e `Homebrew` sem aprovação humana separada; receipts humanos `H1` permanecem pendentes (nunca fabricados); sem remoção de branches/worktrees, dados reais ou inferência paga. [Negativo do harness](./WHAT_WE_DONT_DO.md); [Gates](./GATES.md); [SPEC](./SPEC.md).
-- **Última evidência**: `#287` mesclado em `7ca53b8b` ([post-review A PASS](./reviews/2026-12-03-remediation-2026-10-26-post.md)) + [Etapa B ciclo de vida, `StorageLock` e HNSW](./progress/2026-10-26-remediation.md#etapa-b-runtime-lifecycle-storagelock-hnsw-recovery--pdf-worker-hardening-2026-12-03) (`V-06`..`V-10`, [post-review v2 PASS](./reviews/2026-12-03-remediation-2026-10-26-v2-post.md)).
+- **Última evidência**: `#287` (`7ca53b8b`) + `#288` (`b5c66d83`) mesclados em `main` + [`serde_json 1.0.157` supply-chain remediation](./progress/2026-10-26-remediation.md#serde_json-10157-supply-chain-remediation-rustsec-2026-0649-rustsec-2026-0650-2026-12-08) (`25a47a62`, [post-review PASS](./reviews/2026-12-08-remediation-2026-10-26-post.md)).
 - **Como retomar**: `bash docs/harness/bin/bootstrap.sh` → leitura obrigatória na ordem de
   `AGENTS.md`/`CLAUDE.md` (inalterada) → este arquivo → active plan →
   `bash docs/harness/bin/doctor.sh`. Seção histórica inteira, sem cortar parágrafo:
