@@ -93,7 +93,11 @@ fn test_fs_watcher_detects_file_creation() {
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut tick = 0u32;
     while std::time::Instant::now() < deadline {
-        if !received.lock().unwrap().is_empty() {
+        let has_hello = received.lock().unwrap().iter().any(|e| {
+            e.path.file_name().and_then(|n| n.to_str()) == Some("hello.txt")
+                && matches!(e.kind, ChangeKind::Created | ChangeKind::Modified)
+        });
+        if has_hello {
             break;
         }
         if tick.is_multiple_of(20) {
@@ -257,7 +261,11 @@ fn test_fs_watcher_ignore_patterns() {
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut tick = 0u32;
     while std::time::Instant::now() < deadline {
-        if !received.lock().unwrap().is_empty() {
+        let has_main_rs = received.lock().unwrap().iter().any(|e| {
+            e.path.file_name().and_then(|n| n.to_str()) == Some("main.rs")
+                && matches!(e.kind, ChangeKind::Created | ChangeKind::Modified)
+        });
+        if has_main_rs {
             std::thread::sleep(Duration::from_millis(80));
             break;
         }
@@ -278,7 +286,8 @@ fn test_fs_watcher_ignore_patterns() {
 
     let events = received.lock().unwrap();
 
-    // No event should be for a path containing ".git".
+    // No event should be for a path containing ".git", and main.rs must be observed.
+    let mut saw_main_rs = false;
     for event in events.iter() {
         let path_str = event.path.to_string_lossy();
         assert!(
@@ -286,7 +295,18 @@ fn test_fs_watcher_ignore_patterns() {
             "received event for ignored path: {}",
             path_str
         );
+        if event.path.file_name().and_then(|n| n.to_str()) == Some("main.rs") {
+            saw_main_rs = true;
+        }
     }
+    assert!(
+        saw_main_rs,
+        "expected a Created/Modified event for main.rs, got: {:?}",
+        events
+            .iter()
+            .map(|e| (&e.path, &e.kind))
+            .collect::<Vec<_>>()
+    );
 }
 
 // ============================================================================
