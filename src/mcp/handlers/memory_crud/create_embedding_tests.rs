@@ -2,7 +2,7 @@
 //! `has_embedding` flag, the queue job and the vector index coherent, including
 //! when the provider or a local write fails after the memory has committed.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -13,7 +13,9 @@ use super::{memory_create, memory_create_batch};
 use crate::embedding::{drain_pending_embeddings, Embedder, EmbeddingCache, TfIdfEmbedder};
 use crate::error::{EngramError, Result};
 use crate::mcp::handlers::HandlerContext;
-use crate::search::{AdaptiveCacheConfig, FuzzyEngine, SearchConfig, SearchResultCache};
+use crate::search::{
+    AdaptiveCacheConfig, CacheFilterParams, FuzzyEngine, SearchConfig, SearchResultCache,
+};
 use crate::storage::{health_check_storage, DerivedIndexHealth, DerivedIndexStatus, Storage};
 
 const DIMS: usize = 8;
@@ -22,6 +24,7 @@ const DIMS: usize = 8;
 struct SwitchableEmbedder {
     inner: TfIdfEmbedder,
     down: AtomicBool,
+    calls: AtomicUsize,
 }
 
 impl SwitchableEmbedder {
@@ -29,6 +32,7 @@ impl SwitchableEmbedder {
         Self {
             inner: TfIdfEmbedder::new(DIMS),
             down: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
         }
     }
 
@@ -39,6 +43,7 @@ impl SwitchableEmbedder {
 
 impl Embedder for SwitchableEmbedder {
     fn embed(&self, text: &str) -> Result<Vec<f32>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         if self.down.load(Ordering::SeqCst) {
             return Err(EngramError::Embedding("provider outage".to_string()));
         }
@@ -59,8 +64,20 @@ fn make_ctx(embedder: Arc<SwitchableEmbedder>) -> HandlerContext {
 }
 
 fn make_ctx_with(embedder: Arc<SwitchableEmbedder>, hnsw_enabled: bool) -> HandlerContext {
+    make_ctx_with_storage(
+        embedder,
+        hnsw_enabled,
+        Storage::open_in_memory().expect("in-memory storage"),
+    )
+}
+
+fn make_ctx_with_storage(
+    embedder: Arc<SwitchableEmbedder>,
+    hnsw_enabled: bool,
+    storage: Storage,
+) -> HandlerContext {
     HandlerContext {
-        storage: Storage::open_in_memory().expect("in-memory storage"),
+        storage,
         embedder: embedder.clone(),
         fuzzy_engine: Arc::new(Mutex::new(FuzzyEngine::new())),
         search_config: SearchConfig {
@@ -238,6 +255,52 @@ fn skip_dedup_of_an_embedded_memory_creates_no_second_row_or_job() {
 }
 
 #[test]
+fn semantic_provider_outage_falls_back_to_exact_dedup() {
+    let embedder = Arc::new(SwitchableEmbedder::new());
+    let ctx = make_ctx(embedder.clone());
+    let id = create(&ctx, "existing result", json!({}))["id"]
+        .as_i64()
+        .unwrap();
+    embedder.set_down(true);
+
+    let skip = create(
+        &ctx,
+        "  EXISTING result ",
+        json!({"dedup_mode": "skip", "dedup_threshold": 0.5}),
+    );
+    assert_eq!(skip["id"], id);
+    assert_eq!(count(&ctx, "SELECT COUNT(*) FROM memories"), 1);
+    assert_eq!(coherence(&ctx, id), (1, 1, Some("complete".to_string())));
+}
+
+#[test]
+fn semantic_database_read_failure_does_not_fall_back_to_insert() {
+    let ctx = make_ctx(Arc::new(SwitchableEmbedder::new()));
+    let id = create(&ctx, "corrupted similarity target", json!({}))["id"]
+        .as_i64()
+        .unwrap();
+    ctx.storage
+        .with_connection(|conn| {
+            conn.execute("UPDATE memories SET content = x'ff' WHERE id = ?", [id])?;
+            Ok(())
+        })
+        .unwrap();
+
+    let failed = create(
+        &ctx,
+        "different content would bypass the exact lookup",
+        json!({"dedup_mode": "merge", "dedup_threshold": 0.5}),
+    );
+    assert!(
+        failed["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Database error")),
+        "{failed}"
+    );
+    assert_eq!(count(&ctx, "SELECT COUNT(*) FROM memories"), 1);
+}
+
+#[test]
 fn batch_create_completes_jobs_and_survives_provider_outage() {
     let embedder = Arc::new(SwitchableEmbedder::new());
     let ctx = make_ctx(embedder.clone());
@@ -288,6 +351,253 @@ fn batch_create_completes_jobs_and_survives_provider_outage() {
         3
     );
     assert_eq!(embeddings_health(&ctx).status, DerivedIndexStatus::Healthy);
+}
+
+#[test]
+fn batch_dedup_only_processes_embedding_for_items_that_inserted() {
+    let ctx = make_ctx(Arc::new(SwitchableEmbedder::new()));
+    // The storage API can create an unembedded memory without owning a queue
+    // job. Dedup reuse/merge must not enqueue or embed that pre-existing row.
+    let existing = ctx
+        .storage
+        .with_transaction(|conn| {
+            crate::storage::create_memory(
+                conn,
+                &crate::types::CreateMemoryInput {
+                    content: "jobless pre-existing memory".to_string(),
+                    defer_embedding: true,
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    let skip_only = create(
+        &ctx,
+        "another pre-existing memory",
+        json!({"workspace": "skip-only", "defer_embedding": true}),
+    );
+    let skip_only_id = skip_only["id"].as_i64().unwrap();
+
+    let filters = ["default", "created", "skip-only"].map(|workspace| CacheFilterParams {
+        workspace: Some(workspace.to_string()),
+        tags: Some(vec!["merged".to_string()]),
+        ..Default::default()
+    });
+    for filter in &filters {
+        ctx.search_cache
+            .put("batch cache probe", None, filter.clone(), vec![]);
+    }
+
+    let batch = memory_create_batch(
+        &ctx,
+        json!({"memories": [
+            {"content": "jobless pre-existing memory", "dedup_mode": "skip", "defer_embedding": true},
+            {"content": "jobless pre-existing memory", "dedup_mode": "merge", "tags": ["merged"]},
+            {"content": "deferred batch insert", "workspace": "created", "defer_embedding": true},
+            {"content": "deferred batch insert", "workspace": "created", "dedup_mode": "skip"},
+            {"content": "immediate batch insert", "workspace": "created"},
+            {"content": "immediate batch insert", "workspace": "created", "dedup_mode": "skip", "defer_embedding": true},
+            {"content": "another pre-existing memory", "workspace": "skip-only", "dedup_mode": "skip"}
+        ]}),
+    );
+
+    // Keep the existing batch response: successful skip and merge items still
+    // appear as accepted entries, including repeated IDs in insertion order.
+    assert_eq!(batch["total_created"], 7);
+    assert_eq!(batch["total_failed"], 0);
+    let ids: Vec<_> = batch["created"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|memory| memory["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            existing.id,
+            existing.id,
+            ids[2],
+            ids[2],
+            ids[4],
+            ids[4],
+            skip_only_id
+        ]
+    );
+    assert_eq!(batch["created"][1]["tags"], json!(["merged"]));
+    assert_eq!(coherence(&ctx, existing.id), (0, 0, None));
+    assert_eq!(coherence(&ctx, ids[2]), (0, 0, Some("pending".to_string())));
+    assert_eq!(
+        coherence(&ctx, ids[4]),
+        (1, 1, Some("complete".to_string()))
+    );
+    let cached = filters.map(|filter| ctx.search_cache.get_exact("batch cache probe", &filter));
+    assert_eq!(cached.map(|result| result.is_some()), [false, false, true]);
+}
+
+// Separate SQLite opens and indexes model two processes sharing a WAL DB.
+fn peer_contexts() -> (
+    tempfile::TempDir,
+    Arc<SwitchableEmbedder>,
+    HandlerContext,
+    HandlerContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("peer.db");
+    let config: crate::types::StorageConfig =
+        serde_json::from_value(json!({"db_path": path, "auto_sync": false})).unwrap();
+    let embedder = Arc::new(SwitchableEmbedder::new());
+    let reader = make_ctx_with_storage(
+        embedder.clone(),
+        true,
+        Storage::open(config.clone()).unwrap(),
+    );
+    let peer = make_ctx_with_storage(
+        Arc::new(SwitchableEmbedder::new()),
+        true,
+        Storage::open(config).unwrap(),
+    );
+    (dir, embedder, reader, peer)
+}
+
+#[test]
+fn deferred_exact_skip_recovers_peer_hnsw_only_when_needed() {
+    deferred_exact_dedup_recovers_peer_hnsw("skip");
+}
+
+#[test]
+fn deferred_exact_merge_recovers_peer_hnsw_with_update_only_effects() {
+    deferred_exact_dedup_recovers_peer_hnsw("merge");
+}
+
+fn deferred_exact_dedup_recovers_peer_hnsw(mode: &str) {
+    use crate::mcp::handlers::search::memory_search;
+    use crate::realtime::{EventType, RealtimeManager};
+
+    let (_dir, embedder, mut ctx, peer) = peer_contexts();
+    let realtime = RealtimeManager::new();
+    ctx.realtime = Some(realtime.clone());
+    let anchor = create(&ctx, "shared search anchor", json!({}))["id"]
+        .as_i64()
+        .unwrap();
+    let content = "shared search target from peer";
+    let target = create(&peer, content, json!({}))["id"].as_i64().unwrap();
+    assert!(ctx.hnsw_index.read().contains(&anchor));
+    assert!(!ctx.hnsw_index.read().contains(&target));
+
+    // Signed TF-IDF hashing can yield negative similarity even for related
+    // text in this small test dimension. Keep the anchor eligible regardless.
+    let args = json!({"query": content, "workspace": "default", "strategy": "semantic", "rerank": false, "min_score": -1.0});
+    let before = memory_search(&ctx, args.clone());
+    assert_eq!(before.as_array().unwrap().len(), 1, "{before}");
+    assert_eq!(before[0]["memory"]["id"], anchor);
+    let hits = ctx.search_cache.stats().exact_hits;
+    assert_eq!(memory_search(&ctx, args.clone()), before);
+    assert_eq!(ctx.search_cache.stats().exact_hits, hits + 1);
+
+    let dedup = json!({"dedup_mode": mode, "defer_embedding": true, "tags": ["second"]});
+    let before_calls = embedder.calls.load(Ordering::SeqCst);
+    let updated = create(&ctx, content, dedup.clone());
+    assert_eq!(updated["id"], target, "{updated}");
+    assert_eq!(embedder.calls.load(Ordering::SeqCst), before_calls);
+    assert_eq!(
+        coherence(&ctx, target),
+        (1, 1, Some("complete".to_string()))
+    );
+    assert_eq!(count(&ctx, "SELECT COUNT(*) FROM memories"), 2);
+    assert_eq!(count(&ctx, "SELECT COUNT(*) FROM embedding_queue"), 2);
+    assert_eq!(
+        count(
+            &ctx,
+            "SELECT COUNT(*) FROM enrichment_events WHERE event_type='memory_created'"
+        ),
+        2
+    );
+    let merged = mode == "merge";
+    assert_eq!(
+        count(
+            &ctx,
+            "SELECT COUNT(*) FROM enrichment_events WHERE event_type='memory_updated'"
+        ),
+        i64::from(merged)
+    );
+    assert_eq!(
+        count(&ctx, "SELECT COUNT(*) FROM memory_versions"),
+        2 + i64::from(merged)
+    );
+    let events = realtime.get_events_after(0);
+    assert_eq!(events.len(), 1 + usize::from(merged));
+    if merged {
+        assert_eq!(events[1].event_type, EventType::MemoryUpdated);
+        assert_eq!(events[1].memory_id, Some(target));
+    }
+
+    let after = memory_search(&ctx, args.clone());
+    assert!(
+        after
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["memory"]["id"] == target),
+        "recovered search should include the peer's target: {after}"
+    );
+    assert!(ctx.hnsw_index.read().contains(&target));
+    if !merged {
+        let hits = ctx.search_cache.stats().exact_hits;
+        let calls = embedder.calls.load(Ordering::SeqCst);
+        assert_eq!(create(&ctx, content, dedup)["id"], target);
+        assert_eq!(memory_search(&ctx, args), after);
+        assert_eq!(ctx.search_cache.stats().exact_hits, hits + 1);
+        assert_eq!(embedder.calls.load(Ordering::SeqCst), calls);
+    }
+}
+
+#[test]
+fn deferred_exact_skip_does_not_recover_an_old_embedding_for_pending_content() {
+    use crate::embedding::persist_computed_embedding;
+
+    let (_dir, _embedder, ctx, peer) = peer_contexts();
+    let old_content = "before peer rewrite";
+    let new_content = "after peer rewrite";
+    let mut old = vec![0.0; DIMS];
+    old[0] = 1.0;
+    let mut updated = vec![0.0; DIMS];
+    updated[1] = 1.0;
+    let id = create(&ctx, old_content, json!({"defer_embedding": true}))["id"]
+        .as_i64()
+        .unwrap();
+    assert!(ctx
+        .storage
+        .with_transaction(|conn| persist_computed_embedding(conn, id, old_content, &old, "test"))
+        .unwrap());
+    ctx.hnsw_index.write().insert(id, &old);
+    let result = memory_update(&peer, json!({"id": id, "content": new_content}));
+    assert_eq!(result["id"], id, "{result}");
+    assert_eq!(coherence(&ctx, id), (1, 0, Some("pending".to_string())));
+    let params = json!({"dedup_mode": "skip", "defer_embedding": true});
+
+    // The old embedding is still in SQLite, but is invalid for the new content.
+    assert!(ctx.hnsw_index.write().remove(&id));
+    assert_eq!(create(&ctx, new_content, params.clone())["id"], id);
+    assert!(!ctx.hnsw_index.read().contains(&id));
+
+    // Another local index may not yet have removed its stale same-ID node.
+    ctx.hnsw_index.write().insert(id, &old);
+    assert!(peer
+        .storage
+        .with_transaction(|conn| persist_computed_embedding(
+            conn,
+            id,
+            new_content,
+            &updated,
+            "test"
+        ))
+        .unwrap());
+    assert_eq!(create(&ctx, new_content, params)["id"], id);
+    let hits = ctx.hnsw_index.read().search(&updated, 5, None);
+    assert!(
+        hits.iter().any(|hit| hit.id == id && hit.similarity > 0.99),
+        "{hits:?}"
+    );
 }
 
 // --- Vector index stays in sync with delete / update -------------------------

@@ -42,6 +42,7 @@ mod workspace;
 
 pub use compact::{list_memories_compact, CompactMemoryRow};
 pub use crossref::{create_crossref, delete_crossref, get_crossref, get_related};
+pub(crate) use dedup::reload_semantic_duplicate;
 pub use dedup::{find_by_content_hash, find_similar_by_embedding};
 #[cfg(feature = "dream-phase")]
 pub use dream::insert_dream_run;
@@ -54,6 +55,10 @@ pub use hash::{compute_content_hash, compute_content_hash_raw, compute_dedup_has
 pub use identity::search_by_identity;
 pub use list::list_memories;
 pub use memory_create::create_memory;
+pub(crate) use memory_create::{
+    create_memory_with_outcome, merge_existing_memory, normalize_create_workspace,
+    CreateMemoryOutcome,
+};
 pub use memory_delete::delete_memory;
 pub use memory_read::{get_memory, get_memory_readonly, load_tags};
 pub use memory_update::update_memory;

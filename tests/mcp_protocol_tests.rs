@@ -45,6 +45,10 @@ impl TestHandler {
 
     fn with_embedder(embedder: Arc<dyn engram::embedding::Embedder>) -> Self {
         let storage = Storage::open_in_memory().expect("in-memory storage");
+        Self::with_storage(storage, embedder)
+    }
+
+    fn with_storage(storage: Storage, embedder: Arc<dyn engram::embedding::Embedder>) -> Self {
         let ctx = handlers::HandlerContext {
             storage: storage.clone(),
             embedder: embedder.clone(),
@@ -224,6 +228,9 @@ impl McpHandler for TestHandler {
 // Q4 contract matrix (principal-aware tools/call envelopes, pagination, lifecycle).
 #[path = "mcp_protocol_tests/contract_matrix.rs"]
 mod contract_matrix;
+
+#[path = "mcp_protocol_tests/create_outcomes.rs"]
+mod create_outcomes;
 
 // ---------------------------------------------------------------------------
 // Helper utilities

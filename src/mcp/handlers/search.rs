@@ -63,7 +63,7 @@ fn validate_threshold(params: &Value, default: f64) -> std::result::Result<f64, 
 }
 
 /// Extract, normalize, and authorize an optional `workspace` parameter against `ctx.principal`.
-fn extract_optional_workspace(
+pub(super) fn extract_optional_workspace(
     tool_name: &str,
     params: &Value,
     ctx: &HandlerContext,
@@ -266,30 +266,7 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
     // Tier 1 Fast Path: Exact query match without embedding overhead
     if !skip_cache {
         if let Some(cached_results) = ctx.search_cache.get_exact(query, &cache_filters) {
-            if global {
-                let results_with_ws: Vec<Value> = cached_results
-                    .iter()
-                    .map(|r| {
-                        json!({
-                            "memory": r.memory,
-                            "score": r.score,
-                            "match_info": r.match_info,
-                            "workspace": r.memory.workspace
-                        })
-                    })
-                    .collect();
-                return json!(results_with_ws);
-            }
-            return json!(cached_results
-                .iter()
-                .map(|r| {
-                    json!({
-                        "memory": r.memory,
-                        "score": r.score,
-                        "match_info": r.match_info
-                    })
-                })
-                .collect::<Vec<_>>());
+            return format_cached_search_hits(&cached_results, global);
         }
     }
 
@@ -301,30 +278,7 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
     if !skip_cache {
         if let Some(emb) = embedding_ref {
             if let Some(cached_results) = ctx.search_cache.get_semantic(emb, &cache_filters) {
-                if global {
-                    let results_with_ws: Vec<Value> = cached_results
-                        .iter()
-                        .map(|r| {
-                            json!({
-                                "memory": r.memory,
-                                "score": r.score,
-                                "match_info": r.match_info,
-                                "workspace": r.memory.workspace
-                            })
-                        })
-                        .collect();
-                    return json!(results_with_ws);
-                }
-                return json!(cached_results
-                    .iter()
-                    .map(|r| {
-                        json!({
-                            "memory": r.memory,
-                            "score": r.score,
-                            "match_info": r.match_info
-                        })
-                    })
-                    .collect::<Vec<_>>());
+                return format_cached_search_hits(&cached_results, global);
             }
         }
     }
@@ -542,6 +496,25 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
             }
         })
         .unwrap_or_else(|e| ToolError::from(e).into_value())
+}
+
+fn format_cached_search_hits(results: &[SearchResult], global: bool) -> Value {
+    Value::Array(
+        results
+            .iter()
+            .map(|result| {
+                let mut row = json!({
+                    "memory": result.memory,
+                    "score": result.score,
+                    "match_info": result.match_info
+                });
+                if global {
+                    row["workspace"] = json!(result.memory.workspace);
+                }
+                row
+            })
+            .collect(),
+    )
 }
 
 /// Most recent memories read to build a restricted principal's suggestion vocabulary.

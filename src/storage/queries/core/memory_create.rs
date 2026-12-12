@@ -1,7 +1,39 @@
 use super::*;
 
+/// Internal write outcome; the public storage API still returns the memory.
+pub(crate) enum CreateMemoryOutcome {
+    Created(Memory),
+    Skipped(Memory),
+    Merged { memory: Memory, fields: Vec<String> },
+}
+
+impl CreateMemoryOutcome {
+    pub(crate) fn into_memory(self) -> Memory {
+        match self {
+            Self::Created(memory) | Self::Skipped(memory) | Self::Merged { memory, .. } => memory,
+        }
+    }
+}
+
+pub(crate) fn normalize_create_workspace(workspace: Option<&str>) -> Result<String> {
+    match workspace {
+        Some(workspace) => crate::types::normalize_workspace(workspace)
+            .map_err(|e| EngramError::InvalidInput(format!("Invalid workspace: {e}"))),
+        None => Ok("default".to_string()),
+    }
+}
+
 /// Create a new memory with deduplication support
 pub fn create_memory(conn: &Connection, input: &CreateMemoryInput) -> Result<Memory> {
+    create_memory_with_outcome(conn, input).map(CreateMemoryOutcome::into_memory)
+}
+
+/// Call inside the write transaction when the decision must be atomic with
+/// additional work (e.g. the embedding job and audit event in the MCP tool).
+pub(crate) fn create_memory_with_outcome(
+    conn: &Connection,
+    input: &CreateMemoryInput,
+) -> Result<CreateMemoryOutcome> {
     let now = Utc::now();
     let now_str = now.to_rfc3339();
     let metadata_json = serde_json::to_string(&input.metadata)?;
@@ -12,11 +44,7 @@ pub fn create_memory(conn: &Connection, input: &CreateMemoryInput) -> Result<Mem
     let content_hash = compute_content_hash(&input.content);
 
     // Normalize workspace early for dedup checking
-    let workspace = match &input.workspace {
-        Some(ws) => crate::types::normalize_workspace(ws)
-            .map_err(|e| EngramError::InvalidInput(format!("Invalid workspace: {}", e)))?,
-        None => "default".to_string(),
-    };
+    let workspace = normalize_create_workspace(input.workspace.as_deref())?;
 
     // Check for duplicates based on dedup_mode (scoped to same scope AND workspace)
     if input.dedup_mode != DedupMode::Allow {
@@ -33,39 +61,8 @@ pub fn create_memory(conn: &Connection, input: &CreateMemoryInput) -> Result<Mem
                         ),
                     });
                 }
-                DedupMode::Skip => {
-                    // Return existing memory without modification
-                    return Ok(existing);
-                }
-                DedupMode::Merge => {
-                    // Merge: update existing memory with new tags and metadata
-                    let mut merged_tags = existing.tags.clone();
-                    for tag in &input.tags {
-                        if !merged_tags.contains(tag) {
-                            merged_tags.push(tag.clone());
-                        }
-                    }
-
-                    let mut merged_metadata = existing.metadata.clone();
-                    for (key, value) in &input.metadata {
-                        merged_metadata.insert(key.clone(), value.clone());
-                    }
-
-                    let update_input = UpdateMemoryInput {
-                        content: None, // Keep existing content
-                        memory_type: None,
-                        tags: Some(merged_tags),
-                        metadata: Some(merged_metadata),
-                        importance: input.importance, // Use new importance if provided
-                        scope: None,
-                        ttl_seconds: input.ttl_seconds, // Apply new TTL if provided
-                        event_time: None,
-                        trigger_pattern: None,
-                        media_url: input.media_url.clone().map(Some),
-                    };
-
-                    return update_memory(conn, existing.id, &update_input);
-                }
+                DedupMode::Skip => return Ok(CreateMemoryOutcome::Skipped(existing)),
+                DedupMode::Merge => return merge_existing_memory(conn, existing, input),
                 DedupMode::Allow => unreachable!(),
             }
         }
@@ -194,7 +191,57 @@ pub fn create_memory(conn: &Connection, input: &CreateMemoryInput) -> Result<Mem
         );
     }
 
-    Ok(memory)
+    Ok(CreateMemoryOutcome::Created(memory))
+}
+
+/// The caller reads the target under the same write lock used for the merge.
+/// Content is not replaced: the existing embedding and any job stay as-is.
+pub(crate) fn merge_existing_memory(
+    conn: &Connection,
+    existing: Memory,
+    input: &CreateMemoryInput,
+) -> Result<CreateMemoryOutcome> {
+    let mut tags = existing.tags;
+    let previous_tag_count = tags.len();
+    for tag in &input.tags {
+        if !tags.contains(tag) {
+            tags.push(tag.clone());
+        }
+    }
+    let tags_changed = tags.len() != previous_tag_count;
+    let mut metadata = existing.metadata;
+    let mut metadata_changed = false;
+    for (key, value) in &input.metadata {
+        if metadata.get(key) != Some(value) {
+            metadata.insert(key.clone(), value.clone());
+            metadata_changed = true;
+        }
+    }
+
+    let update = UpdateMemoryInput {
+        tags: Some(tags),
+        metadata: Some(metadata),
+        importance: input.importance,
+        ttl_seconds: input.ttl_seconds,
+        media_url: input.media_url.clone().map(Some),
+        ..Default::default()
+    };
+    let memory = update_memory(conn, existing.id, &update)?;
+
+    // The merge still versions and records the write, even with no value changes.
+    // Only the outcome's audit and realtime metadata describe the actual delta.
+    let fields = [
+        (tags_changed, "tags"),
+        (metadata_changed, "metadata"),
+        (memory.importance != existing.importance, "importance"),
+        (memory.expires_at != existing.expires_at, "ttl"),
+        (memory.media_url != existing.media_url, "media_url"),
+    ]
+    .into_iter()
+    .filter(|(changed, _)| *changed)
+    .map(|(_, field)| field.to_string())
+    .collect();
+    Ok(CreateMemoryOutcome::Merged { memory, fields })
 }
 
 fn initialize_memory_policy(conn: &Connection, memory: &Memory) -> Result<()> {

@@ -297,3 +297,7 @@ P06: separar aceite, conclusão e erro do worker, recusar reconciliação bidire
 ### 2026-12-12 · lote local 3/6 sobre `50f69dc8`
 
 P01: exigir concessões no dispatch e impedir efeitos implícitos em leituras restritas, inclusive no transporte e nos hooks.
+
+### 2026-12-12 · lote local 4/6 sobre `8766f949`
+
+P02/P03: distinguir criação, merge e skip sob concorrência e manter o contrato de busca com e sem cache.
