@@ -2,6 +2,10 @@ use super::*;
 
 /// Update a memory
 pub fn update_memory(conn: &Connection, id: i64, input: &UpdateMemoryInput) -> Result<Memory> {
+    with_memory_savepoint(conn, || update_memory_inner(conn, id, input))
+}
+
+fn update_memory_inner(conn: &Connection, id: i64, input: &UpdateMemoryInput) -> Result<Memory> {
     // Get current memory for versioning
     let current = get_memory_internal(conn, id, false)?;
     let now = Utc::now().to_rfc3339();
@@ -170,10 +174,7 @@ pub fn update_memory(conn: &Connection, id: i64, input: &UpdateMemoryInput) -> R
     )?;
 
     // Update sync state (version now tracks event count for delta sync)
-    conn.execute(
-        "UPDATE sync_state SET pending_changes = pending_changes + 1, version = (SELECT MAX(id) FROM memory_events) WHERE id = 1",
-        [],
-    )?;
+    crate::storage::queries::advance_sync_head(conn, 1)?;
 
     get_memory_internal(conn, id, false)
 }

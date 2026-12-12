@@ -57,71 +57,40 @@ pub fn set_memory_expiration(
     get_memory_internal(conn, id, false)
 }
 
-/// Delete all expired memories (cleanup job)
-///
-/// Returns the number of memories deleted
+/// Soft-delete expired memories and publish one delta tombstone per ID.
+/// Keep the selection and all effects in the caller's transaction, or create
+/// one when invoked directly on a connection.
 pub fn cleanup_expired_memories(conn: &Connection) -> Result<i64> {
-    let now = Utc::now().to_rfc3339();
+    if !conn.is_autocommit() {
+        return cleanup_expired_in_transaction(conn);
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let deleted = cleanup_expired_in_transaction(&tx)?;
+    tx.commit()?;
+    Ok(deleted)
+}
 
-    // Soft delete expired memories by setting valid_to
-    let affected = conn.execute(
-        "UPDATE memories SET valid_to = ?
-         WHERE expires_at IS NOT NULL AND expires_at <= ? AND valid_to IS NULL",
-        params![now, now],
-    )?;
-
-    if affected > 0 {
-        // Also invalidate cross-references involving expired memories
-        conn.execute(
-            "UPDATE crossrefs SET valid_to = ?
-             WHERE valid_to IS NULL AND (
-                 from_id IN (SELECT id FROM memories WHERE valid_to IS NOT NULL AND expires_at IS NOT NULL AND expires_at <= ?)
-                 OR to_id IN (SELECT id FROM memories WHERE valid_to IS NOT NULL AND expires_at IS NOT NULL AND expires_at <= ?)
-             )",
-            params![now, now, now],
+fn cleanup_expired_in_transaction(conn: &Connection) -> Result<i64> {
+    let ids = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id FROM memories
+             WHERE expires_at IS NOT NULL AND expires_at <= ? AND valid_to IS NULL ORDER BY id",
         )?;
-
-        // Remove memory_entities links for expired memories
-        // This ensures expired memories don't appear in entity-based queries
-        conn.execute(
-            "DELETE FROM memory_entities
-             WHERE memory_id IN (
-                 SELECT id FROM memories
-                 WHERE valid_to IS NOT NULL AND expires_at IS NOT NULL AND expires_at <= ?
-             )",
-            params![now],
-        )?;
-
-        // Remove memory_tags links for expired memories
-        conn.execute(
-            "DELETE FROM memory_tags
-             WHERE memory_id IN (
-                 SELECT id FROM memories
-                 WHERE valid_to IS NOT NULL AND expires_at IS NOT NULL AND expires_at <= ?
-             )",
-            params![now],
-        )?;
-
-        // Record batch event for sync delta tracking
-        record_event(
-            conn,
-            MemoryEventType::Deleted,
-            None, // Batch operation
-            None,
-            serde_json::json!({
-                "action": "cleanup_expired",
-                "affected_count": affected,
-            }),
-        )?;
-
-        // Update sync state (version now tracks event count for delta sync)
-        conn.execute(
-            "UPDATE sync_state SET pending_changes = pending_changes + ?, version = (SELECT COALESCE(MAX(id), 0) FROM memory_events) WHERE id = 1",
-            params![affected as i64],
-        )?;
+        let rows = stmt.query_map([Utc::now().to_rfc3339()], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<i64>>>()?
+    };
+    if ids.is_empty() {
+        return Ok(0);
     }
 
-    Ok(affected as i64)
+    let mut tags = conn.prepare_cached("DELETE FROM memory_tags WHERE memory_id = ?")?;
+    let mut entities = conn.prepare_cached("DELETE FROM memory_entities WHERE memory_id = ?")?;
+    for &id in &ids {
+        delete_memory(conn, id)?;
+        tags.execute([id])?;
+        entities.execute([id])?;
+    }
+    Ok(ids.len() as i64)
 }
 
 /// Get count of expired memories (for monitoring)

@@ -64,24 +64,24 @@ pub const TOOLS: &[ToolDef] = &[
         },
     ToolDef {
             name: "memory_lifecycle_update",
-            description: "Unified facade for memory lifecycle mutations: promote a memory or reinforce its policy, promote to permanent canonical tier, decay policy scores, set expiration TTL, or score policy components.",
+            description: "Unified facade for memory lifecycle mutations: promote a memory or reinforce its policy, promote to permanent canonical tier, decay policy scores in the workspace identified by the supplied memory ID, set expiration TTL, or score policy components. Decay counts cover the entire workspace, with details for up to 500 candidates. Apply refuses workspaces with more than 1000 eligible memories without mutating them.",
             schema: r#"{
                 "type": "object",
                 "properties": {
-                    "id": {"type": "integer", "description": "Memory ID to mutate lifecycle state for"},
+                    "id": {"type": "integer", "description": "Target memory ID; for decay, identifies the workspace, not a single candidate"},
                     "action": {
                         "type": "string",
                         "enum": ["promote", "promote_permanent", "decay", "expire", "score", "explain", "transition", "restore"],
                         "default": "promote",
-                        "description": "Lifecycle action to perform: promote (reinforce policy), promote_permanent (promote to canonical permanent tier), decay (policy decay), expire (set TTL), score (evaluate policy), explain (audit score), transition (manual state transition), restore (restore to active)"
+                        "description": "Lifecycle action to perform: promote (reinforce policy), promote_permanent (promote to canonical permanent tier), decay (workspace policy scores, subject to the apply limit), expire (set TTL), score (evaluate policy), explain (audit score), transition (manual state transition), restore (restore to active)"
                     },
                     "canonical_tier": {"type": "boolean", "default": false, "description": "When action='promote' and canonical_tier=true, promotes to permanent canonical tier"},
                     "ttl_seconds": {"type": "integer", "description": "Time-to-live in seconds when action='expire'"},
                     "state": {"type": "string", "enum": ["active", "stale", "archived"], "description": "Target lifecycle state when action='transition'"},
                     "reason": {"type": "string", "description": "Audit reason or explanation for the transition or reconciliation"},
-                    "persist": {"type": "boolean", "default": false, "description": "When action='score', whether to persist the evaluated policy"},
+                    "persist": {"type": "boolean", "description": "Only for action='score'. Persist the evaluated policy; defaults to preview when neither flag is provided. If provided together, persist and dry_run must be opposites."},
                     "workspace": {"type": "string", "description": "Workspace scope (used for workspace-scoped actions such as decay or restricted-principal authorization)"},
-                    "dry_run": {"type": "boolean", "description": "When action='decay' (default true) or action='score', preview without persisting mutations"}
+                    "dry_run": {"type": "boolean", "description": "Only for action='decay' or action='score'. True previews without writing; false applies. Decay previews by default."}
                 },
                 "required": ["id"]
             }"#,
@@ -104,7 +104,7 @@ pub const TOOLS: &[ToolDef] = &[
         },
     ToolDef {
             name: "memory_decay",
-            description: "Compute or apply conservative memory policy decay for a workspace. Dry-run is the default; apply updates memory_policy scores only. Use lifecycle_run for lifecycle_state transitions.",
+            description: "Preview or apply conservative memory policy decay for a workspace. Dry-run is the default and reports the full candidate count, apply_limit and can_apply, and details for up to 500 candidates. Apply refuses workspaces with more than 1000 eligible memories before writing. Apply updates memory_policy scores only; use lifecycle_run for lifecycle_state transitions.",
             schema: r#"{
                 "type": "object",
                 "properties": {
@@ -220,7 +220,7 @@ pub const TOOLS: &[ToolDef] = &[
                 "type": "object",
                 "properties": {
                     "workspace": {"type": "string", "description": "Workspace name"},
-                    "max_age_days": {"type": "integer", "description": "Hard age limit — auto-delete after this many days"},
+                    "max_age_days": {"type": "integer", "description": "Hard age limit across tiers, including summaries and checkpoints. Soft-delete after this many days unless the type is in exclude_types."},
                     "max_memories": {"type": "integer", "description": "Maximum active memories in this workspace"},
                     "compress_after_days": {"type": "integer", "description": "Compress already-Archived memories older than this"},
                     "compress_max_importance": {"type": "number", "description": "Only compress already-Archived memories with importance <= this (default 0.3)"},
@@ -271,11 +271,11 @@ pub const TOOLS: &[ToolDef] = &[
         },
     ToolDef {
             name: "retention_policy_apply",
-            description: "Apply all retention policies now. Compresses, caps, and deletes per workspace rules.",
+            description: "Apply all retention policies now. Compresses, caps, and soft-deletes per workspace rules. Counts are stage actions, not unique memories: one memory can be archived and then expired in the same run.",
             schema: r#"{
                 "type": "object",
                 "properties": {
-                    "dry_run": {"type": "boolean", "default": false, "description": "Preview what would happen without making changes"}
+                    "dry_run": {"type": "boolean", "default": false, "description": "Preview the same stages under a temporary database write lock, then roll back all changes"}
                 }
             }"#,
             annotations: ToolAnnotations::idempotent(),

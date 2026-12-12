@@ -8,8 +8,8 @@
 | Active plan | `docs/harness/progress/2026-10-26-remediation.md` |
 | Last review | `2026-11-25 — parecer independente Sonnet PASS sobre 2e84a594..646636f6, com dois achados médios e um baixo. Receipt humano pendente. docs/harness/reviews/2026-11-25-remediation-2026-10-26-post.md` |
 | Last sensors | `docs/harness/.sensors-last (verified by sensors.sh verify-current)` |
-| Last commit | `8766f949` |
-| Last live-state check | `2026-12-12 — lote 4/6 sobre 8766f949. Após o full, executar check-live-state.sh --progress docs/harness/progress.md. Revisão do candidato e recibo de operador pendentes.` |
+| Last commit | `8ec8d11b` |
+| Last live-state check | `2026-12-12 — lote 5/6 sobre 8ec8d11b. Após o full, executar check-live-state.sh --progress docs/harness/progress.md. Revisão do candidato e recibo de operador pendentes.` |
 
 > Resumo vivo, **≤150 linhas** (task H6). Orçamentos, medição e regras de retenção:
 > [`context-budget.md`](./context-budget.md). O texto anterior deste arquivo foi movido

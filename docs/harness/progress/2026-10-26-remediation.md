@@ -301,3 +301,7 @@ P01: exigir concessões no dispatch e impedir efeitos implícitos em leituras re
 ### 2026-12-12 · lote local 4/6 sobre `8766f949`
 
 P02/P03: distinguir criação, merge e skip sob concorrência e manter o contrato de busca com e sem cache.
+
+### 2026-12-12 · lote local 5/6 sobre `8ec8d11b`
+
+P04/P05: preservar eventos, cursores, proveniência de resumos e rollback por item. Réplicas com lacunas exigem reconstrução consistente, não avanço manual do cursor.

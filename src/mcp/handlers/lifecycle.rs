@@ -649,7 +649,7 @@ pub fn retention_policy_delete(ctx: &HandlerContext, params: Value) -> Value {
 }
 
 pub fn retention_policy_apply(ctx: &HandlerContext, params: Value) -> Value {
-    use crate::storage::queries::apply_retention_policies;
+    use crate::storage::queries::apply_retention_with_effects;
 
     if let Some(denial) = crate::mcp::permission::check_tool_authorization(
         None,
@@ -666,14 +666,16 @@ pub fn retention_policy_apply(ctx: &HandlerContext, params: Value) -> Value {
     };
 
     if dry_run {
-        use crate::storage::queries::list_retention_policies;
+        use crate::storage::queries::preview_retention;
         return ctx
             .storage
             .with_connection(|conn| {
-                let policies = list_retention_policies(conn)?;
+                let (policies, effects) = preview_retention(conn)?;
                 Ok(json!({
                     "dry_run": true,
                     "policies_count": policies.len(),
+                    "affected": effects.total(),
+                    "effects": effects,
                     "policies": policies,
                     "note": "Set dry_run=false to apply"
                 }))
@@ -681,10 +683,19 @@ pub fn retention_policy_apply(ctx: &HandlerContext, params: Value) -> Value {
             .unwrap_or_else(|e| json!({"error": e.to_string()}));
     }
 
-    let tx_result = ctx.storage.with_transaction(apply_retention_policies);
+    let tx_result = ctx.storage.with_transaction(apply_retention_with_effects);
 
     match tx_result {
-        Ok(affected) => {
+        Ok(effects) => {
+            let affected = effects.total();
+            if !effects.deleted_ids.is_empty() {
+                super::memory_crud::drop_from_vector_index(ctx, &effects.deleted_ids);
+            }
+            for workspace in &effects.changed_workspaces {
+                // Archive changes visibility; compression can introduce a new
+                // match even where the old memory wasn't cached.
+                ctx.search_cache.invalidate_for_workspace(Some(workspace));
+            }
             // Emit SUCCESS event in a separate connection, outside the now-committed transaction.
             if affected > 0 {
                 let operation_id = uuid::Uuid::new_v4().to_string();
@@ -725,6 +736,20 @@ pub fn memory_lifecycle_update(ctx: &HandlerContext, params: Value) -> Value {
         Some(Value::String(s)) => s.as_str(),
         Some(_) => return json!({"error": "action must be a string"}),
     };
+    let dry_run = match optional_bool(&params, "dry_run") {
+        Ok(value) => value,
+        Err(message) => return json!({"error": message}),
+    };
+    let persist = match optional_bool(&params, "persist") {
+        Ok(value) => value,
+        Err(message) => return json!({"error": message}),
+    };
+    if dry_run.is_some() && !matches!(action, "decay" | "score") {
+        return json!({"error": "dry_run is only supported for decay and score"});
+    }
+    if persist.is_some() && action != "score" {
+        return json!({"error": "persist is only supported for score"});
+    }
 
     match action {
         "promote" => super::memory_policy::memory_promote(ctx, params),
@@ -805,14 +830,16 @@ mod lifecycle_tests {
     use super::*;
 
     fn test_ctx() -> super::super::HandlerContext {
+        test_ctx_with_storage(crate::storage::Storage::open_in_memory().expect("in-memory storage"))
+    }
+
+    fn test_ctx_with_storage(storage: crate::storage::Storage) -> super::super::HandlerContext {
         use crate::embedding::{create_embedder, EmbeddingCache};
         use crate::search::{AdaptiveCacheConfig, FuzzyEngine, SearchConfig, SearchResultCache};
-        use crate::storage::Storage;
         use crate::types::EmbeddingConfig;
         use parking_lot::Mutex;
         use std::sync::Arc;
 
-        let storage = Storage::open_in_memory().expect("in-memory storage");
         let embedder = create_embedder(&EmbeddingConfig::default()).expect("tfidf embedder");
         super::super::HandlerContext {
             storage,
@@ -1331,9 +1358,215 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn retention_apply_evicts_deleted_memory_from_search_but_preview_does_not() {
+        use crate::mcp::handlers::search::memory_search;
+
+        let ctx = test_ctx();
+        let id = seed_lifecycle_memory(
+            &ctx,
+            "retention thermocline test memory",
+            0.1,
+            0,
+            120,
+            LifecycleState::Active,
+        );
+        let mut vector = vec![0.0; ctx.embedder.dimensions()];
+        vector[0] = 1.0;
+        ctx.hnsw_index.write().insert(id, &vector);
+        let policy =
+            retention_policy_set(&ctx, json!({"workspace": "default", "max_age_days": 90}));
+        assert!(policy.get("error").is_none(), "{policy}");
+
+        let params = json!({"query": "thermocline", "workspace": "default"});
+        let search = || memory_search(&ctx, params.clone());
+        let initial = search();
+        assert_eq!(initial[0]["memory"]["id"], id, "{initial}");
+        assert_eq!(search(), initial, "warm the exact-result cache");
+        assert!(ctx.search_cache.stats().exact_hits > 0);
+
+        let preview = retention_policy_apply(&ctx, json!({"dry_run": true}));
+        assert_eq!(preview["affected"], 1, "{preview}");
+        assert_eq!(search(), initial);
+        assert!(ctx.hnsw_index.read().contains(&id));
+
+        let applied = retention_policy_apply(&ctx, json!({"dry_run": false}));
+        assert_eq!(applied["memories_affected"], 1, "{applied}");
+        assert_eq!(search(), json!([]), "an expired memory cannot be returned");
+        assert!(!ctx.hnsw_index.read().contains(&id));
+    }
+
+    #[test]
+    fn retention_warm_and_cold_search_agree_on_archival_and_new_summary() {
+        use crate::mcp::handlers::search::memory_search;
+
+        let ctx = test_ctx();
+        let excess = seed_lifecycle_memory(&ctx, "cobblestone", 0.1, 0, 70, LifecycleState::Active);
+        let source =
+            seed_lifecycle_memory(&ctx, "zirconolite", 0.1, 0, 60, LifecycleState::Archived);
+        seed_lifecycle_memory(&ctx, "kept memory", 0.9, 0, 1, LifecycleState::Active);
+        let policy = retention_policy_set(
+            &ctx,
+            json!({"workspace": "default", "compress_after_days": 30, "max_memories": 1}),
+        );
+        assert!(policy.get("error").is_none(), "{policy}");
+
+        let search = |query, include_archived, skip_cache| {
+            memory_search(
+                &ctx,
+                json!({
+                    "query": query,
+                    "workspace": "default",
+                    "strategy": "keyword",
+                    "rerank": false,
+                    "include_archived": include_archived,
+                    "skip_cache": skip_cache,
+                }),
+            )
+        };
+        assert_eq!(
+            search("cobblestone", false, false)[0]["memory"]["id"],
+            excess
+        );
+        assert_eq!(search("zirconolite", false, false), json!([]));
+        let hits_before = ctx.search_cache.stats().exact_hits;
+        assert_eq!(
+            search("cobblestone", false, false)[0]["memory"]["id"],
+            excess
+        );
+        assert_eq!(search("zirconolite", false, false), json!([]));
+        assert_eq!(ctx.search_cache.stats().exact_hits, hits_before + 2);
+
+        let preview = retention_policy_apply(&ctx, json!({"dry_run": true}));
+        assert_eq!(
+            preview["effects"],
+            json!({"expired": 0, "compressed": 1, "archived": 1, "archived_expired": 0}),
+            "{preview}"
+        );
+        assert_eq!(preview["affected"], 2);
+        assert_eq!(
+            search("cobblestone", false, false)[0]["memory"]["id"],
+            excess
+        );
+        assert_eq!(search("zirconolite", false, false), json!([]));
+        assert_eq!(ctx.search_cache.stats().exact_hits, hits_before + 4);
+
+        let applied = retention_policy_apply(&ctx, json!({}));
+        assert_eq!(applied, json!({"applied": true, "memories_affected": 2}));
+        assert_eq!(search("cobblestone", false, false), json!([]));
+        assert_eq!(search("cobblestone", false, true), json!([]));
+        assert_eq!(
+            search("cobblestone", true, false)[0]["memory"]["id"],
+            excess
+        );
+        let summary = |skip_cache| {
+            let hits = search("zirconolite", false, skip_cache);
+            assert_eq!(hits.as_array().expect("results").len(), 1, "{hits}");
+            assert_eq!(hits[0]["memory"]["summary_of_id"], source);
+            hits[0]["memory"]["id"].as_i64().unwrap()
+        };
+        assert_eq!(summary(false), summary(true));
+    }
+
+    #[test]
+    fn retention_reopen_reconciles_a_pre_commit_hnsw_checkpoint() {
+        use crate::embedding::persist_computed_embedding;
+        use crate::mcp::handlers::search::memory_search;
+        use crate::search::{warmup_hnsw_from_db, HnswConfig, HnswIndex, VectorMetric};
+        use crate::storage::queries::{
+            apply_retention_policies, get_latest_hnsw_checkpoint, save_hnsw_checkpoint,
+        };
+        use crate::storage::Storage;
+        use crate::types::{StorageConfig, StorageMode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = StorageConfig {
+            db_path: dir
+                .path()
+                .join("retention.db")
+                .to_string_lossy()
+                .into_owned(),
+            storage_mode: StorageMode::Local,
+            cloud_uri: None,
+            encrypt_cloud: false,
+            confidence_half_life_days: 30.0,
+            auto_sync: false,
+            sync_debounce_ms: 5000,
+        };
+        let ctx = test_ctx_with_storage(Storage::open(config.clone()).unwrap());
+        let removed =
+            seed_lifecycle_memory(&ctx, "radiosonde", 0.1, 0, 120, LifecycleState::Active);
+        let retained = seed_lifecycle_memory(&ctx, "anemometer", 0.1, 0, 1, LifecycleState::Active);
+        let dim = ctx.embedder.dimensions();
+        let mut checkpoint = HnswIndex::new(HnswConfig::new(dim, VectorMetric::Cosine));
+        ctx.storage
+            .with_transaction(|conn| {
+                for (slot, id, content) in [(0, removed, "radiosonde"), (1, retained, "anemometer")]
+                {
+                    let mut embedding = vec![0.0; dim];
+                    embedding[slot] = 1.0;
+                    assert!(persist_computed_embedding(
+                        conn, id, content, &embedding, "default"
+                    )?);
+                    checkpoint.insert(id, &embedding);
+                }
+                save_hnsw_checkpoint(
+                    conn,
+                    "default",
+                    dim,
+                    "cosine",
+                    2,
+                    &checkpoint.save_to_bytes()?,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let policy =
+            retention_policy_set(&ctx, json!({"workspace": "default", "max_age_days": 90}));
+        assert!(policy.get("error").is_none(), "{policy}");
+
+        // Simulate a stop directly after the SQLite commit, before the
+        // handler clears the cache or removes IDs from the runtime index.
+        assert_eq!(
+            ctx.storage
+                .with_transaction(apply_retention_policies)
+                .unwrap(),
+            1
+        );
+        drop(ctx);
+
+        let reopened = test_ctx_with_storage(Storage::open(config).unwrap());
+        let warmed = reopened
+            .storage
+            .with_connection(|conn| {
+                let saved = get_latest_hnsw_checkpoint(conn, "default", dim)?
+                    .expect("persisted checkpoint");
+                assert!(
+                    HnswIndex::<i64>::load_from_bytes(&saved.checkpoint_blob)?.contains(&removed)
+                );
+                warmup_hnsw_from_db(conn, &mut reopened.hnsw_index.write())
+            })
+            .unwrap();
+        assert_eq!(warmed, 1);
+        assert!(!reopened.hnsw_index.read().contains(&removed));
+        assert!(reopened.hnsw_index.read().contains(&retained));
+        assert_eq!(
+            memory_search(
+                &reopened,
+                json!({"query": "radiosonde", "strategy": "keyword"})
+            ),
+            json!([])
+        );
+        let alive = memory_search(
+            &reopened,
+            json!({"query": "anemometer", "strategy": "keyword"}),
+        );
+        assert_eq!(alive[0]["memory"]["id"], retained, "{alive}");
+    }
+
+    #[test]
     fn test_memory_lifecycle_update_decay_requires_integer_id_and_matching_workspace() {
         let ctx = test_ctx();
-        let (ws_a_id, ws_b_id) = ctx
+        let (ws_a_id, ws_b_id, sibling) = ctx
             .storage
             .with_transaction(|conn| {
                 conn.execute(
@@ -1348,7 +1581,8 @@ mod lifecycle_tests {
                     [],
                 )?;
                 let b = conn.last_insert_rowid();
-                Ok((a, b))
+                conn.execute("INSERT INTO memories (content, memory_type, workspace) VALUES ('sibling','note','ws-a')", [])?;
+                Ok((a, b, conn.last_insert_rowid()))
             })
             .expect("seed memories");
         let _ = crate::mcp::handlers::memory_policy::memory_score(
@@ -1359,6 +1593,22 @@ mod lifecycle_tests {
             &ctx,
             json!({"id": ws_b_id, "persist": true}),
         );
+        let sibling_score = || {
+            ctx.storage
+                .with_connection(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT retention_score FROM memory_policy WHERE memory_id = ?1",
+                        [sibling],
+                        |row| row.get::<_, f64>(0),
+                    )?)
+                })
+                .unwrap()
+        };
+        crate::mcp::handlers::memory_policy::memory_score(
+            &ctx,
+            json!({"id": sibling, "persist": true}),
+        );
+        let sibling_before = sibling_score();
         let score_a_before: f64 = ctx
             .storage
             .with_connection(|conn| {
@@ -1416,6 +1666,7 @@ mod lifecycle_tests {
             "ws-a policy score should decay ({score_a_before} -> {score_a_after})"
         );
 
+        assert!(sibling_score() < sibling_before);
         let score_b_after: f64 = ctx
             .storage
             .with_connection(|conn| {
@@ -1430,5 +1681,118 @@ mod lifecycle_tests {
             (score_b_after - score_b_before).abs() < 1e-6,
             "ws-b policy score must remain untouched ({score_b_before}), got {score_b_after}"
         );
+    }
+
+    #[test]
+    fn test_memory_lifecycle_update_decay_covers_large_workspace_only() {
+        use crate::auth::{PermissionSet, TokenClaims, TransportPrincipal, UserId};
+
+        let mut ctx = test_ctx();
+        let (anchor, last_sibling, foreign) = ctx
+            .storage
+            .with_transaction(|conn| {
+                let mut anchor = 0;
+                for index in 0..501 {
+                    conn.execute(
+                        "INSERT INTO memories (content, memory_type, workspace, updated_at)
+                         VALUES (?1, 'note', 'ws-a', '2020-01-01 00:00:00')",
+                        [format!("decay sibling {index}")],
+                    )?;
+                    if index == 0 {
+                        anchor = conn.last_insert_rowid();
+                    }
+                }
+                let last_sibling = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO memories (content, memory_type, workspace, updated_at)
+                     VALUES ('foreign memory', 'note', 'ws-b', '2019-01-01 00:00:00')",
+                    [],
+                )?;
+                Ok((anchor, last_sibling, conn.last_insert_rowid()))
+            })
+            .expect("seed memories");
+        let inspect = |ctx: &HandlerContext, id| {
+            let response = memory_lifecycle_update(ctx, json!({"id": id, "action": "explain"}));
+            assert!(response.get("error").is_none(), "{response}");
+            (
+                response["policy"]["retention_score"].as_f64().unwrap(),
+                response["audit"]["latest_policy_event_count"]
+                    .as_u64()
+                    .unwrap(),
+            )
+        };
+        let last_sibling_before = inspect(&ctx, last_sibling);
+        let foreign_before = inspect(&ctx, foreign);
+        ctx.principal = Some(
+            TransportPrincipal::from_token_claims(TokenClaims {
+                user_id: UserId::from_string("u"),
+                key_id: "k".to_string(),
+                permissions: PermissionSet::standard_user(),
+                namespace: Some("ws-a".to_string()),
+                issued_at: Utc::now(),
+                expires_at: None,
+            })
+            .unwrap(),
+        );
+
+        let denied = memory_lifecycle_update(
+            &ctx,
+            json!({"id": foreign, "action": "decay", "dry_run": false}),
+        );
+        assert!(denied.get("error").is_some(), "{denied}");
+        let preview = memory_lifecycle_update(&ctx, json!({"id": anchor, "action": "decay"}));
+        assert_eq!(preview["dry_run"], true, "{preview}");
+        assert_eq!(preview["candidate_count"], 501);
+        assert_eq!(preview["candidates"].as_array().unwrap().len(), 500);
+        assert_eq!(inspect(&ctx, last_sibling), last_sibling_before);
+
+        let applied = memory_lifecycle_update(
+            &ctx,
+            json!({"id": anchor, "action": "decay", "dry_run": false}),
+        );
+        assert_eq!(applied["policy_updates"], 501);
+        assert_eq!(applied["lifecycle_updates"], 0);
+        assert_eq!(applied["candidates"].as_array().unwrap().len(), 500);
+        let (new_score, new_event_count) = inspect(&ctx, last_sibling);
+        assert!(new_score < last_sibling_before.0);
+        assert_eq!(new_event_count, last_sibling_before.1 + 1);
+        ctx.principal = None;
+        assert_eq!(inspect(&ctx, foreign), foreign_before);
+    }
+
+    #[test]
+    fn test_memory_lifecycle_update_rejects_invalid_persistence_flags() {
+        let ctx = test_ctx();
+        let id = seed_lifecycle_memory(&ctx, "lifecycle flags", 0.8, 0, 0, LifecycleState::Active);
+        for invalid in [
+            json!({"id": id, "dry_run": true}),
+            json!({"id": id, "action": "transition", "state": "archived", "dry_run": false}),
+            json!({"id": id, "action": "decay", "persist": true}),
+            json!({"id": id, "action": "score", "persist": true, "dry_run": true}),
+            json!({"id": id, "action": "score", "persist": false, "dry_run": false}),
+            json!({"id": id, "action": "score", "persist": "true"}),
+            json!({"id": id, "action": "decay", "dry_run": "true"}),
+        ] {
+            let rejected = memory_lifecycle_update(&ctx, invalid.clone());
+            assert!(rejected.get("error").is_some(), "{invalid}: {rejected}");
+        }
+        let explanation = memory_lifecycle_update(&ctx, json!({"id": id, "action": "explain"}));
+        assert_eq!(explanation["audit"]["latest_policy_event_count"], 0);
+        assert_eq!(lifecycle_state(&ctx, id), "active");
+
+        for (flags, persisted) in [
+            (json!({}), false),
+            (json!({"dry_run": true}), false),
+            (json!({"persist": false, "dry_run": true}), false),
+            (json!({"dry_run": false}), true),
+            (json!({"persist": true}), true),
+            (json!({"persist": true, "dry_run": false}), true),
+        ] {
+            let mut payload = flags.as_object().unwrap().clone();
+            payload.insert("id".to_string(), json!(id));
+            payload.insert("action".to_string(), json!("score"));
+            let scored = memory_lifecycle_update(&ctx, Value::Object(payload));
+            assert_eq!(scored["persisted"], persisted, "{flags}: {scored}");
+        }
     }
 }

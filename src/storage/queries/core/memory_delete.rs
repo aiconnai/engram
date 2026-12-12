@@ -2,6 +2,10 @@ use super::*;
 
 /// Delete a memory (soft delete by setting valid_to)
 pub fn delete_memory(conn: &Connection, id: i64) -> Result<()> {
+    with_memory_savepoint(conn, || delete_memory_inner(conn, id))
+}
+
+fn delete_memory_inner(conn: &Connection, id: i64) -> Result<()> {
     let now = Utc::now().to_rfc3339();
 
     // Get memory info before deletion for event data
@@ -43,10 +47,7 @@ pub fn delete_memory(conn: &Connection, id: i64) -> Result<()> {
     )?;
 
     // Update sync state (version now tracks event count for delta sync)
-    conn.execute(
-        "UPDATE sync_state SET pending_changes = pending_changes + 1, version = (SELECT MAX(id) FROM memory_events) WHERE id = 1",
-        [],
-    )?;
+    crate::storage::queries::advance_sync_head(conn, 1)?;
 
     Ok(())
 }

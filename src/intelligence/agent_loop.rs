@@ -453,6 +453,8 @@ mod tests {
                 importance        REAL    NOT NULL DEFAULT 0.5,
                 updated_at        TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
                 last_accessed_at  TEXT,
+                valid_to          TEXT,
+                lifecycle_state   TEXT    NOT NULL DEFAULT 'active',
                 created_at        TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
             );
             CREATE TABLE IF NOT EXISTS tags (

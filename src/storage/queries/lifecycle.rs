@@ -30,6 +30,23 @@ pub fn update_memory_lifecycle_state(
     id: i64,
     lifecycle_state: LifecycleState,
 ) -> Result<Memory> {
+    update_lifecycle_state(conn, id, lifecycle_state, None)
+}
+
+pub(crate) fn archive_memory_for_garden(
+    conn: &Connection,
+    id: i64,
+    report_created_at: &str,
+) -> Result<Memory> {
+    update_lifecycle_state(conn, id, LifecycleState::Archived, Some(report_created_at))
+}
+
+fn update_lifecycle_state(
+    conn: &Connection,
+    id: i64,
+    lifecycle_state: LifecycleState,
+    garden_report_created_at: Option<&str>,
+) -> Result<Memory> {
     let current = get_current_memory_including_expired(conn, id)?;
     let now = chrono::Utc::now().to_rfc3339();
     let lifecycle_state_value = lifecycle_state.to_string();
@@ -56,24 +73,23 @@ pub fn update_memory_lifecycle_state(
         params![id, id, &current.content, tags_json, metadata_json, &now],
     )?;
 
-    record_event(
-        conn,
-        MemoryEventType::Updated,
-        Some(id),
-        None,
-        serde_json::json!({
-            "changed_fields": ["lifecycle_state"],
-            "lifecycle_state": {
-                "from": current.lifecycle_state.to_string(),
-                "to": lifecycle_state_value,
-            },
-        }),
-    )?;
+    let mut event = serde_json::json!({
+        "changed_fields": ["lifecycle_state"],
+        "lifecycle_state": {
+            "from": current.lifecycle_state.to_string(),
+            "to": lifecycle_state_value,
+        },
+    });
+    if let Some(report_created_at) = garden_report_created_at {
+        event["garden_archive"] = serde_json::json!({
+            "report_created_at": report_created_at,
+            "memory_version": i64::from(current.version) + 1,
+            "updated_at": now,
+        });
+    }
+    record_event(conn, MemoryEventType::Updated, Some(id), None, event)?;
 
-    conn.execute(
-        "UPDATE sync_state SET pending_changes = pending_changes + 1, version = (SELECT MAX(id) FROM memory_events) WHERE id = 1",
-        [],
-    )?;
+    crate::storage::queries::advance_sync_head(conn, 1)?;
 
     get_current_memory_including_expired(conn, id)
 }

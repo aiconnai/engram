@@ -247,12 +247,113 @@ fn build_exclude_type_clause(
     )
 }
 
-/// Apply all retention policies. Returns total memories affected across all workspaces.
+/// Apply all retention policies. Returns total stage actions across all workspaces.
 pub fn apply_retention_policies(conn: &Connection) -> Result<i64> {
-    let policies = list_retention_policies(conn)?;
-    let mut total_affected = 0i64;
+    Ok(apply_retention_with_effects(conn)?.total())
+}
 
-    for policy in &policies {
+pub(crate) fn apply_retention_with_effects(conn: &Connection) -> Result<RetentionEffects> {
+    Ok(run_retention(conn, false, Utc::now)?.1)
+}
+
+#[derive(Default, Serialize)]
+pub struct RetentionEffects {
+    expired: i64,
+    compressed: i64,
+    archived: i64,
+    archived_expired: i64,
+    #[serde(skip)]
+    pub(crate) deleted_ids: Vec<i64>,
+    #[serde(skip)]
+    pub(crate) changed_workspaces: Vec<String>,
+}
+
+impl RetentionEffects {
+    /// Counts stage actions: one memory may be archived and then expired.
+    pub fn total(&self) -> i64 {
+        self.expired + self.compressed + self.archived + self.archived_expired
+    }
+}
+
+/// Simulate the same ordered stages, then discard all writes.
+///
+/// Take the write lock before reading so SQLite can honor its busy handler
+/// instead of failing immediately on a deferred read-to-write upgrade.
+pub fn preview_retention(conn: &Connection) -> Result<(Vec<RetentionPolicy>, RetentionEffects)> {
+    run_retention(conn, true, Utc::now)
+}
+
+fn run_retention(
+    conn: &Connection,
+    dry_run: bool,
+    now: impl FnOnce() -> DateTime<Utc>,
+) -> Result<(Vec<RetentionPolicy>, RetentionEffects)> {
+    let run_stages = |conn: &Connection| -> Result<_> {
+        let policies = list_retention_policies(conn)?;
+        let effects = retention_effects(conn, &policies, now())?;
+        Ok((policies, effects))
+    };
+    // Storage callers may already hold the write lock. Direct callers need
+    // one transaction for candidate selection, mutation and sync bookkeeping.
+    if !dry_run && !conn.is_autocommit() {
+        return run_stages(conn);
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let result = run_stages(&tx)?;
+    if dry_run {
+        tx.rollback()?;
+    } else {
+        tx.commit()?;
+    }
+    Ok(result)
+}
+
+fn expire_retention_candidates(
+    conn: &Connection,
+    policy: &RetentionPolicy,
+    cutoff: &str,
+    archived_only: bool,
+    deleted_ids: &mut Vec<i64>,
+) -> Result<i64> {
+    let (exclude_sql, exclude_vals) =
+        build_exclude_type_clause("memory_type", &[], &policy.exclude_types);
+    let lifecycle_sql = if archived_only {
+        " AND lifecycle_state = 'archived'"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT id FROM memories
+         WHERE workspace = ? AND valid_to IS NULL
+           AND julianday(created_at) < julianday(?){lifecycle_sql}{exclude_sql}
+         ORDER BY id"
+    );
+    let mut bind_vals: Vec<rusqlite::types::Value> =
+        vec![policy.workspace.clone().into(), cutoff.to_owned().into()];
+    bind_vals.extend(exclude_vals.into_iter().map(Into::into));
+    let ids = {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind_vals), |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<i64>>>()?
+    };
+    for &id in &ids {
+        // The canonical deletion also retires crossrefs and emits the
+        // per-memory tombstone consumed by event-based sync.
+        delete_memory(conn, id)?;
+    }
+    let count = ids.len() as i64;
+    deleted_ids.extend(ids);
+    Ok(count)
+}
+
+fn retention_effects(
+    conn: &Connection,
+    policies: &[RetentionPolicy],
+    now: DateTime<Utc>,
+) -> Result<RetentionEffects> {
+    let mut effects = RetentionEffects::default();
+
+    for policy in policies {
         // Rows stored before validation existed may be out of range; skip them
         // loudly instead of letting one workspace block every other one.
         if let Err(error) = validate_policy_fields(
@@ -272,38 +373,33 @@ pub fn apply_retention_policies(conn: &Connection) -> Result<i64> {
             continue;
         }
 
+        let before = effects.total();
+
         // 1. Hard age limit (max_age_days): soft-delete expired memories first so
         //    they are neither compressed nor counted against max_memories.
         if let Some(max_age) = policy.max_age_days {
-            let cutoff =
-                crate::storage::queries::cutoff_days_ago(Utc::now(), max_age)?.to_rfc3339();
-            let now = Utc::now().to_rfc3339();
-            let (exclude_sql, exclude_vals) =
-                build_exclude_type_clause("memory_type", &[], &policy.exclude_types);
-            let sql = format!(
-                "UPDATE memories SET valid_to = ?
-                 WHERE workspace = ? AND valid_to IS NULL
-                   AND julianday(created_at) < julianday(?){exclude_sql}"
-            );
-            let mut bind_vals: Vec<rusqlite::types::Value> =
-                vec![now.into(), policy.workspace.clone().into(), cutoff.into()];
-            bind_vals.extend(exclude_vals.into_iter().map(Into::into));
-            let deleted = conn.execute(&sql, rusqlite::params_from_iter(bind_vals))?;
-            total_affected += deleted as i64;
+            let cutoff = crate::storage::queries::cutoff_days_ago(now, max_age)?.to_rfc3339();
+            effects.expired += expire_retention_candidates(
+                conn,
+                policy,
+                &cutoff,
+                false,
+                &mut effects.deleted_ids,
+            )?;
         }
 
         // 2. Compress already-archived memories scoped to this workspace
         if let Some(compress_days) = policy.compress_after_days {
             let compressed = compress_old_memories_scoped(
                 conn,
-                Some(&policy.workspace),
-                &policy.exclude_types,
+                Some((&policy.workspace, &policy.exclude_types)),
                 compress_days,
                 policy.compress_max_importance,
                 policy.compress_min_access,
                 100,
+                now,
             )?;
-            total_affected += compressed;
+            effects.compressed += compressed;
         }
 
         // 3. Enforce max_memories limit per workspace (excluding summary, checkpoint, and exclude_types)
@@ -321,59 +417,54 @@ pub fn apply_retention_policies(conn: &Connection) -> Result<i64> {
             let mut count_params: Vec<rusqlite::types::Value> =
                 vec![policy.workspace.clone().into()];
             count_params.extend(exclude_vals.iter().cloned().map(Into::into));
-            let count: i64 = conn
-                .query_row(
-                    &count_sql,
-                    rusqlite::params_from_iter(count_params),
-                    |row| row.get(0),
-                )
-                .unwrap_or(0);
+            let count: i64 = conn.query_row(
+                &count_sql,
+                rusqlite::params_from_iter(count_params),
+                |row| row.get(0),
+            )?;
 
             if count > max_mem {
                 // Archive excess (oldest, lowest importance first)
                 let excess = count - max_mem;
                 let archive_sql = format!(
-                    "UPDATE memories SET lifecycle_state = 'archived'
-                     WHERE id IN (
-                        SELECT id FROM memories
-                        WHERE workspace = ? AND valid_to IS NULL
-                          AND COALESCE(lifecycle_state, 'active') = 'active'{exclude_sql}
-                        ORDER BY importance ASC, access_count ASC, created_at ASC
-                        LIMIT ?
-                     )"
+                    "SELECT id FROM memories
+                     WHERE workspace = ? AND valid_to IS NULL
+                       AND COALESCE(lifecycle_state, 'active') = 'active'{exclude_sql}
+                     ORDER BY importance ASC, access_count ASC, created_at ASC
+                     LIMIT ?"
                 );
                 let mut archive_params: Vec<rusqlite::types::Value> =
                     vec![policy.workspace.clone().into()];
                 archive_params.extend(exclude_vals.into_iter().map(Into::into));
                 archive_params.push(excess.into());
-                let archived =
-                    conn.execute(&archive_sql, rusqlite::params_from_iter(archive_params))?;
-                total_affected += archived as i64;
+                let archived = {
+                    let mut stmt = conn.prepare(&archive_sql)?;
+                    let rows = stmt
+                        .query_map(rusqlite::params_from_iter(archive_params), |row| row.get(0))?;
+                    rows.collect::<rusqlite::Result<Vec<i64>>>()?
+                };
+                for id in archived {
+                    // Publish the same version and delta update as a normal
+                    // lifecycle transition, in the retention transaction.
+                    update_memory_lifecycle_state(conn, id, LifecycleState::Archived)?;
+                    effects.archived += 1;
+                }
             }
         }
 
         // 4. Auto-delete very old archived memories (respecting exclude_types)
         if let Some(delete_days) = policy.auto_delete_after_days {
-            let cutoff =
-                crate::storage::queries::cutoff_days_ago(Utc::now(), delete_days)?.to_rfc3339();
-            let now = Utc::now().to_rfc3339();
-            let (exclude_sql, exclude_vals) =
-                build_exclude_type_clause("memory_type", &[], &policy.exclude_types);
-            let sql = format!(
-                "UPDATE memories SET valid_to = ?
-                 WHERE workspace = ? AND valid_to IS NULL
-                   AND lifecycle_state = 'archived'
-                   AND julianday(created_at) < julianday(?){exclude_sql}"
-            );
-            let mut bind_vals: Vec<rusqlite::types::Value> =
-                vec![now.into(), policy.workspace.clone().into(), cutoff.into()];
-            bind_vals.extend(exclude_vals.into_iter().map(Into::into));
-            let deleted = conn.execute(&sql, rusqlite::params_from_iter(bind_vals))?;
-            total_affected += deleted as i64;
+            let cutoff = crate::storage::queries::cutoff_days_ago(now, delete_days)?.to_rfc3339();
+            effects.archived_expired +=
+                expire_retention_candidates(conn, policy, &cutoff, true, &mut effects.deleted_ids)?;
+        }
+
+        if effects.total() > before {
+            effects.changed_workspaces.push(policy.workspace.clone());
         }
     }
 
-    Ok(total_affected)
+    Ok(effects)
 }
 
 /// Compress already-archived memories by creating summary rows.
@@ -388,30 +479,31 @@ pub fn compress_old_memories(
     compress_old_memories_scoped(
         conn,
         None,
-        &[],
         max_age_days,
         max_importance,
         min_access_count,
         batch_limit,
+        Utc::now(),
     )
 }
 
-pub(crate) fn compress_old_memories_scoped(
+fn compress_old_memories_scoped(
     conn: &Connection,
-    workspace: Option<&str>,
-    exclude_types: &[String],
+    scope: Option<(&str, &[String])>,
     max_age_days: i64,
     max_importance: f32,
     min_access_count: i32,
     batch_limit: usize,
+    now: DateTime<Utc>,
 ) -> Result<i64> {
-    let cutoff = crate::storage::queries::cutoff_days_ago(Utc::now(), max_age_days)?.to_rfc3339();
-    let now = Utc::now().to_rfc3339();
-    let workspace_sql = if workspace.is_some() {
+    let cutoff = crate::storage::queries::cutoff_days_ago(now, max_age_days)?.to_rfc3339();
+    let now = now.to_rfc3339();
+    let workspace_sql = if scope.is_some() {
         " AND m.workspace = ?"
     } else {
         ""
     };
+    let exclude_types = scope.map_or(&[][..], |(_, types)| types);
     let (exclude_sql, exclude_vals) =
         build_exclude_type_clause("m.memory_type", &["summary", "checkpoint"], exclude_types);
     let query = format!(
@@ -445,7 +537,7 @@ pub(crate) fn compress_old_memories_scoped(
         (max_importance as f64).into(),
         min_access_count.into(),
     ];
-    if let Some(ws) = workspace {
+    if let Some((ws, _)) = scope {
         query_params.push(ws.to_string().into());
     }
     query_params.extend(exclude_vals.into_iter().map(Into::into));
@@ -460,12 +552,10 @@ pub(crate) fn compress_old_memories_scoped(
                 row.get(2)?,
                 row.get(3)?,
                 row.get(4)?,
-                row.get::<_, String>(5)
-                    .unwrap_or_else(|_| "default".to_string()),
+                row.get(5)?,
             ))
         })?
-        .filter_map(|r| r.ok())
-        .collect();
+        .collect::<rusqlite::Result<_>>()?;
 
     let mut compressed = 0i64;
 
@@ -505,9 +595,10 @@ pub(crate) fn compress_old_memories_scoped(
             ..Default::default()
         };
 
-        if create_memory(conn, &input).is_ok() {
-            compressed += 1;
-        }
+        // A failed create can already have inserted the row; propagate the
+        // error so the enclosing transaction also rolls back earlier stages.
+        create_memory(conn, &input)?;
+        compressed += 1;
     }
 
     Ok(compressed)
@@ -841,6 +932,503 @@ mod tests {
                 Ok(())
             })
             .expect("partial update and validation");
+    }
+
+    #[test]
+    fn preview_counts_old_summary_without_persisting_expiration() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .with_connection(|conn| {
+                let memory = create_memory(
+                    conn,
+                    &CreateMemoryInput {
+                        content: "old summary".into(),
+                        memory_type: MemoryType::Summary,
+                        workspace: Some("preview".into()),
+                        ..Default::default()
+                    },
+                )?;
+                conn.execute(
+                    "UPDATE memories SET created_at = '2000-01-01' WHERE id = ?",
+                    [memory.id],
+                )?;
+                set_retention_policy(
+                    conn,
+                    "preview",
+                    Some(90),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )?;
+                let (_, effects) = preview_retention(conn)?;
+                assert_eq!(effects.expired, 1);
+                assert_eq!(effects.total(), 1);
+                let active: bool = conn.query_row(
+                    "SELECT valid_to IS NULL FROM memories WHERE id = ?",
+                    [memory.id],
+                    |row| row.get(0),
+                )?;
+                assert!(active);
+                assert_eq!(apply_retention_policies(conn)?, effects.total());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn retention_expirations_publish_sync_tombstones_and_retire_crossrefs() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .with_connection(|conn| {
+                let aged = seed_old_memory(conn, "active")?;
+                let archived = seed_old_memory(conn, "archived")?;
+                let fresh = create_memory(
+                    conn,
+                    &CreateMemoryInput {
+                        content: "unexpired linked memory".into(),
+                        ..Default::default()
+                    },
+                )?;
+                conn.execute(
+                    "UPDATE memories SET created_at = '2000-01-01' WHERE id = ?",
+                    [aged],
+                )?;
+                for (from_id, to_id) in [(aged, fresh.id), (fresh.id, archived)] {
+                    create_crossref(
+                        conn,
+                        &CreateCrossRefInput {
+                            from_id,
+                            to_id,
+                            edge_type: EdgeType::RelatedTo,
+                            strength: None,
+                            source_context: None,
+                            pinned: false,
+                        },
+                    )?;
+                }
+                set_retention_policy(
+                    conn,
+                    "default",
+                    Some(150),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(90),
+                    None,
+                )?;
+                let before = get_sync_version(conn)?.version;
+                let (_, preview) = preview_retention(conn)?;
+                assert_eq!((preview.expired, preview.archived_expired), (1, 1));
+                assert!(get_sync_delta(conn, before)?.deleted.is_empty());
+                assert_eq!(get_sync_version(conn)?.version, before);
+                assert_eq!(get_related(conn, fresh.id)?.len(), 2);
+                Ok((aged, archived, fresh.id, before))
+            })
+            .and_then(|(aged, archived, fresh, before)| {
+                assert_eq!(storage.with_transaction(apply_retention_policies)?, 2);
+                storage.with_connection(|conn| {
+                    let mut delta = get_sync_delta(conn, before)?;
+                    delta.deleted.sort_unstable();
+                    assert_eq!(delta.deleted, vec![aged, archived]);
+                    assert_eq!(delta.to_version, before + 2);
+                    assert!(get_related(conn, fresh)?.is_empty());
+                    Ok(())
+                })
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn retention_delta_reports_an_archived_survivor_as_updated() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .with_connection(|conn| {
+                let archived = seed_old_memory(conn, "active")?;
+                let fresh = create_memory(
+                    conn,
+                    &CreateMemoryInput {
+                        content: "active memory within the retention cap".into(),
+                        ..Default::default()
+                    },
+                )?;
+                set_retention_policy(conn, "default", None, Some(1), None, None, None, None, None)?;
+
+                let before = get_sync_version(conn)?.version;
+                let (_, preview) = preview_retention(conn)?;
+                assert_eq!(preview.total(), 1);
+                assert_eq!(get_sync_delta(conn, before)?.to_version, before);
+
+                assert_eq!(apply_retention_policies(conn)?, 1);
+                assert_eq!(
+                    get_memory_readonly(conn, archived)?.lifecycle_state,
+                    LifecycleState::Archived
+                );
+                assert_eq!(
+                    get_memory_readonly(conn, fresh.id)?.lifecycle_state,
+                    LifecycleState::Active
+                );
+                let delta = get_sync_delta(conn, before)?;
+                assert_eq!(
+                    delta
+                        .updated
+                        .iter()
+                        .map(|memory| (memory.id, memory.lifecycle_state))
+                        .collect::<Vec<_>>(),
+                    [(archived, LifecycleState::Archived)],
+                    "a delta consumer must observe the same archival as a fresh read"
+                );
+                assert!(delta.created.is_empty());
+                assert!(delta.deleted.is_empty());
+                assert_eq!(delta.to_version, before + 1);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn retention_preview_and_apply_share_one_cutoff_on_identical_databases() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |filename: &str| {
+            Storage::open(StorageConfig {
+                db_path: dir.path().join(filename).to_string_lossy().into_owned(),
+                storage_mode: StorageMode::Local,
+                cloud_uri: None,
+                encrypt_cloud: false,
+                confidence_half_life_days: 30.0,
+                auto_sync: false,
+                sync_debounce_ms: 5000,
+            })
+            .unwrap()
+        };
+        let now = DateTime::parse_from_rfc3339("2025-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let preview_db = open("preview.db");
+        let [hard_expired, compressed, overlap, archived, retained, hard_cutoff, compress_cutoff, ttl_cutoff] =
+            preview_db
+                .with_transaction(|conn| {
+                    set_retention_policy(
+                        conn,
+                        "default",
+                        Some(180),
+                        Some(1),
+                        Some(90),
+                        None,
+                        None,
+                        Some(120),
+                        None,
+                    )?;
+                    set_retention_policy(
+                        conn,
+                        "age-only",
+                        Some(180),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )?;
+                    let fixture = [
+                        ("default", "hard expired", 181, "archived", 0.1, None),
+                        ("default", "compress eligible", 91, "archived", 0.1, None),
+                        ("default", "archive then expire", 121, "active", 0.1, None),
+                        (
+                            "default",
+                            "exact auto-delete cutoff",
+                            120,
+                            "active",
+                            0.1,
+                            None,
+                        ),
+                        ("default", "within active cap", 1, "active", 0.9, None),
+                        ("age-only", "exact hard cutoff", 180, "active", 0.9, None),
+                        (
+                            "default",
+                            "exact compression cutoff",
+                            90,
+                            "archived",
+                            0.1,
+                            None,
+                        ),
+                        (
+                            "default",
+                            "ttl ended at cutoff",
+                            95,
+                            "archived",
+                            0.1,
+                            Some(now),
+                        ),
+                    ];
+                    let mut ids = [0; 8];
+                    for (id, (workspace, content, days_old, state, importance, expiry)) in
+                        ids.iter_mut().zip(fixture)
+                    {
+                        *id = create_memory(
+                            conn,
+                            &CreateMemoryInput {
+                                content: content.into(),
+                                workspace: Some(workspace.into()),
+                                tier: if expiry.is_some() {
+                                    MemoryTier::Daily
+                                } else {
+                                    MemoryTier::Permanent
+                                },
+                                importance: Some(importance),
+                                ..Default::default()
+                            },
+                        )?
+                        .id;
+                        let created_at = (now - chrono::Duration::days(days_old)).to_rfc3339();
+                        conn.execute(
+                            "UPDATE memories SET created_at = ?1, lifecycle_state = ?2,
+                                                 expires_at = ?3 WHERE id = ?4",
+                            params![created_at, state, expiry.map(|ts| ts.to_rfc3339()), *id],
+                        )?;
+                    }
+                    Ok(ids)
+                })
+                .unwrap();
+        preview_db.vacuum_into(dir.path().join("apply.db")).unwrap();
+        let apply_db = open("apply.db");
+
+        let snapshot = |conn: &Connection| -> Result<_> {
+            let mut statement = conn.prepare(
+                "SELECT id, lifecycle_state, valid_to IS NULL, version FROM memories ORDER BY id",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?;
+            let memories = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            let bookkeeping = conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM memory_versions), (SELECT COUNT(*) FROM embedding_queue)",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )?;
+            Ok((memories, bookkeeping, get_sync_version(conn)?.version))
+        };
+        let initial = preview_db.with_connection(snapshot).unwrap();
+        assert_eq!(apply_db.with_connection(snapshot).unwrap(), initial);
+        let before = initial.2;
+        let (policies, preview) = preview_db
+            .with_connection(|conn| run_retention(conn, true, || now))
+            .unwrap();
+        assert_eq!(policies.len(), 2);
+        assert_eq!(
+            (
+                preview.expired,
+                preview.compressed,
+                preview.archived,
+                preview.archived_expired
+            ),
+            (1, 1, 2, 1)
+        );
+        assert_eq!(preview.total(), 5);
+        assert_eq!(preview.deleted_ids, [hard_expired, overlap]);
+        assert_eq!(preview.changed_workspaces, ["default"]);
+        assert_eq!(preview_db.with_connection(snapshot).unwrap(), initial);
+        assert_eq!(
+            preview_db
+                .with_connection(|conn| get_sync_delta(conn, before))
+                .unwrap()
+                .to_version,
+            before
+        );
+
+        let (_, applied) = apply_db
+            .with_connection(|conn| run_retention(conn, false, || now))
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&applied).unwrap(),
+            serde_json::to_value(&preview).unwrap()
+        );
+        assert_eq!(applied.deleted_ids, preview.deleted_ids);
+        assert_eq!(applied.changed_workspaces, preview.changed_workspaces);
+
+        // The delta and outcome must survive closing the writer's connection pool.
+        drop(apply_db);
+        open("apply.db")
+            .with_connection(|conn| {
+                let delta = get_sync_delta(conn, before)?;
+                let mut deleted = delta.deleted;
+                deleted.sort_unstable();
+                assert_eq!(deleted, [hard_expired, overlap]);
+                assert_eq!(delta.created.len(), 1);
+                assert_eq!(delta.created[0].summary_of_id, Some(compressed));
+                assert_eq!(delta.updated.len(), 1);
+                assert_eq!(delta.updated[0].id, archived);
+                assert_eq!(delta.updated[0].lifecycle_state, LifecycleState::Archived);
+                assert_eq!(delta.to_version, before + 5);
+                assert_eq!(
+                    get_memory_readonly(conn, retained)?.lifecycle_state,
+                    LifecycleState::Active
+                );
+                assert_eq!(
+                    get_memory_readonly(conn, hard_cutoff)?.lifecycle_state,
+                    LifecycleState::Active
+                );
+                assert_eq!(summary_count_for(conn, compress_cutoff)?, 0);
+                assert_eq!(summary_count_for(conn, ttl_cutoff)?, 0);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn retention_rolls_back_when_compression_bookkeeping_fails() {
+        let storage = Storage::open_in_memory().unwrap();
+        let (aged, archived, version) = storage
+            .with_transaction(|conn| {
+                let aged = seed_old_memory(conn, "active")?;
+                let archived = seed_old_memory(conn, "archived")?;
+                conn.execute(
+                    "UPDATE memories SET created_at = '2000-01-01' WHERE id = ?",
+                    [aged],
+                )?;
+                set_retention_policy(
+                    conn,
+                    "default",
+                    Some(150),
+                    None,
+                    Some(90),
+                    None,
+                    None,
+                    None,
+                    None,
+                )?;
+                conn.execute_batch(
+                    "CREATE TEMP TRIGGER reject_summary_event BEFORE INSERT ON memory_events
+                     WHEN NEW.event_type = 'created'
+                          AND json_extract(NEW.data, '$.memory_type') = 'summary'
+                     BEGIN SELECT RAISE(ABORT, 'injected summary bookkeeping failure'); END;",
+                )?;
+                Ok((aged, archived, get_sync_version(conn)?.version))
+            })
+            .unwrap();
+
+        let preview = storage.with_connection(preview_retention);
+        assert!(preview.is_err(), "preview must not hide a failed stage");
+        let applied = storage.with_transaction(apply_retention_policies);
+        assert!(applied.is_err(), "apply must not hide a failed stage");
+        storage
+            .with_connection(|conn| {
+                assert_eq!(get_memory(conn, aged)?.id, aged);
+                assert_eq!(summary_count_for(conn, archived)?, 0);
+                assert_eq!(get_sync_version(conn)?.version, version);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn retention_preview_uses_sqlite_busy_handler_for_another_writer() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static BUSY_HANDLER_CALLED: AtomicBool = AtomicBool::new(false);
+        fn notice_busy(_: i32) -> bool {
+            BUSY_HANDLER_CALLED.store(true, Ordering::Relaxed);
+            false
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("retention.db");
+        let storage = Storage::open(StorageConfig {
+            db_path: path.to_string_lossy().into_owned(),
+            storage_mode: StorageMode::Local,
+            cloud_uri: None,
+            encrypt_cloud: false,
+            confidence_half_life_days: 30.0,
+            auto_sync: false,
+            sync_debounce_ms: 5000,
+        })
+        .unwrap();
+        storage
+            .with_transaction(|conn| {
+                seed_old_memory(conn, "active")?;
+                set_retention_policy(
+                    conn,
+                    "default",
+                    Some(90),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let writer = Connection::open(path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        storage
+            .with_connection(|conn| {
+                conn.busy_handler(Some(notice_busy))?;
+                assert!(preview_retention(conn).is_err());
+                // A deferred transaction would read the snapshot first, then
+                // return SQLITE_BUSY on upgrade without invoking this callback.
+                assert!(BUSY_HANDLER_CALLED.load(Ordering::Relaxed));
+                Ok(())
+            })
+            .unwrap();
+        writer.execute_batch("ROLLBACK").unwrap();
+        let (_, preview) = storage.with_connection(preview_retention).unwrap();
+        assert_eq!(preview.expired, 1);
+    }
+
+    #[test]
+    fn retention_totals_stage_actions_when_archival_and_expiry_overlap() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .with_connection(|conn| {
+                let aged = seed_old_memory(conn, "active")?;
+                let fresh = create_memory(
+                    conn,
+                    &CreateMemoryInput {
+                        content: "fresh active memory".into(),
+                        ..Default::default()
+                    },
+                )?;
+                set_retention_policy(
+                    conn,
+                    "default",
+                    None,
+                    Some(1),
+                    None,
+                    None,
+                    None,
+                    Some(90),
+                    None,
+                )?;
+                let (_, preview) = preview_retention(conn)?;
+                assert_eq!((preview.archived, preview.archived_expired), (1, 1));
+                assert_eq!(preview.total(), 2, "one memory, two stage actions");
+                assert_eq!(
+                    get_memory(conn, aged)?.lifecycle_state,
+                    LifecycleState::Active
+                );
+                assert_eq!(apply_retention_policies(conn)?, preview.total());
+                assert!(matches!(
+                    get_memory(conn, aged),
+                    Err(EngramError::NotFound(_))
+                ));
+                assert_eq!(
+                    get_memory(conn, fresh.id)?.lifecycle_state,
+                    LifecycleState::Active
+                );
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

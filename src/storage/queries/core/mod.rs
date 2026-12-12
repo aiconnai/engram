@@ -75,6 +75,21 @@ pub use workspace::{delete_workspace, get_workspace_stats, list_workspaces, move
 
 use memory_read::get_memory_internal;
 
+/// A caller may continue after an individual item fails (notably batch
+/// deletion). Roll back the row and its side effects together, even inside
+/// the caller's transaction. The name is fixed, never derived from input.
+fn with_memory_savepoint<T>(conn: &Connection, write: impl FnOnce() -> Result<T>) -> Result<T> {
+    conn.execute_batch("SAVEPOINT engram_memory_write")?;
+    let result = write().and_then(|value| {
+        conn.execute_batch("RELEASE engram_memory_write")?;
+        Ok(value)
+    });
+    if result.is_err() && !conn.is_autocommit() {
+        conn.execute_batch("ROLLBACK TO engram_memory_write; RELEASE engram_memory_write")?;
+    }
+    result
+}
+
 #[cfg(test)]
 mod policy_integration_tests {
     use super::*;

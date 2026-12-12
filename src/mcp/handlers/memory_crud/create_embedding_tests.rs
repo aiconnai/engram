@@ -655,6 +655,43 @@ fn memory_delete_batch_removes_every_deleted_memory_from_the_vector_index() {
 }
 
 #[test]
+fn memory_delete_batch_cannot_commit_an_item_reported_as_failed() {
+    use crate::storage::queries::{get_memory_readonly, get_sync_delta};
+    let ctx = make_ctx(Arc::new(SwitchableEmbedder::new()));
+    let keep = create(&ctx, "keep failed deletion", json!({}))["id"]
+        .as_i64()
+        .unwrap();
+    let remove = create(&ctx, "valid deletion", json!({}))["id"]
+        .as_i64()
+        .unwrap();
+    ctx.storage
+        .with_connection(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER reject_first_head BEFORE UPDATE ON sync_state
+             WHEN (SELECT memory_id FROM memory_events ORDER BY id DESC LIMIT 1) =
+                  (SELECT MIN(id) FROM memories)
+             BEGIN SELECT RAISE(IGNORE); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let result = memory_delete_batch(&ctx, json!({"ids": [keep, remove]}));
+    assert_eq!(result["total_failed"], 1, "{result}");
+    assert_eq!(result["deleted"], json!([remove]), "{result}");
+    ctx.storage
+        .with_connection(|conn| {
+            assert_eq!(get_memory_readonly(conn, keep)?.id, keep);
+            let page = get_sync_delta(conn, 2)?;
+            assert_eq!(page.deleted, [remove]);
+            assert_eq!(page.to_version, 3);
+            Ok(())
+        })
+        .unwrap();
+    assert!(ctx.hnsw_index.read().contains(&keep));
+    assert!(!ctx.hnsw_index.read().contains(&remove));
+}
+
+#[test]
 fn memory_delete_cascade_removes_the_chain_from_the_vector_index() {
     let ctx = make_ctx(Arc::new(SwitchableEmbedder::new()));
     let id = create(&ctx, "cascade root", json!({}))["id"]
@@ -709,4 +746,41 @@ fn memory_create_does_not_populate_the_vector_index_when_hnsw_is_disabled() {
     assert!(has_embedding);
     // ... but the in-memory HNSW index is left untouched.
     assert!(ctx.hnsw_index.read().is_empty());
+}
+
+#[test]
+fn expiry_cleanup_refreshes_hot_search_and_vector_index_after_commit() {
+    use crate::mcp::handlers::search::memory_search;
+
+    let ctx = make_ctx(Arc::new(SwitchableEmbedder::new()));
+    let created = create(
+        &ctx,
+        "ttlcleanup target",
+        json!({"tier":"daily","ttl_seconds":3600}),
+    );
+    let id = created["id"].as_i64().unwrap();
+    let args =
+        json!({"query":"ttlcleanup", "workspace":"default", "strategy":"keyword", "rerank":false});
+    let warm = memory_search(&ctx, args.clone());
+    assert_eq!(warm[0]["memory"]["id"], id);
+    assert!(ctx.hnsw_index.read().contains(&id));
+    assert_eq!(super::cleanup_expired(&ctx, json!({}))["deleted"], 0);
+    let hits = ctx.search_cache.stats().exact_hits;
+    assert_eq!(memory_search(&ctx, args.clone()), warm);
+    assert_eq!(ctx.search_cache.stats().exact_hits, hits + 1);
+    ctx.storage
+        .with_transaction(|conn| {
+            conn.execute(
+                "UPDATE memories SET expires_at='2000-01-01T00:00:00Z' WHERE id=?",
+                [id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(super::cleanup_expired(&ctx, json!({}))["deleted"], 1);
+    assert_eq!(memory_search(&ctx, args.clone()), json!([]));
+    assert!(!ctx.hnsw_index.read().contains(&id));
+    let mut cold = args;
+    cold["skip_cache"] = json!(true);
+    assert_eq!(memory_search(&ctx, cold), json!([]));
 }

@@ -40,6 +40,7 @@ pub struct SyncDelta {
     pub created: Vec<Memory>,
     pub updated: Vec<Memory>,
     pub deleted: Vec<MemoryId>,
+    /// Acknowledged through this version; use it as the next `since_version`.
     pub version: u64,
 }
 
@@ -272,7 +273,10 @@ pub trait CloudSyncBackend: StorageBackend {
     /// Push changes to cloud
     fn push(&self) -> Result<SyncResult, EngramError>;
 
-    /// Get delta changes since version
+    /// Get one page of delta changes. Continue using the returned `version`
+    /// until it no longer advances, even if an earlier page emitted no changes.
+    /// Fetching does not acknowledge delivery. Apply each page idempotently
+    /// and persist its continuation in the same commit as the replica data.
     fn sync_delta(&self, since_version: u64) -> Result<SyncDelta, EngramError>;
 
     /// Get current sync state

@@ -260,7 +260,7 @@ fn semantic_hydrate_hnsw_candidates(
                 m.created_at, m.updated_at, m.last_accessed_at, m.owner_id,
                 m.visibility, m.version, m.has_embedding, m.metadata,
                 m.scope_type, m.scope_id, m.expires_at,
-                m.workspace, m.tier, m.lifecycle_state
+                m.workspace, m.tier, m.lifecycle_state, m.summary_of_id
          FROM memories m
          WHERE m.id IN ({}) AND m.valid_to IS NULL
            AND (m.expires_at IS NULL OR m.expires_at > ?)",
@@ -416,7 +416,7 @@ fn semantic_only_search(
                 m.created_at, m.updated_at, m.last_accessed_at, m.owner_id,
                 m.visibility, m.version, m.has_embedding, m.metadata,
                 m.scope_type, m.scope_id, m.expires_at,
-                m.workspace, m.tier, m.lifecycle_state
+                m.workspace, m.tier, m.lifecycle_state, m.summary_of_id
          FROM memories m
          WHERE m.has_embedding = 1 AND m.valid_to IS NULL
            AND (m.expires_at IS NULL OR m.expires_at > ?)",
@@ -758,6 +758,62 @@ fn rrf_hybrid_search_with_hnsw(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn semantic_search_preserves_summary_source_in_linear_scan_and_hnsw_hydration() {
+        use super::*;
+        use crate::embedding::persist_computed_embedding;
+        use crate::search::hnsw::{HnswConfig, HnswIndex};
+        use crate::search::VectorMetric;
+        use crate::storage::queries::create_memory;
+        use crate::storage::Storage;
+        use crate::types::{CreateMemoryInput, MemoryType};
+
+        let storage = Storage::open_in_memory().unwrap();
+        let embedding = [1.0, 0.0, 0.0];
+        let mut index = HnswIndex::new(HnswConfig::new(embedding.len(), VectorMetric::Cosine));
+        storage
+            .with_transaction(|conn| {
+                let source = create_memory(
+                    conn,
+                    &CreateMemoryInput {
+                        content: "original retention source".into(),
+                        ..Default::default()
+                    },
+                )?;
+                let summary = create_memory(
+                    conn,
+                    &CreateMemoryInput {
+                        content: "retention summary".into(),
+                        memory_type: MemoryType::Summary,
+                        summary_of_id: Some(source.id),
+                        ..Default::default()
+                    },
+                )?;
+                assert!(persist_computed_embedding(
+                    conn,
+                    summary.id,
+                    &summary.content,
+                    &embedding,
+                    "default",
+                )?);
+                index.insert(summary.id, &embedding);
+                let candidates = index.search(&embedding, 1, None);
+                assert_eq!(candidates.len(), 1);
+                let opts = SearchOptions::default();
+                let config = SearchConfig::default();
+                let linear = semantic_only_search(conn, &embedding, 1, 0.5, &opts, &config)?;
+                let hnsw =
+                    semantic_hydrate_hnsw_candidates(conn, candidates, 1, 0.5, &opts, &config)?;
+                for hits in [linear, hnsw] {
+                    assert_eq!(hits.len(), 1);
+                    assert_eq!(hits[0].memory.id, summary.id);
+                    assert_eq!(hits[0].memory.summary_of_id, Some(source.id));
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
     #[test]
     fn hnsw_search_widens_the_fetch_so_limit_is_honored_after_filtering() {
         use super::*;

@@ -265,8 +265,8 @@ pub fn langfuse_sync_status(ctx: &HandlerContext, params: Value) -> Value {
 
     ctx.storage
         .with_connection(|conn| match get_sync_task(conn, task_id)? {
-            Some(task) => Ok(json!(task)),
-            None => Ok(json!({"error": "Task not found", "task_id": task_id})),
+            Some(task) if task.task_type == "langfuse_sync" => Ok(json!(task)),
+            _ => Ok(json!({"error": "Task not found", "task_id": task_id})),
         })
         .unwrap_or_else(|e| json!({"error": e.to_string()}))
 }
@@ -405,5 +405,65 @@ pub fn memory_from_trace(ctx: &HandlerContext, params: Value) -> Value {
         }
         Ok(None) => json!({"error": format!("Trace {} not found", trace_id)}),
         Err(e) => json!({"error": e.to_string()}),
+    }
+}
+
+#[cfg(all(test, feature = "langfuse"))]
+mod tests {
+    use super::*;
+    use parking_lot::{Mutex, RwLock};
+    use std::sync::Arc;
+
+    #[test]
+    fn langfuse_sync_status_only_returns_langfuse_tasks() {
+        let ctx = HandlerContext {
+            storage: crate::Storage::open_in_memory().unwrap(),
+            embedder: crate::embedding::create_embedder(&crate::types::EmbeddingConfig::default())
+                .unwrap(),
+            fuzzy_engine: Arc::new(Mutex::new(crate::search::FuzzyEngine::new())),
+            search_config: crate::search::SearchConfig::default(),
+            realtime: None,
+            embedding_cache: Arc::new(crate::embedding::EmbeddingCache::default()),
+            search_cache: Arc::new(crate::search::SearchResultCache::new(
+                crate::search::AdaptiveCacheConfig::default(),
+            )),
+            hnsw_index: Arc::new(RwLock::new(crate::search::HnswIndex::new(
+                crate::search::HnswConfig::new(128, crate::search::VectorMetric::Cosine),
+            ))),
+            #[cfg(feature = "meilisearch")]
+            meili: None,
+            #[cfg(feature = "meilisearch")]
+            meili_indexer: None,
+            #[cfg(feature = "meilisearch")]
+            meili_sync_interval: 60,
+            langfuse_runtime: Arc::new(
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap(),
+            ),
+            progress_reporter: None,
+            principal: None,
+        };
+        let cloud_id = format!("cloud-sync:{}", uuid::Uuid::new_v4());
+        let langfuse_id = uuid::Uuid::new_v4().to_string();
+        ctx.storage
+            .with_connection(|conn| {
+                conn.execute(
+                    "INSERT INTO sync_tasks (task_id, task_type, status, started_at) VALUES
+                        (?1, 'cloud_push', 'reported_success/updated', '2026-12-12T00:00:00Z'),
+                        (?2, 'langfuse_sync', 'running', '2026-12-12T00:00:00Z')",
+                    rusqlite::params![cloud_id, langfuse_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(
+            langfuse_sync_status(&ctx, json!({"task_id": cloud_id})),
+            json!({"error": "Task not found", "task_id": cloud_id})
+        );
+        let langfuse = langfuse_sync_status(&ctx, json!({"task_id": langfuse_id}));
+        assert_eq!(langfuse["task_id"], langfuse_id);
+        assert_eq!(langfuse["status"], "running");
     }
 }
