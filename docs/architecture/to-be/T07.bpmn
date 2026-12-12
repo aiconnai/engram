@@ -1,0 +1,174 @@
+<?xml version='1.0' encoding='utf-8'?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Defs_T07" targetNamespace="https://aiconnai.com/engram/bpmn/T07" exporter="Engram | BPMN 2.0.2">
+  <bpmn:process id="T07" name="T07 | PROPOSTA • CI local" isExecutable="false">
+    <bpmn:documentation>TO-BE • Hipótese, não uma garantia do runtime. Compartilhar somente etapas comprovadamente equivalentes. Preservar a cobertura distinta dos sensores, o relatório de testes ignorados e a identificação do runner.</bpmn:documentation>
+    <bpmn:startEvent id="T07_start">
+      <bpmn:outgoing>T07_f0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="T07_profile" name="Registrar versão do runner e conjunto de verificações">
+      <bpmn:incoming>T07_f0</bpmn:incoming>
+      <bpmn:outgoing>T07_f1</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="T07_common" name="Executar etapas idênticas uma vez no mesmo intervalo">
+      <bpmn:incoming>T07_f1</bpmn:incoming>
+      <bpmn:outgoing>T07_f3</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="T07_common_err" attachedToRef="T07_common" cancelActivity="true">
+      <bpmn:outgoing>T07_f2</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="T07_common_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="T07_common_stop" name="Bloqueado">
+      <bpmn:incoming>T07_f2</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="T07_extra" name="Executar coberturas específicas de cada comando">
+      <bpmn:incoming>T07_f3</bpmn:incoming>
+      <bpmn:outgoing>T07_f5</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="T07_extra_err" attachedToRef="T07_extra" cancelActivity="true">
+      <bpmn:outgoing>T07_f4</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="T07_extra_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="T07_extra_stop" name="Bloqueado">
+      <bpmn:incoming>T07_f4</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:exclusiveGateway id="T07_counts" name="Inventário completo?" gatewayDirection="Diverging" default="T07_f6">
+      <bpmn:incoming>T07_f5</bpmn:incoming>
+      <bpmn:outgoing>T07_f6</bpmn:outgoing>
+      <bpmn:outgoing>T07_f8</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="T07_counts_act" name="Recusar cobertura incompleta">
+      <bpmn:incoming>T07_f6</bpmn:incoming>
+      <bpmn:outgoing>T07_f7</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="T07_counts_stop" name="Bloqueado">
+      <bpmn:incoming>T07_f7</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="T07_report" name="Separar resultados, avisos, tempos e exclusões">
+      <bpmn:incoming>T07_f8</bpmn:incoming>
+      <bpmn:outgoing>T07_f9</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="T07_end" name="Evidência de execução; sem merge">
+      <bpmn:incoming>T07_f9</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="T07_f0" sourceRef="T07_start" targetRef="T07_profile" />
+    <bpmn:sequenceFlow id="T07_f1" sourceRef="T07_profile" targetRef="T07_common" />
+    <bpmn:sequenceFlow id="T07_f2" sourceRef="T07_common_err" targetRef="T07_common_stop" name="Falha" />
+    <bpmn:sequenceFlow id="T07_f3" sourceRef="T07_common" targetRef="T07_extra" />
+    <bpmn:sequenceFlow id="T07_f4" sourceRef="T07_extra_err" targetRef="T07_extra_stop" name="Falha" />
+    <bpmn:sequenceFlow id="T07_f5" sourceRef="T07_extra" targetRef="T07_counts" />
+    <bpmn:sequenceFlow id="T07_f6" sourceRef="T07_counts" targetRef="T07_counts_act" name="Não" />
+    <bpmn:sequenceFlow id="T07_f7" sourceRef="T07_counts_act" targetRef="T07_counts_stop" />
+    <bpmn:sequenceFlow id="T07_f8" sourceRef="T07_counts" targetRef="T07_report" name="Sim" />
+    <bpmn:sequenceFlow id="T07_f9" sourceRef="T07_report" targetRef="T07_end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_T07" name="T07 | PROPOSTA • CI local">
+    <bpmndi:BPMNPlane id="Plane_T07" bpmnElement="T07">
+      <bpmndi:BPMNShape id="DI_T07_start" bpmnElement="T07_start">
+        <dc:Bounds x="238" y="29" width="32" height="32" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T07_profile" bpmnElement="T07_profile">
+        <dc:Bounds x="122" y="126" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T07_common" bpmnElement="T07_common">
+        <dc:Bounds x="122" y="240" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T07_common_err" bpmnElement="T07_common_err">
+        <dc:Bounds x="371" y="258" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T07_common_stop" bpmnElement="T07_common_stop">
+        <dc:Bounds x="768" y="257" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="251" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T07_extra" bpmnElement="T07_extra">
+        <dc:Bounds x="122" y="354" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T07_extra_err" bpmnElement="T07_extra_err">
+        <dc:Bounds x="371" y="372" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T07_extra_stop" bpmnElement="T07_extra_stop">
+        <dc:Bounds x="768" y="371" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="365" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T07_counts" bpmnElement="T07_counts" isMarkerVisible="true">
+        <dc:Bounds x="231" y="478" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="22" y="480" width="195" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T07_counts_act" bpmnElement="T07_counts_act">
+        <dc:Bounds x="450" y="468" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T07_counts_stop" bpmnElement="T07_counts_stop">
+        <dc:Bounds x="768" y="485" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="479" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T07_report" bpmnElement="T07_report">
+        <dc:Bounds x="122" y="582" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T07_end" bpmnElement="T07_end">
+        <dc:Bounds x="238" y="713" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="707" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_T07_f0" bpmnElement="T07_f0">
+        <di:waypoint x="254" y="61" />
+        <di:waypoint x="254" y="126" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T07_f1" bpmnElement="T07_f1">
+        <di:waypoint x="254" y="192" />
+        <di:waypoint x="254" y="240" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T07_f2" bpmnElement="T07_f2">
+        <di:waypoint x="401" y="273" />
+        <di:waypoint x="768" y="273" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="243" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T07_f3" bpmnElement="T07_f3">
+        <di:waypoint x="254" y="306" />
+        <di:waypoint x="254" y="354" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T07_f4" bpmnElement="T07_f4">
+        <di:waypoint x="401" y="387" />
+        <di:waypoint x="768" y="387" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="357" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T07_f5" bpmnElement="T07_f5">
+        <di:waypoint x="254" y="420" />
+        <di:waypoint x="254" y="478" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T07_f6" bpmnElement="T07_f6">
+        <di:waypoint x="277" y="501" />
+        <di:waypoint x="450" y="501" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="471" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T07_f7" bpmnElement="T07_f7">
+        <di:waypoint x="714" y="501" />
+        <di:waypoint x="768" y="501" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T07_f8" bpmnElement="T07_f8">
+        <di:waypoint x="254" y="524" />
+        <di:waypoint x="254" y="582" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="542" width="98" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T07_f9" bpmnElement="T07_f9">
+        <di:waypoint x="254" y="648" />
+        <di:waypoint x="254" y="713" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

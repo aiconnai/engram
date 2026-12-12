@@ -305,3 +305,7 @@ P02/P03: distinguir criação, merge e skip sob concorrência e manter o contrat
 ### 2026-12-12 · lote local 5/6 sobre `8ec8d11b`
 
 P04/P05: preservar eventos, cursores, proveniência de resumos e rollback por item. Réplicas com lacunas exigem reconstrução consistente, não avanço manual do cursor.
+
+### 2026-12-12 · lote local 6/6 sobre `9794a835`
+
+P07 e mapa P01–P08: selecionar os alvos Core uma vez e validar diagramas e vínculos com código e testes. A redação de H1 evita o falso positivo de Gitleaks na base, sem exceções de scanner.

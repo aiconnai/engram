@@ -1,0 +1,438 @@
+<?xml version='1.0' encoding='utf-8'?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Defs_P01" targetNamespace="https://aiconnai.com/engram/bpmn/P01" exporter="Engram | BPMN 2.0.2">
+  <bpmn:process id="P01" name="P01 | ATUAL • Acesso MCP por HTTP" isExecutable="false">
+    <bpmn:documentation>AS-IS • Uma chamada tools/call com ID passa pelo transporte e pelas verificações do dispatcher. Negativa no segundo nível é erro de ferramenta, não necessariamente HTTP 403. Sem chave configurada, HTTP usa a identidade anônima de loopback. O stdio representa o dono local e não percorre esta autenticação HTTP. Após as regras estáticas, concessão necessária e indisponível impede a execução. Telemetria não equivale a uma trilha durável. Evidência por elemento em ../rastreabilidade.md.</bpmn:documentation>
+    <bpmn:startEvent id="P01_start">
+      <bpmn:outgoing>P01_f0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P01_parse" name="Desserializar a requisição MCP">
+      <bpmn:incoming>P01_f0</bpmn:incoming>
+      <bpmn:outgoing>P01_f2</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P01_parse_err" attachedToRef="P01_parse" cancelActivity="true">
+      <bpmn:outgoing>P01_f1</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P01_parse_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P01_parse_stop" name="Recusa HTTP">
+      <bpmn:incoming>P01_f1</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P01_identity" name="Resolver bearer ou identidade de loopback">
+      <bpmn:incoming>P01_f2</bpmn:incoming>
+      <bpmn:outgoing>P01_f3</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P01_auth" name="Identidade aceita?" gatewayDirection="Diverging" default="P01_f4">
+      <bpmn:incoming>P01_f3</bpmn:incoming>
+      <bpmn:outgoing>P01_f4</bpmn:outgoing>
+      <bpmn:outgoing>P01_f5</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="P01_auth_stop" name="401 • não autenticado">
+      <bpmn:incoming>P01_f4</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P01_scope" name="Conferir modo e escopo do transporte">
+      <bpmn:incoming>P01_f5</bpmn:incoming>
+      <bpmn:outgoing>P01_f6</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P01_scopeok" name="Transporte permite?" gatewayDirection="Diverging" default="P01_f7">
+      <bpmn:incoming>P01_f6</bpmn:incoming>
+      <bpmn:outgoing>P01_f7</bpmn:outgoing>
+      <bpmn:outgoing>P01_f8</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="P01_scopeok_stop" name="403 • acesso negado">
+      <bpmn:incoming>P01_f7</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:exclusiveGateway id="P01_quota" name="Há capacidade?" gatewayDirection="Diverging" default="P01_f9">
+      <bpmn:incoming>P01_f8</bpmn:incoming>
+      <bpmn:outgoing>P01_f9</bpmn:outgoing>
+      <bpmn:outgoing>P01_f10</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="P01_quota_stop" name="429 • limite atingido">
+      <bpmn:incoming>P01_f9</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:exclusiveGateway id="P01_reply" name="Pedido com ID?" gatewayDirection="Diverging">
+      <bpmn:incoming>P01_f10</bpmn:incoming>
+      <bpmn:outgoing>P01_f11</bpmn:outgoing>
+      <bpmn:outgoing>P01_f12</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="P01_reply_stop" name="202 • notificação sem despacho">
+      <bpmn:incoming>P01_f11</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P01_tool" name="Extrair nome e argumentos da ferramenta">
+      <bpmn:incoming>P01_f12</bpmn:incoming>
+      <bpmn:outgoing>P01_f14</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P01_tool_err" attachedToRef="P01_tool" cancelActivity="true">
+      <bpmn:outgoing>P01_f13</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P01_tool_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P01_tool_stop" name="Erro de protocolo">
+      <bpmn:incoming>P01_f13</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P01_policy" name="Aplicar política e exigir concessões necessárias">
+      <bpmn:incoming>P01_f14</bpmn:incoming>
+      <bpmn:outgoing>P01_f15</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P01_policyok" name="Política permite?" gatewayDirection="Diverging" default="P01_f16">
+      <bpmn:incoming>P01_f15</bpmn:incoming>
+      <bpmn:outgoing>P01_f16</bpmn:outgoing>
+      <bpmn:outgoing>P01_f18</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P01_policyok_act" name="Recusar chamada">
+      <bpmn:incoming>P01_f16</bpmn:incoming>
+      <bpmn:outgoing>P01_f17</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P01_policyok_stop" name="Erro de ferramenta">
+      <bpmn:incoming>P01_f17</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P01_resource" name="Conferir workspace persistido dos IDs pertinentes">
+      <bpmn:incoming>P01_f18</bpmn:incoming>
+      <bpmn:outgoing>P01_f19</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P01_allow" name="Recurso permitido?" gatewayDirection="Diverging" default="P01_f20">
+      <bpmn:incoming>P01_f19</bpmn:incoming>
+      <bpmn:outgoing>P01_f20</bpmn:outgoing>
+      <bpmn:outgoing>P01_f22</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P01_allow_act" name="Recusar antes do handler">
+      <bpmn:incoming>P01_f20</bpmn:incoming>
+      <bpmn:outgoing>P01_f21</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P01_allow_stop" name="Erro de ferramenta">
+      <bpmn:incoming>P01_f21</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P01_dispatch" name="Executar handler e montar ToolCallResult">
+      <bpmn:incoming>P01_f22</bpmn:incoming>
+      <bpmn:outgoing>P01_f24</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P01_dispatch_err" attachedToRef="P01_dispatch" cancelActivity="true">
+      <bpmn:outgoing>P01_f23</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P01_dispatch_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P01_dispatch_stop" name="Erro interno">
+      <bpmn:incoming>P01_f23</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P01_observe" name="Emitir métricas e evento de operação HTTP">
+      <bpmn:incoming>P01_f24</bpmn:incoming>
+      <bpmn:outgoing>P01_f25</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P01_end" name="Resultado ou erro da ferramenta">
+      <bpmn:incoming>P01_f25</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="P01_f0" sourceRef="P01_start" targetRef="P01_parse" />
+    <bpmn:sequenceFlow id="P01_f1" sourceRef="P01_parse_err" targetRef="P01_parse_stop" name="Corpo inválido" />
+    <bpmn:sequenceFlow id="P01_f2" sourceRef="P01_parse" targetRef="P01_identity" />
+    <bpmn:sequenceFlow id="P01_f3" sourceRef="P01_identity" targetRef="P01_auth" />
+    <bpmn:sequenceFlow id="P01_f4" sourceRef="P01_auth" targetRef="P01_auth_stop" name="Não" />
+    <bpmn:sequenceFlow id="P01_f5" sourceRef="P01_auth" targetRef="P01_scope" name="Sim" />
+    <bpmn:sequenceFlow id="P01_f6" sourceRef="P01_scope" targetRef="P01_scopeok" />
+    <bpmn:sequenceFlow id="P01_f7" sourceRef="P01_scopeok" targetRef="P01_scopeok_stop" name="Não" />
+    <bpmn:sequenceFlow id="P01_f8" sourceRef="P01_scopeok" targetRef="P01_quota" name="Sim" />
+    <bpmn:sequenceFlow id="P01_f9" sourceRef="P01_quota" targetRef="P01_quota_stop" name="Não" />
+    <bpmn:sequenceFlow id="P01_f10" sourceRef="P01_quota" targetRef="P01_reply" name="Sim" />
+    <bpmn:sequenceFlow id="P01_f11" sourceRef="P01_reply" targetRef="P01_reply_stop" name="Não" />
+    <bpmn:sequenceFlow id="P01_f12" sourceRef="P01_reply" targetRef="P01_tool" name="Sim" />
+    <bpmn:sequenceFlow id="P01_f13" sourceRef="P01_tool_err" targetRef="P01_tool_stop" name="Envelope inválido" />
+    <bpmn:sequenceFlow id="P01_f14" sourceRef="P01_tool" targetRef="P01_policy" />
+    <bpmn:sequenceFlow id="P01_f15" sourceRef="P01_policy" targetRef="P01_policyok" />
+    <bpmn:sequenceFlow id="P01_f16" sourceRef="P01_policyok" targetRef="P01_policyok_act" name="Não" />
+    <bpmn:sequenceFlow id="P01_f17" sourceRef="P01_policyok_act" targetRef="P01_policyok_stop" />
+    <bpmn:sequenceFlow id="P01_f18" sourceRef="P01_policyok" targetRef="P01_resource" name="Sim" />
+    <bpmn:sequenceFlow id="P01_f19" sourceRef="P01_resource" targetRef="P01_allow" />
+    <bpmn:sequenceFlow id="P01_f20" sourceRef="P01_allow" targetRef="P01_allow_act" name="Não" />
+    <bpmn:sequenceFlow id="P01_f21" sourceRef="P01_allow_act" targetRef="P01_allow_stop" />
+    <bpmn:sequenceFlow id="P01_f22" sourceRef="P01_allow" targetRef="P01_dispatch" name="Sim" />
+    <bpmn:sequenceFlow id="P01_f23" sourceRef="P01_dispatch_err" targetRef="P01_dispatch_stop" name="Falha da tarefa" />
+    <bpmn:sequenceFlow id="P01_f24" sourceRef="P01_dispatch" targetRef="P01_observe" />
+    <bpmn:sequenceFlow id="P01_f25" sourceRef="P01_observe" targetRef="P01_end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_P01" name="P01 | ATUAL • Acesso MCP por HTTP">
+    <bpmndi:BPMNPlane id="Plane_P01" bpmnElement="P01">
+      <bpmndi:BPMNShape id="DI_P01_start" bpmnElement="P01_start">
+        <dc:Bounds x="238" y="29" width="32" height="32" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_parse" bpmnElement="P01_parse">
+        <dc:Bounds x="122" y="126" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_parse_err" bpmnElement="P01_parse_err">
+        <dc:Bounds x="371" y="144" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_parse_stop" bpmnElement="P01_parse_stop">
+        <dc:Bounds x="768" y="143" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="137" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_identity" bpmnElement="P01_identity">
+        <dc:Bounds x="122" y="240" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_auth" bpmnElement="P01_auth" isMarkerVisible="true">
+        <dc:Bounds x="231" y="364" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="22" y="366" width="195" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_auth_stop" bpmnElement="P01_auth_stop">
+        <dc:Bounds x="544" y="371" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="584" y="365" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_scope" bpmnElement="P01_scope">
+        <dc:Bounds x="122" y="468" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_scopeok" bpmnElement="P01_scopeok" isMarkerVisible="true">
+        <dc:Bounds x="231" y="592" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="22" y="594" width="195" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_scopeok_stop" bpmnElement="P01_scopeok_stop">
+        <dc:Bounds x="544" y="599" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="584" y="593" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_quota" bpmnElement="P01_quota" isMarkerVisible="true">
+        <dc:Bounds x="231" y="706" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="22" y="708" width="195" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_quota_stop" bpmnElement="P01_quota_stop">
+        <dc:Bounds x="544" y="713" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="584" y="707" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_reply" bpmnElement="P01_reply" isMarkerVisible="true">
+        <dc:Bounds x="231" y="820" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="22" y="822" width="195" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_reply_stop" bpmnElement="P01_reply_stop">
+        <dc:Bounds x="544" y="827" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="584" y="821" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_tool" bpmnElement="P01_tool">
+        <dc:Bounds x="122" y="924" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_tool_err" bpmnElement="P01_tool_err">
+        <dc:Bounds x="371" y="942" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_tool_stop" bpmnElement="P01_tool_stop">
+        <dc:Bounds x="768" y="941" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="935" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_policy" bpmnElement="P01_policy">
+        <dc:Bounds x="122" y="1038" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_policyok" bpmnElement="P01_policyok" isMarkerVisible="true">
+        <dc:Bounds x="231" y="1162" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="22" y="1164" width="195" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_policyok_act" bpmnElement="P01_policyok_act">
+        <dc:Bounds x="450" y="1152" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_policyok_stop" bpmnElement="P01_policyok_stop">
+        <dc:Bounds x="768" y="1169" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1163" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_resource" bpmnElement="P01_resource">
+        <dc:Bounds x="122" y="1266" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_allow" bpmnElement="P01_allow" isMarkerVisible="true">
+        <dc:Bounds x="231" y="1390" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="22" y="1392" width="195" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_allow_act" bpmnElement="P01_allow_act">
+        <dc:Bounds x="450" y="1380" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_allow_stop" bpmnElement="P01_allow_stop">
+        <dc:Bounds x="768" y="1397" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1391" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_dispatch" bpmnElement="P01_dispatch">
+        <dc:Bounds x="122" y="1494" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_dispatch_err" bpmnElement="P01_dispatch_err">
+        <dc:Bounds x="371" y="1512" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_dispatch_stop" bpmnElement="P01_dispatch_stop">
+        <dc:Bounds x="768" y="1511" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1505" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_observe" bpmnElement="P01_observe">
+        <dc:Bounds x="122" y="1608" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_end" bpmnElement="P01_end">
+        <dc:Bounds x="238" y="1739" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1733" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_P01_f0" bpmnElement="P01_f0">
+        <di:waypoint x="254" y="61" />
+        <di:waypoint x="254" y="126" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01_f1" bpmnElement="P01_f1">
+        <di:waypoint x="401" y="159" />
+        <di:waypoint x="768" y="159" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="129" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01_f2" bpmnElement="P01_f2">
+        <di:waypoint x="254" y="192" />
+        <di:waypoint x="254" y="240" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01_f3" bpmnElement="P01_f3">
+        <di:waypoint x="254" y="306" />
+        <di:waypoint x="254" y="364" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01_f4" bpmnElement="P01_f4">
+        <di:waypoint x="277" y="387" />
+        <di:waypoint x="544" y="387" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="325" y="357" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01_f5" bpmnElement="P01_f5">
+        <di:waypoint x="254" y="410" />
+        <di:waypoint x="254" y="468" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="428" width="98" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01_f6" bpmnElement="P01_f6">
+        <di:waypoint x="254" y="534" />
+        <di:waypoint x="254" y="592" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01_f7" bpmnElement="P01_f7">
+        <di:waypoint x="277" y="615" />
+        <di:waypoint x="544" y="615" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="325" y="585" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01_f8" bpmnElement="P01_f8">
+        <di:waypoint x="254" y="638" />
+        <di:waypoint x="254" y="706" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="661" width="98" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01_f9" bpmnElement="P01_f9">
+        <di:waypoint x="277" y="729" />
+        <di:waypoint x="544" y="729" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="325" y="699" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01_f10" bpmnElement="P01_f10">
+        <di:waypoint x="254" y="752" />
+        <di:waypoint x="254" y="820" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="775" width="98" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01_f11" bpmnElement="P01_f11">
+        <di:waypoint x="277" y="843" />
+        <di:waypoint x="544" y="843" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="325" y="813" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01_f12" bpmnElement="P01_f12">
+        <di:waypoint x="254" y="866" />
+        <di:waypoint x="254" y="924" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="884" width="98" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01_f13" bpmnElement="P01_f13">
+        <di:waypoint x="401" y="957" />
+        <di:waypoint x="768" y="957" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="927" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01_f14" bpmnElement="P01_f14">
+        <di:waypoint x="254" y="990" />
+        <di:waypoint x="254" y="1038" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01_f15" bpmnElement="P01_f15">
+        <di:waypoint x="254" y="1104" />
+        <di:waypoint x="254" y="1162" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01_f16" bpmnElement="P01_f16">
+        <di:waypoint x="277" y="1185" />
+        <di:waypoint x="450" y="1185" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1155" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01_f17" bpmnElement="P01_f17">
+        <di:waypoint x="714" y="1185" />
+        <di:waypoint x="768" y="1185" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01_f18" bpmnElement="P01_f18">
+        <di:waypoint x="254" y="1208" />
+        <di:waypoint x="254" y="1266" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="1226" width="98" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01_f19" bpmnElement="P01_f19">
+        <di:waypoint x="254" y="1332" />
+        <di:waypoint x="254" y="1390" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01_f20" bpmnElement="P01_f20">
+        <di:waypoint x="277" y="1413" />
+        <di:waypoint x="450" y="1413" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1383" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01_f21" bpmnElement="P01_f21">
+        <di:waypoint x="714" y="1413" />
+        <di:waypoint x="768" y="1413" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01_f22" bpmnElement="P01_f22">
+        <di:waypoint x="254" y="1436" />
+        <di:waypoint x="254" y="1494" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="1454" width="98" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01_f23" bpmnElement="P01_f23">
+        <di:waypoint x="401" y="1527" />
+        <di:waypoint x="768" y="1527" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="1497" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01_f24" bpmnElement="P01_f24">
+        <di:waypoint x="254" y="1560" />
+        <di:waypoint x="254" y="1608" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01_f25" bpmnElement="P01_f25">
+        <di:waypoint x="254" y="1674" />
+        <di:waypoint x="254" y="1739" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

@@ -17,10 +17,7 @@ clippy:
     cargo clippy --all-targets --no-default-features --features "${CI_REQUIRED_FEATURES:-{{ci_required_features}}}" -- -D warnings
 
 test:
-    # Mirrors the core of the required ubuntu test job (lib + integration loop)
-    cargo test --profile ci --no-default-features --features "${CI_REQUIRED_FEATURES:-{{ci_required_features}}}" --lib --tests
-    cargo test --profile ci --no-default-features --features "${CI_REQUIRED_FEATURES:-{{ci_required_features}}}" --bin engram-server
-    cargo test --profile ci --no-default-features --features "${CI_REQUIRED_FEATURES:-{{ci_required_features}}}" --bin engram-watcher
+    cargo test --profile ci --no-default-features --features "${CI_REQUIRED_FEATURES:-{{ci_required_features}}}" --lib --tests --bin engram-server --bin engram-watcher
 
 full-feature-check:
     cargo clippy --all-targets --all-features -- -D warnings

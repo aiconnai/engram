@@ -1,0 +1,258 @@
+<?xml version='1.0' encoding='utf-8'?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Defs_P07" targetNamespace="https://aiconnai.com/engram/bpmn/P07" exporter="Engram | BPMN 2.0.2">
+  <bpmn:process id="P07" name="P07 | ATUAL • CI local" isExecutable="false">
+    <bpmn:documentation>AS-IS • make ci chama scripts/ci.sh. O perfil padrão inclui verificações offline, Core, contratos, WASM, referência MCP e documentação. Uma chamada de testes cobre biblioteca, integrações e os dois binários. Usa Nextest se disponível; caso contrário, cargo test. A primeira falha obrigatória interrompe o script. As opções extras não são cobertura padrão. Um teste aprovado com aviso LEAK não comprova falha nem ausência de vazamento. Evidência por elemento em ../rastreabilidade.md.</bpmn:documentation>
+    <bpmn:startEvent id="P07_start">
+      <bpmn:outgoing>P07_f0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P07_style" name="Verificar formato e Clippy">
+      <bpmn:incoming>P07_f0</bpmn:incoming>
+      <bpmn:outgoing>P07_f2</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P07_style_err" attachedToRef="P07_style" cancelActivity="true">
+      <bpmn:outgoing>P07_f1</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P07_style_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P07_style_stop" name="Interromper o CI">
+      <bpmn:incoming>P07_f1</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P07_baseline" name="Validar baseline, contrato e suíte offline">
+      <bpmn:incoming>P07_f2</bpmn:incoming>
+      <bpmn:outgoing>P07_f4</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P07_baseline_err" attachedToRef="P07_baseline" cancelActivity="true">
+      <bpmn:outgoing>P07_f3</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P07_baseline_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P07_baseline_stop" name="Interromper o CI">
+      <bpmn:incoming>P07_f3</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P07_core" name="Rodar Core e binários juntos: Nextest ou cargo test">
+      <bpmn:incoming>P07_f4</bpmn:incoming>
+      <bpmn:outgoing>P07_f6</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P07_core_err" attachedToRef="P07_core" cancelActivity="true">
+      <bpmn:outgoing>P07_f5</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P07_core_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P07_core_stop" name="Interromper o CI">
+      <bpmn:incoming>P07_f5</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P07_contracts" name="Conferir contratos Python e TypeScript">
+      <bpmn:incoming>P07_f6</bpmn:incoming>
+      <bpmn:outgoing>P07_f8</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P07_contracts_err" attachedToRef="P07_contracts" cancelActivity="true">
+      <bpmn:outgoing>P07_f7</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P07_contracts_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P07_contracts_stop" name="Interromper o CI">
+      <bpmn:incoming>P07_f7</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P07_wasm" name="Exigir target e verificar WASM">
+      <bpmn:incoming>P07_f8</bpmn:incoming>
+      <bpmn:outgoing>P07_f10</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P07_wasm_err" attachedToRef="P07_wasm" cancelActivity="true">
+      <bpmn:outgoing>P07_f9</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P07_wasm_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P07_wasm_stop" name="Interromper o CI">
+      <bpmn:incoming>P07_f9</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P07_docs" name="Verificar BPMN, referência MCP, contratos e docs">
+      <bpmn:incoming>P07_f10</bpmn:incoming>
+      <bpmn:outgoing>P07_f12</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P07_docs_err" attachedToRef="P07_docs" cancelActivity="true">
+      <bpmn:outgoing>P07_f11</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P07_docs_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P07_docs_stop" name="Interromper o CI">
+      <bpmn:incoming>P07_f11</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P07_report" name="Informar resultado e opcionais não executados">
+      <bpmn:incoming>P07_f12</bpmn:incoming>
+      <bpmn:outgoing>P07_f13</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P07_end" name="CI local aprovado; sem autorização de merge">
+      <bpmn:incoming>P07_f13</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="P07_f0" sourceRef="P07_start" targetRef="P07_style" />
+    <bpmn:sequenceFlow id="P07_f1" sourceRef="P07_style_err" targetRef="P07_style_stop" name="Falha" />
+    <bpmn:sequenceFlow id="P07_f2" sourceRef="P07_style" targetRef="P07_baseline" />
+    <bpmn:sequenceFlow id="P07_f3" sourceRef="P07_baseline_err" targetRef="P07_baseline_stop" name="Falha" />
+    <bpmn:sequenceFlow id="P07_f4" sourceRef="P07_baseline" targetRef="P07_core" />
+    <bpmn:sequenceFlow id="P07_f5" sourceRef="P07_core_err" targetRef="P07_core_stop" name="Falha de teste" />
+    <bpmn:sequenceFlow id="P07_f6" sourceRef="P07_core" targetRef="P07_contracts" />
+    <bpmn:sequenceFlow id="P07_f7" sourceRef="P07_contracts_err" targetRef="P07_contracts_stop" name="Falha" />
+    <bpmn:sequenceFlow id="P07_f8" sourceRef="P07_contracts" targetRef="P07_wasm" />
+    <bpmn:sequenceFlow id="P07_f9" sourceRef="P07_wasm_err" targetRef="P07_wasm_stop" name="Indisponível ou erro" />
+    <bpmn:sequenceFlow id="P07_f10" sourceRef="P07_wasm" targetRef="P07_docs" />
+    <bpmn:sequenceFlow id="P07_f11" sourceRef="P07_docs_err" targetRef="P07_docs_stop" name="Falha" />
+    <bpmn:sequenceFlow id="P07_f12" sourceRef="P07_docs" targetRef="P07_report" />
+    <bpmn:sequenceFlow id="P07_f13" sourceRef="P07_report" targetRef="P07_end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_P07" name="P07 | ATUAL • CI local">
+    <bpmndi:BPMNPlane id="Plane_P07" bpmnElement="P07">
+      <bpmndi:BPMNShape id="DI_P07_start" bpmnElement="P07_start">
+        <dc:Bounds x="238" y="29" width="32" height="32" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_style" bpmnElement="P07_style">
+        <dc:Bounds x="122" y="126" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_style_err" bpmnElement="P07_style_err">
+        <dc:Bounds x="371" y="144" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_style_stop" bpmnElement="P07_style_stop">
+        <dc:Bounds x="768" y="143" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="137" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_baseline" bpmnElement="P07_baseline">
+        <dc:Bounds x="122" y="240" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_baseline_err" bpmnElement="P07_baseline_err">
+        <dc:Bounds x="371" y="258" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_baseline_stop" bpmnElement="P07_baseline_stop">
+        <dc:Bounds x="768" y="257" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="251" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_core" bpmnElement="P07_core">
+        <dc:Bounds x="122" y="354" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_core_err" bpmnElement="P07_core_err">
+        <dc:Bounds x="371" y="372" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_core_stop" bpmnElement="P07_core_stop">
+        <dc:Bounds x="768" y="371" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="365" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_contracts" bpmnElement="P07_contracts">
+        <dc:Bounds x="122" y="468" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_contracts_err" bpmnElement="P07_contracts_err">
+        <dc:Bounds x="371" y="486" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_contracts_stop" bpmnElement="P07_contracts_stop">
+        <dc:Bounds x="768" y="485" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="479" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_wasm" bpmnElement="P07_wasm">
+        <dc:Bounds x="122" y="582" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_wasm_err" bpmnElement="P07_wasm_err">
+        <dc:Bounds x="371" y="600" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_wasm_stop" bpmnElement="P07_wasm_stop">
+        <dc:Bounds x="768" y="599" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="593" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_docs" bpmnElement="P07_docs">
+        <dc:Bounds x="122" y="696" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_docs_err" bpmnElement="P07_docs_err">
+        <dc:Bounds x="371" y="714" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_docs_stop" bpmnElement="P07_docs_stop">
+        <dc:Bounds x="768" y="713" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="707" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_report" bpmnElement="P07_report">
+        <dc:Bounds x="122" y="810" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_end" bpmnElement="P07_end">
+        <dc:Bounds x="238" y="941" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="935" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_P07_f0" bpmnElement="P07_f0">
+        <di:waypoint x="254" y="61" />
+        <di:waypoint x="254" y="126" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P07_f1" bpmnElement="P07_f1">
+        <di:waypoint x="401" y="159" />
+        <di:waypoint x="768" y="159" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="129" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P07_f2" bpmnElement="P07_f2">
+        <di:waypoint x="254" y="192" />
+        <di:waypoint x="254" y="240" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P07_f3" bpmnElement="P07_f3">
+        <di:waypoint x="401" y="273" />
+        <di:waypoint x="768" y="273" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="243" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P07_f4" bpmnElement="P07_f4">
+        <di:waypoint x="254" y="306" />
+        <di:waypoint x="254" y="354" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P07_f5" bpmnElement="P07_f5">
+        <di:waypoint x="401" y="387" />
+        <di:waypoint x="768" y="387" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="357" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P07_f6" bpmnElement="P07_f6">
+        <di:waypoint x="254" y="420" />
+        <di:waypoint x="254" y="468" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P07_f7" bpmnElement="P07_f7">
+        <di:waypoint x="401" y="501" />
+        <di:waypoint x="768" y="501" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="471" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P07_f8" bpmnElement="P07_f8">
+        <di:waypoint x="254" y="534" />
+        <di:waypoint x="254" y="582" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P07_f9" bpmnElement="P07_f9">
+        <di:waypoint x="401" y="615" />
+        <di:waypoint x="768" y="615" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="585" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P07_f10" bpmnElement="P07_f10">
+        <di:waypoint x="254" y="648" />
+        <di:waypoint x="254" y="696" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P07_f11" bpmnElement="P07_f11">
+        <di:waypoint x="401" y="729" />
+        <di:waypoint x="768" y="729" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="699" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P07_f12" bpmnElement="P07_f12">
+        <di:waypoint x="254" y="762" />
+        <di:waypoint x="254" y="810" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P07_f13" bpmnElement="P07_f13">
+        <di:waypoint x="254" y="876" />
+        <di:waypoint x="254" y="941" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>
