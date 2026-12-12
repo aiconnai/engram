@@ -9,6 +9,8 @@
 
 #[cfg(feature = "cloud")]
 mod cloud;
+#[cfg(feature = "cloud")]
+mod cloud_outcome;
 pub mod conflict;
 #[cfg(feature = "cloud")]
 mod encryption;
@@ -26,6 +28,10 @@ mod worker;
 
 #[cfg(feature = "cloud")]
 pub use cloud::CloudStorage;
+#[cfg(feature = "cloud")]
+pub use cloud_outcome::{
+    get_sync_outcome, RecordedSyncOutcome, SyncBookkeepingObservation, SyncTransferObservation,
+};
 pub use conflict::{
     Conflict, ConflictDetector, ConflictInfo, ConflictQueue, ConflictResolver, ConflictType,
     MergeResult, Resolution, ResolutionStrategy, SyncMemoryVersion, ThreeWayMerge,
@@ -37,7 +43,7 @@ pub use wal_replication::{
     WalHeader, WalRecoveryEngine, WalReplicationError, WalReplicationStreamer,
 };
 #[cfg(feature = "cloud")]
-pub use worker::{get_sync_status, SyncWorker};
+pub use worker::{get_sync_status, SyncCompletion, SyncTicket, SyncWorker};
 
 use chrono::{DateTime, Utc};
 
@@ -46,6 +52,7 @@ use chrono::{DateTime, Utc};
 pub enum SyncDirection {
     Push,
     Pull,
+    /// Reserved for conflict-safe reconciliation; rejected by `SyncWorker::sync`.
     Bidirectional,
 }
 

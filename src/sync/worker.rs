@@ -6,23 +6,76 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
-use rusqlite::{params, Connection, OptionalExtension};
-use tokio::sync::mpsc;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{interval, Instant};
+use uuid::Uuid;
 
+use super::cloud_outcome::{
+    record_sync_outcome, RecordedSyncOutcome, SyncBookkeepingObservation, SyncTransferObservation,
+};
 use super::{CloudStorage, SyncDirection};
 use crate::error::{EngramError, Result};
 use crate::types::SyncStatus;
 
 /// Commands for the sync worker
-#[derive(Debug)]
-pub enum SyncCommand {
-    /// Trigger a sync (direction, force)
-    Sync(SyncDirection, bool),
+enum SyncCommand {
+    /// Trigger a sync, optionally reporting its result to the caller.
+    Sync {
+        direction: SyncDirection,
+        force: bool,
+        completion: Option<CompletionSender>,
+    },
     /// Mark data as dirty (triggers debounced sync)
     MarkDirty,
     /// Stop the worker
     Stop,
+}
+
+/// A queued push or pull. The ID correlates this in-process ticket with worker
+/// logs and any terminal observation in [`super::get_sync_outcome`].
+/// Queue acceptance is not persisted. The ID is not an idempotency key.
+#[must_use = "a ticket confirms only queuing; wait for the transfer outcome"]
+pub struct SyncTicket {
+    id: Uuid,
+    direction: SyncDirection,
+    receiver: oneshot::Receiver<SyncCompletion>,
+}
+
+impl SyncTicket {
+    /// Correlation ID for this operation.
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+
+    /// Direction of the operation accepted by the queue.
+    pub fn direction(&self) -> SyncDirection {
+        self.direction
+    }
+
+    /// Wait for the worker's report. `None` means no outcome was received;
+    /// reconcile before repeating the operation. Dropping the ticket or this
+    /// future does not cancel a queued or running transfer.
+    pub async fn wait(self) -> Option<SyncCompletion> {
+        self.receiver.await.ok()
+    }
+}
+
+/// What the worker observed, not a durable receipt.
+pub struct SyncCompletion {
+    /// Bytes reported on success. An error is not proof the destination was
+    /// unchanged (e.g. an upload whose response was lost). Reconcile before
+    /// repeating an uncertain transfer, and redact errors before logging them.
+    pub transfer: Result<u64>,
+    /// Result of updating the aggregate SQLite `sync_state` row at the end of
+    /// the attempt. This is independent of the transfer result and of writing
+    /// a local per-operation observation for [`super::get_sync_outcome`].
+    pub bookkeeping: Result<()>,
+}
+
+struct CompletionSender {
+    id: Uuid,
+    sender: oneshot::Sender<SyncCompletion>,
 }
 
 /// Background sync worker
@@ -48,9 +101,9 @@ impl SyncWorker {
     /// Restart semantics: a previous process that died mid-sync leaves
     /// `sync_state.is_syncing = 1`; nothing is syncing now, so that flag is
     /// cleared and `last_error` records the interruption (see
-    /// [`reset_interrupted_sync`]). The interrupted push is not resumed; the
-    /// next `MarkDirty`/`Sync` redoes it from scratch (uploads replace the
-    /// whole object, so a repeat is idempotent).
+    /// [`reset_interrupted_sync`]). This does not establish a transfer's
+    /// outcome or resume an interrupted request. A subsequent `MarkDirty` or
+    /// `Sync` initiates a separate operation.
     ///
     /// Retry policy for debounced pushes: a failed push is retried with
     /// exponential backoff (`debounce * 2^failures`, capped at
@@ -71,7 +124,7 @@ impl SyncWorker {
             match reset_interrupted_sync(&guard) {
                 Ok(true) => tracing::warn!("previous sync was interrupted; cleared is_syncing"),
                 Ok(false) => {}
-                Err(e) => warn_sync_state_write_failed("restart", SyncDirection::Push, &e),
+                Err(e) => warn_sync_state_write_failed("restart", SyncDirection::Push, None, &e),
             }
         }
 
@@ -83,26 +136,30 @@ impl SyncWorker {
 
             loop {
                 tokio::select! {
-                    Some(cmd) = receiver.recv() => {
-                        match cmd {
-                            SyncCommand::Sync(direction, force) => {
-                                let ok = Self::do_sync(&db_path, &cloud, &conn, direction, force).await;
-                                dirty.on_explicit_sync(ok);
+                    Some(command) = receiver.recv() => {
+                        match command {
+                            SyncCommand::Sync { direction, force, completion } => {
+                                let id = completion.as_ref().map(|report| report.id);
+                                let outcome = Self::do_sync(&db_path, &cloud, &conn, direction, force, id).await;
+                                dirty.on_explicit_sync(outcome.transfer.is_ok());
+                                if let Some(report) = completion {
+                                    let _ = report.sender.send(outcome);
+                                }
                             }
                             SyncCommand::MarkDirty => {
                                 dirty.mark_dirty(Instant::now());
                             }
                             SyncCommand::Stop => {
                                 // Final sync before stopping
-                                Self::do_sync(&db_path, &cloud, &conn, SyncDirection::Push, false).await;
+                                Self::do_sync(&db_path, &cloud, &conn, SyncDirection::Push, false, None).await;
                                 break;
                             }
                         }
                     }
                     _ = check_interval.tick() => {
                         if dirty.is_due(Instant::now()) {
-                            let ok = Self::do_sync(&db_path, &cloud, &conn, SyncDirection::Push, false).await;
-                            if ok {
+                            let outcome = Self::do_sync(&db_path, &cloud, &conn, SyncDirection::Push, false, None).await;
+                            if outcome.transfer.is_ok() {
                                 dirty.on_success();
                             } else if let RetryDecision::GiveUp = dirty.on_failure(Instant::now()) {
                                 tracing::error!(
@@ -123,114 +180,168 @@ impl SyncWorker {
 
     /// Perform the actual sync operation
     async fn do_sync(
-        db_path: &PathBuf,
+        db_path: &std::path::Path,
         cloud: &CloudStorage,
         conn: &Arc<Mutex<Connection>>,
         direction: SyncDirection,
         _force: bool,
-    ) -> bool {
+        operation_id: Option<Uuid>,
+    ) -> SyncCompletion {
         let started_at = Utc::now();
 
         if let Err(e) = {
             let conn = conn.lock();
             mark_sync_started(&conn)
         } {
-            warn_sync_state_write_failed("start", direction, &e);
+            warn_sync_state_write_failed("start", direction, operation_id, &e);
         }
 
         let result = match direction {
             SyncDirection::Push => push_database(conn, db_path, cloud).await,
             SyncDirection::Pull => match refuse_live_database(conn, db_path) {
-                Ok(()) => cloud.download(db_path).await,
+                Ok(()) => cloud.download(db_path).await.map(SyncReceipt::untracked),
                 Err(e) => Err(e),
             },
-            SyncDirection::Bidirectional => {
-                // Check which is newer
-                match cloud.metadata().await {
-                    Ok(_remote_meta) => {
-                        let _local_modified =
-                            std::fs::metadata(db_path).and_then(|m| m.modified()).ok();
-
-                        // Simple heuristic: push if local is newer or no remote
-                        push_database(conn, db_path, cloud).await
-                    }
-                    Err(_) => {
-                        // No remote, push
-                        push_database(conn, db_path, cloud).await
-                    }
-                }
-            }
+            SyncDirection::Bidirectional => Err(bidirectional_unavailable()),
         };
 
         let completed_at = Utc::now();
 
-        match &result {
-            Ok(_) => {
-                if let Err(e) = {
-                    let conn = conn.lock();
-                    record_sync_success(&conn, &completed_at)
-                } {
-                    warn_sync_state_write_failed("success", direction, &e);
-                }
-            }
-            Err(e) => {
-                let error_message = e.to_string();
-                if let Err(write_error) = {
-                    let conn = conn.lock();
-                    record_sync_failure(&conn, &error_message)
-                } {
-                    warn_sync_state_write_failed("failure", direction, &write_error);
-                }
+        let (phase, bookkeeping) = match &result {
+            Ok(receipt) => (
+                "success",
+                record_sync_success(&conn.lock(), &completed_at, receipt.snapshot.as_ref()),
+            ),
+            Err(_) if operation_id.is_some() => (
+                "failure",
+                record_sync_failure(&conn.lock(), "Tracked sync transfer did not report success"),
+            ),
+            Err(e) => ("failure", record_sync_failure(&conn.lock(), &e.to_string())),
+        };
+        if let Err(error) = &bookkeeping {
+            warn_sync_state_write_failed(phase, direction, operation_id, error);
+        }
+
+        if let Some(id) = operation_id {
+            let outcome = RecordedSyncOutcome {
+                id,
+                direction,
+                transfer: if result.is_ok() {
+                    SyncTransferObservation::ReportedSuccess
+                } else {
+                    SyncTransferObservation::SuccessNotReported
+                },
+                bookkeeping: if bookkeeping.is_ok() {
+                    SyncBookkeepingObservation::Updated
+                } else {
+                    SyncBookkeepingObservation::UpdateFailed
+                },
+                started_at,
+                completed_at,
+            };
+            if let Err(error) = record_sync_outcome(&conn.lock(), &outcome) {
+                tracing::warn!(
+                    operation_id = %id,
+                    direction = ?direction,
+                    error = crate::observability::redact::error_class(&error),
+                    "Tracked sync outcome was not recorded"
+                );
             }
         }
 
-        match result {
-            Ok(bytes) => {
+        match &result {
+            Ok(receipt) => {
                 tracing::info!(
-                    "Sync {:?} completed: {} bytes in {:?}",
-                    direction,
-                    bytes,
-                    completed_at - started_at
+                    operation_id = ?operation_id,
+                    direction = ?direction,
+                    bytes = receipt.bytes,
+                    elapsed = ?(completed_at - started_at),
+                    "Sync transfer completed"
                 );
-                true
             }
             Err(e) => {
                 tracing::error!(
-                    "Sync {:?} failed: {}",
-                    direction,
-                    crate::observability::redact::redacted(&e)
+                    operation_id = ?operation_id,
+                    direction = ?direction,
+                    error = %crate::observability::redact::redacted(e),
+                    "Sync transfer did not report success"
                 );
-                false
             }
+        }
+        SyncCompletion {
+            transfer: result.map(|receipt| receipt.bytes),
+            bookkeeping,
         }
     }
 
-    /// Trigger a sync
+    /// Queue an explicit push or pull; success means the worker accepted the request.
+    ///
+    /// Bidirectional sync is rejected before queuing, even with `force`, because
+    /// the worker cannot reconcile divergent local and remote snapshots.
     pub async fn sync(&self, direction: SyncDirection, force: bool) -> Result<()> {
+        self.enqueue(SyncCommand::Sync {
+            direction,
+            force,
+            completion: None,
+        })
+        .await
+    }
+
+    /// Queue an explicit push or pull and return a ticket for its result.
+    /// Like [`Self::sync`], this acknowledges acceptance, not completion;
+    /// the worker does not retry this request automatically.
+    /// If the worker writes a terminal observation, it can be read by ID
+    /// through [`super::get_sync_outcome`] even after reopening SQLite.
+    pub async fn sync_tracked(&self, direction: SyncDirection, force: bool) -> Result<SyncTicket> {
+        let id = Uuid::new_v4();
+        let (sender, receiver) = oneshot::channel();
+        self.enqueue(SyncCommand::Sync {
+            direction,
+            force,
+            completion: Some(CompletionSender { id, sender }),
+        })
+        .await?;
+        Ok(SyncTicket {
+            id,
+            direction,
+            receiver,
+        })
+    }
+
+    async fn enqueue(&self, command: SyncCommand) -> Result<()> {
+        if matches!(
+            command,
+            SyncCommand::Sync {
+                direction: SyncDirection::Bidirectional,
+                ..
+            }
+        ) {
+            return Err(bidirectional_unavailable());
+        }
         self.sender
-            .send(SyncCommand::Sync(direction, force))
+            .send(command)
             .await
-            .map_err(|_| EngramError::Sync("Worker channel closed".to_string()))?;
-        Ok(())
+            .map_err(|_| EngramError::Sync("Worker channel closed".to_string()))
     }
 
     /// Mark data as dirty (triggers debounced sync)
     pub async fn mark_dirty(&self) -> Result<()> {
-        self.sender
-            .send(SyncCommand::MarkDirty)
-            .await
-            .map_err(|_| EngramError::Sync("Worker channel closed".to_string()))?;
-        Ok(())
+        self.enqueue(SyncCommand::MarkDirty).await
     }
 
-    /// Stop the worker
+    /// Queue a stop, which attempts a separate final push before the worker exits.
+    /// This reports queuing only and does not reconcile earlier requests.
     pub async fn stop(&self) -> Result<()> {
-        self.sender
-            .send(SyncCommand::Stop)
-            .await
-            .map_err(|_| EngramError::Sync("Worker channel closed".to_string()))?;
-        Ok(())
+        self.enqueue(SyncCommand::Stop).await
     }
+}
+
+fn bidirectional_unavailable() -> EngramError {
+    EngramError::Sync(
+        "Bidirectional sync requires conflict reconciliation, which is not implemented; \
+         select an authoritative copy before using Push or Pull"
+            .to_string(),
+    )
 }
 
 /// Longest wait between two automatic push retries.
@@ -347,6 +458,41 @@ fn refuse_live_database(conn: &Arc<Mutex<Connection>>, db_path: &std::path::Path
     Ok(())
 }
 
+struct SyncReceipt {
+    bytes: u64,
+    snapshot: Option<SnapshotWatermark>,
+}
+
+impl SyncReceipt {
+    fn untracked(bytes: u64) -> Self {
+        Self {
+            bytes,
+            snapshot: None,
+        }
+    }
+}
+
+struct SnapshotWatermark {
+    pending_changes: i64,
+    previous_sync: Option<String>,
+}
+
+impl SnapshotWatermark {
+    fn read(snapshot_path: &std::path::Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(snapshot_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(conn.query_row(
+            "SELECT pending_changes, last_sync FROM sync_state WHERE id = 1",
+            [],
+            |row| {
+                Ok(Self {
+                    pending_changes: row.get(0)?,
+                    previous_sync: row.get(1)?,
+                })
+            },
+        )?)
+    }
+}
+
 /// Push `db_path` to `cloud`. When `db_path` is the database that `conn` has
 /// open, snapshot it via `VACUUM INTO` first so `CloudStorage::upload` never
 /// opens/closes the live database file (preserving SQLite's POSIX locks and
@@ -355,7 +501,7 @@ async fn push_database(
     conn: &Arc<Mutex<Connection>>,
     db_path: &std::path::Path,
     cloud: &CloudStorage,
-) -> Result<u64> {
+) -> Result<SyncReceipt> {
     if crate::storage::active_artifacts::is_descriptor_alias_path(db_path) {
         return Err(EngramError::Sync(format!(
             "refusing to push '{}': descriptor alias paths under /dev and /proc may alias the live database of this process",
@@ -375,9 +521,14 @@ async fn push_database(
             let guard = conn.lock();
             guard.execute("VACUUM INTO ?1", [snapshot_str])?;
         }
-        let uploaded = cloud.upload(&snapshot_path).await;
-        drop(dir);
-        uploaded
+        // Read the watermark from the frozen copy, not the live connection:
+        // independent writers can commit during or after VACUUM INTO.
+        let snapshot = SnapshotWatermark::read(&snapshot_path)?;
+        let bytes = cloud.upload(&snapshot_path).await?;
+        Ok(SyncReceipt {
+            bytes,
+            snapshot: Some(snapshot),
+        })
     } else {
         if let Some(live) = live_connection_path(conn) {
             if crate::storage::active_artifacts::is_active_sqlite_artifact_for_db(&live, db_path) {
@@ -387,7 +538,7 @@ async fn push_database(
                 )));
             }
         }
-        cloud.upload(db_path).await
+        cloud.upload(db_path).await.map(SyncReceipt::untracked)
     }
 }
 
@@ -490,43 +641,61 @@ pub(crate) fn reset_interrupted_sync(conn: &Connection) -> Result<bool> {
 }
 
 fn mark_sync_started(conn: &Connection) -> Result<()> {
-    conn.execute("UPDATE sync_state SET is_syncing = 1 WHERE id = 1", [])?;
-    Ok(())
+    sync_state_write_result(conn.execute("UPDATE sync_state SET is_syncing = 1 WHERE id = 1", [])?)
 }
 
-fn record_sync_success(conn: &Connection, completed_at: &DateTime<Utc>) -> Result<()> {
-    conn.execute(
+fn record_sync_success(
+    conn: &Connection,
+    completed_at: &DateTime<Utc>,
+    snapshot: Option<&SnapshotWatermark>,
+) -> Result<()> {
+    // Only a snapshot of this database proves its pending changes were sent.
+    // If another sync already changed last_sync, don't subtract the same
+    // changes again: keeping a conservative pending count is safer.
+    sync_state_write_result(conn.execute(
         "UPDATE sync_state SET
             is_syncing = 0,
-            last_sync = ?,
-            pending_changes = 0,
+            last_sync = ?1,
+            pending_changes = CASE WHEN last_sync IS ?2
+                THEN MAX(0, pending_changes - ?3) ELSE pending_changes END,
             last_error = NULL
          WHERE id = 1",
-        params![completed_at.to_rfc3339()],
-    )?;
-    Ok(())
+        params![
+            completed_at.to_rfc3339(),
+            snapshot.and_then(|watermark| watermark.previous_sync.as_deref()),
+            snapshot.map_or(0, |watermark| watermark.pending_changes),
+        ],
+    )?)
 }
 
 fn record_sync_failure(conn: &Connection, error_message: &str) -> Result<()> {
     let capped = cap_sync_error(error_message);
-    conn.execute(
+    sync_state_write_result(conn.execute(
         "UPDATE sync_state SET
             is_syncing = 0,
             last_error = ?
          WHERE id = 1",
         params![capped],
-    )?;
+    )?)
+}
+
+fn sync_state_write_result(updated: usize) -> Result<()> {
+    if updated == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows.into());
+    }
     Ok(())
 }
 
 fn warn_sync_state_write_failed(
     phase: &'static str,
     direction: SyncDirection,
+    operation_id: Option<Uuid>,
     error: &EngramError,
 ) {
     tracing::warn!(
         phase = phase,
         direction = ?direction,
+        operation_id = ?operation_id,
         error = %crate::observability::redact::redacted(error),
         "sync_state bookkeeping write failed"
     );
@@ -599,7 +768,7 @@ mod tests {
         let completed_at = Utc::now();
         let results = [
             mark_sync_started(conn),
-            record_sync_success(conn, &completed_at),
+            record_sync_success(conn, &completed_at, None),
             record_sync_failure(conn, "network failure"),
         ];
 
@@ -616,11 +785,14 @@ mod tests {
         const SECRET: &str = "sync-error-sentinel-wt12-91c4";
         let err = EngramError::Sync(format!("remote said token={SECRET}"));
 
-        // When: the worker logs the failed bookkeeping write.
-        warn_sync_state_write_failed("restart", SyncDirection::Push, &err);
+        // When: the worker logs the failed bookkeeping write for a tracked push.
+        let id = Uuid::new_v4();
+        warn_sync_state_write_failed("success", SyncDirection::Push, Some(id), &err);
 
-        // Then: the event is emitted with the error class, never the text.
-        assert!(captured().contains("sync_state bookkeeping write failed"));
+        // Then: the event can be correlated, and emits the error class, never the text.
+        let logs = captured();
+        assert!(logs.contains("sync_state bookkeeping write failed"));
+        assert!(logs.contains(&id.to_string()));
         assert_logs_exclude(&[SECRET]);
     }
 

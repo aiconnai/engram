@@ -89,7 +89,7 @@ default = ["openai"]
 http-client = ["dep:reqwest"]
 
 # Cloud sync (S3/R2/GCS) - adds ~2MB to binary
-cloud = ["dep:aws-sdk-s3", "dep:aws-config", "dep:aes-gcm", "dep:zeroize"]
+cloud = ["dep:aws-sdk-s3", "dep:aws-config", "dep:aes-gcm", "dep:zeroize", "http-client"]
 
 # OpenAI embeddings - requires API key
 openai = ["http-client"]
