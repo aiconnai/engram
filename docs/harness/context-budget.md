@@ -140,8 +140,10 @@ sintéticos), então **nada** passou a rodar o checker contra o `progress.md` re
    (`ancestor_check=not-ancestor`). Só os fixtures herméticos o usam; nem o doctor nem a lane
    obrigatória asseveram ancestralidade do `progress.md` real.
 5. A forma **estrita** (`check-live-state.sh --progress docs/harness/progress.md`, sem flag:
-   Last commit = HEAD/pai ou baseline aprovada, Last sensors = `.sensors-last`) continua sendo a
-   que fecha uma task, exatamente como antes.
+   Last commit = HEAD/pai ou baseline aprovada) exige o resumo canônico rastreado,
+   com `Last sensors` apontando para o último recibo. `sensors.sh verify-current` exige
+   um full válido, sem exclusões, para HEAD e conteúdo atuais. Não copiar o horário
+   do recibo para o resumo: o próprio resumo faz parte do digest.
 6. O mesmo `test-check-live-state.sh` (componente `live_state` da lane) cobre os dois modos,
    incluindo o `progress.md` real em modo estrutural (sem asseverar ancestralidade), squash merge, rebase/divergência e id malformado; `test_context_budget.py` roda o `doctor.sh` real em clones raso e completo e exige o warning.
 

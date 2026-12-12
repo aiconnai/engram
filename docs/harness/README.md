@@ -323,7 +323,14 @@ Modos opcionais existem apenas como atalhos de desenvolvimento:
 - `mcp` — referência MCP gerada, testes de protocolo MCP e `doctor.sh`.
 - `baseline` — `baseline.sh` + `doctor.sh`.
 - `status --json` — snapshot read-only de `docs/harness/.sensors-last` no
-  envelope de `JSON_OUTPUTS.md`; nao roda o gate completo.
+  envelope de `JSON_OUTPUTS.md`; consulta histórica, sem conferir o checkout atual.
+- `verify-current [--json]` — compara HEAD e digest do checkout atual com o
+  último resultado `full` aprovado sem exclusões. Falha se esse resultado não
+  estiver disponível, for inválido ou não corresponder; não executa o gate.
+
+Para [fechar o estado local](GATES.md#fechamento-local-sem-editar-o-recibo), mantenha
+a referência estável em `Last sensors` e rode o verificador estrito após o full, sem
+reescrever `progress.md`. A checagem estrutural do doctor não comprova o checkout.
 
 Essas lanes opcionais não substituem o gate completo para merge, handoff ou claim de conclusão.
 

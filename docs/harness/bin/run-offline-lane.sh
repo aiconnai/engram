@@ -25,6 +25,8 @@
 #   standing_checks  python3 -m unittest ... test_standing_checks.py (O4 read-only standing checks with ownership:
 #                    goals validation, per-goal lock, timeout/failure/missing artifact never pass, alert-only
 #                    reports, read-only workflow contract; OFFLINE: stub docker CLI, no Docker needed)
+#   sensors_provenance  python3 -m unittest ... test_sensors_provenance.py (local receipts;
+#                    hermetic Git repo and stub gate commands, no builds)
 #
 # It is wired into sensors.sh (quick and full), scripts/ci.sh and the required
 # "Test (ubuntu-latest)" job of .github/workflows/ci.yml; doctor.sh fails if that wiring
@@ -41,7 +43,7 @@
 # is exercised for real, never skipped.
 #
 # Output: one "==> [offline-lane]" header per component, then a summary and a final line
-#   OFFLINE_LANE: PASS components=12 checks=<n>  (exit 0)
+#   OFFLINE_LANE: PASS components=13 checks=<n>  (exit 0)
 #   OFFLINE_LANE: FAIL ...                         (exit 1)
 # Exit 2 is reserved for usage errors.
 
@@ -66,7 +68,7 @@ esac
 
 # Tripwire floors (current counts: unittest 76, self-test 18, fixtures 39, live-state 46,
 # review-gate 39 tests, lane contract 19, sandbox adapter 54, context budget 50, runner 75,
-# merge gate 50, retention 21, standing checks 52; every floor is the exact count so a silently
+# merge gate 50, retention 21, standing checks 52, sensor provenance 19; every floor is the exact count so a silently
 # shadowed or dropped test trips the lane; docs/harness/tests/test_offline_lane.py mirrors them).
 FLOOR_VALIDATOR_UNIT=76
 FLOOR_VALIDATOR_SELF=18
@@ -80,6 +82,7 @@ FLOOR_RUNNER_UNIT=75
 FLOOR_MERGE_GATE=50
 FLOOR_RETENTION=21
 FLOOR_STANDING_CHECKS=52
+FLOOR_SENSORS_PROVENANCE=19
 
 LANE_TMP="$(mktemp -d)"
 trap 'rm -rf "$LANE_TMP"' EXIT
@@ -208,6 +211,8 @@ run_component retention "$FLOOR_RETENTION" parse_validator_unit \
   python3 -m unittest discover -s docs/harness/tests -p 'test_retention.py' -v
 run_component standing_checks "$FLOOR_STANDING_CHECKS" parse_validator_unit \
   python3 -m unittest discover -s docs/harness/tests -p 'test_standing_checks.py' -v
+run_component sensors_provenance "$FLOOR_SENSORS_PROVENANCE" parse_validator_unit \
+  python3 -m unittest discover -s docs/harness/tests -p 'test_sensors_provenance.py' -v
 
 echo
 echo "=== offline lane summary ==="
@@ -217,7 +222,7 @@ if [ "${#FAILED_COMPONENTS[@]}" -gt 0 ]; then
   echo "OFFLINE_LANE: FAIL components_failed=${#FAILED_COMPONENTS[*]} names=$(IFS=,; echo "${FAILED_COMPONENTS[*]}")" >&2
   exit 1
 fi
-if [ "$COMPONENTS_RUN" -ne 12 ] || [ "$TOTAL_CHECKS" -le 0 ]; then
+if [ "$COMPONENTS_RUN" -ne 13 ] || [ "$TOTAL_CHECKS" -le 0 ]; then
   fail_lane "unexpected-component-count-$COMPONENTS_RUN-checks-$TOTAL_CHECKS"
 fi
 echo "OFFLINE_LANE: PASS components=$COMPONENTS_RUN checks=$TOTAL_CHECKS"

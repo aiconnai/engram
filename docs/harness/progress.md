@@ -6,10 +6,10 @@
 | Active sprint | `Remediação pós-levantamento 2026-10-26` |
 | Active task | `remediation-2026-10-26` |
 | Active plan | `docs/harness/progress/2026-10-26-remediation.md` |
-| Last review | `2026-10-23 — parecer Sonnet PASS, opinião independente e NÃO post-gate com receipt humano: docs/harness/reviews/2026-10-23-turso-sunset-v2-post.md. Sem review da sprint atual nem de d922a60e/e04d3307/c9de7136/b29cd16c. O veredito de 2026-10-14 não registra reviewer, intervalo nem receipt (nota de proveniência em reviews/).` |
-| Last sensors | `2026-10-23 status=pass mode=full timestamp=2026-10-23T20:10:00Z duration_sec=310, sem exclusões (receipts commitados em 08cb17a4; rodado no candidato do sunset, run anterior falhou em offline_lane). Sem receipt commitado de 2026-09-03 a 2026-10-23; não reexecutado depois. Detalhe em progress/2026-10-26-remediation.md.` |
-| Last commit | `82f79bed` |
-| Last live-state check | `2026-10-30 — Antigravity, em fix/resolve-all-2026-10-29: Last commit = 82f79bed (pai do refresh documental/live-state pós-provisionamento de allowed-signers). bash docs/harness/bin/check-live-state.sh --progress docs/harness/progress.md. Revisão independente R2 PASS (não substitui post-gate humano).` |
+| Last review | `2026-11-25 — parecer independente Sonnet PASS sobre 2e84a594..646636f6, com dois achados médios e um baixo. Receipt humano pendente. docs/harness/reviews/2026-11-25-remediation-2026-10-26-post.md` |
+| Last sensors | `docs/harness/.sensors-last (verified by sensors.sh verify-current)` |
+| Last commit | `646636f6` |
+| Last live-state check | `2026-12-12 — lote 1/6 sobre 646636f6. Após o full, executar check-live-state.sh --progress docs/harness/progress.md. Revisão do candidato e recibo de operador pendentes.` |
 
 > Resumo vivo, **≤150 linhas** (task H6). Orçamentos, medição e regras de retenção:
 > [`context-budget.md`](./context-budget.md). O texto anterior deste arquivo foi movido

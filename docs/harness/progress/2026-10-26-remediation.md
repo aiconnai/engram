@@ -285,3 +285,7 @@ Novo GO explícito do owner no chat (`2026-10-30`):
    do CI remoto e revisão humana.
 3. **Limites mantidos**: merge do PR, criação de tag/GitHub Release (`v0.24.0`), publicação em
    crates.io/PyPI/npm, remoção de branches/worktrees e inferência paga seguem **não** autorizados.
+
+### 2026-12-12 · lote local 1/6 sobre `646636f6`
+
+P08: conferir HEAD e conteúdo sem copiar datas para o resumo. O parecer de novembro cobre somente a base, não estes lotes.
