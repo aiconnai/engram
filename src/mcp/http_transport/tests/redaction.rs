@@ -99,7 +99,7 @@ async fn malformed_body_is_not_logged_but_rejection_status_is_unchanged() {
 async fn rate_limit_key_header_value_is_neither_logged_nor_exported() {
     install();
     const KEY: &str = "client-key-sentinel-9c0d";
-    let app = test_app_with_rate_limits(None, 100, 1, Some("x-client-key"));
+    let app = test_app_with_rate_limits(None, 1, 1, Some("x-client-key"));
     let request = || {
         Request::builder()
             .method("POST")

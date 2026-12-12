@@ -13,9 +13,12 @@
 use serde_json::{json, Value};
 
 use crate::auth::TransportPrincipal;
+use crate::mcp::permission::allows_implicit_memory_write;
 use crate::mcp::protocol::ResourceTemplate;
 use crate::mcp::workspace_guard::{ensure_memory_access, is_workspace_restricted};
-use crate::storage::queries::{get_memory, get_stats, get_workspace_stats, list_memories};
+use crate::storage::queries::{
+    get_memory, get_memory_readonly, get_stats, get_workspace_stats, list_memories,
+};
 use crate::storage::{entity_queries::list_entities, Storage};
 use crate::types::ListOptions;
 
@@ -74,6 +77,10 @@ pub fn list_resources() -> Vec<ResourceTemplate> {
 /// - `engram://workspace/{name}`
 /// - `engram://workspace/{name}/memories[?limit=N&offset=N]`
 pub fn read_resource(storage: &Storage, uri: &str) -> Result<Value, String> {
+    read_resource_as(storage, uri, None)
+}
+
+fn read_resource_inner(storage: &Storage, uri: &str, track_access: bool) -> Result<Value, String> {
     // Strip optional query string before routing
     let (path, query) = split_uri(uri);
 
@@ -85,7 +92,7 @@ pub fn read_resource(storage: &Storage, uri: &str) -> Result<Value, String> {
         let id: i64 = rest
             .parse()
             .map_err(|_| format!("Invalid memory ID: {}", rest))?;
-        read_memory(storage, id)
+        read_memory(storage, id, None, track_access)
     } else if let Some(rest) = path.strip_prefix("engram://workspace/") {
         // Distinguish `workspace/{name}` from `workspace/{name}/memories`
         if let Some(name) = rest.strip_suffix("/memories") {
@@ -107,13 +114,15 @@ pub fn read_resource(storage: &Storage, uri: &str) -> Result<Value, String> {
 /// - `engram://workspace/{name}[/memories]` when `name` is allowed.
 ///
 /// Global resources (`stats`, `entities`) and unknown URIs are denied.
+/// Access tracking requires permission for implicit writes.
 pub fn read_resource_as(
     storage: &Storage,
     uri: &str,
     principal: Option<&TransportPrincipal>,
 ) -> Result<Value, String> {
+    let track_access = allows_implicit_memory_write(&Value::Null, principal);
     let Some(principal) = principal.filter(|p| is_workspace_restricted(p)) else {
-        return read_resource(storage, uri);
+        return read_resource_inner(storage, uri, track_access);
     };
     let (path, _) = split_uri(uri);
 
@@ -121,17 +130,12 @@ pub fn read_resource_as(
         let id: i64 = rest
             .parse()
             .map_err(|_| format!("Invalid memory ID: {}", rest))?;
-        return storage
-            .with_connection(|conn| {
-                ensure_memory_access(conn, Some(principal), id)?;
-                Ok(json!(get_memory(conn, id)?))
-            })
-            .map_err(|e| e.to_string());
+        return read_memory(storage, id, Some(principal), track_access);
     }
     if let Some(rest) = path.strip_prefix("engram://workspace/") {
         let name = rest.strip_suffix("/memories").unwrap_or(rest);
         if principal.allows_workspace(Some(name)) {
-            return read_resource(storage, uri);
+            return read_resource_inner(storage, uri, track_access);
         }
     }
     Err(format!("Permission denied for resource URI: {uri}"))
@@ -387,10 +391,20 @@ fn read_entities(storage: &Storage) -> Result<Value, String> {
         .map_err(|e| e.to_string())
 }
 
-fn read_memory(storage: &Storage, id: i64) -> Result<Value, String> {
+fn read_memory(
+    storage: &Storage,
+    id: i64,
+    principal: Option<&TransportPrincipal>,
+    track_access: bool,
+) -> Result<Value, String> {
     storage
         .with_connection(|conn| {
-            let memory = get_memory(conn, id)?;
+            ensure_memory_access(conn, principal, id)?;
+            let memory = if track_access {
+                get_memory(conn, id)?
+            } else {
+                get_memory_readonly(conn, id)?
+            };
             Ok(json!(memory))
         })
         .map_err(|e| e.to_string())

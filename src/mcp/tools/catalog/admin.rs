@@ -738,7 +738,7 @@ pub const TOOLS: &[ToolDef] = &[
                 },
                 "required": ["agent_id"]
             }"#,
-            annotations: ToolAnnotations::read_only(),
+            annotations: ToolAnnotations::mutating(),
             tier: ToolTier::Advanced,
         },
     ToolDef {

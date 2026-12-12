@@ -293,3 +293,7 @@ P08: conferir HEAD e conteúdo sem copiar datas para o resumo. O parecer de nove
 ### 2026-12-12 · lote local 2/6 sobre `659ee463`
 
 P06: separar aceite, conclusão e erro do worker, recusar reconciliação bidirecional insegura e incluir o cliente HTTP na feature cloud.
+
+### 2026-12-12 · lote local 3/6 sobre `50f69dc8`
+
+P01: exigir concessões no dispatch e impedir efeitos implícitos em leituras restritas, inclusive no transporte e nos hooks.

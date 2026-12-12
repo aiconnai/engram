@@ -131,7 +131,8 @@ pub fn memory_summarize(ctx: &HandlerContext, params: Value) -> Value {
 }
 
 pub fn memory_get_full(ctx: &HandlerContext, params: Value) -> Value {
-    use crate::storage::queries::get_memory;
+    use crate::mcp::permission::allows_implicit_memory_write;
+    use crate::storage::queries::{get_memory, get_memory_readonly};
     use crate::types::MemoryType;
 
     let id = match params.get("id").and_then(|v| v.as_i64()) {
@@ -139,16 +140,22 @@ pub fn memory_get_full(ctx: &HandlerContext, params: Value) -> Value {
         None => return json!({"error": "id is required"}),
     };
 
+    let get = if allows_implicit_memory_write(&params, ctx.principal.as_ref()) {
+        get_memory
+    } else {
+        get_memory_readonly
+    };
+
     ctx.storage
         .with_connection(|conn| {
-            let memory = match get_memory(conn, id) {
+            let memory = match get(conn, id) {
                 Ok(m) => m,
                 Err(_) => return Ok(json!({"error": "Memory not found"})),
             };
 
             if memory.memory_type == MemoryType::Summary {
                 if let Some(original_id) = memory.summary_of_id {
-                    match get_memory(conn, original_id) {
+                    match get(conn, original_id) {
                         Ok(original) => {
                             return Ok(json!({
                                 "id": id,

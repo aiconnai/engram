@@ -20,6 +20,7 @@ pub fn memory_build_context(ctx: &HandlerContext, params: Value) -> Value {
     use crate::intelligence::context_builder::{
         ContextBuilder, MemoryEntry, PromptTemplate, Section, SimpleTokenCounter, Strategy,
     };
+    use crate::mcp::workspace_guard::ensure_memory_access;
     use crate::types::SearchOptions;
     use chrono::{Duration, Utc};
     use std::collections::HashSet;
@@ -124,6 +125,7 @@ pub fn memory_build_context(ctx: &HandlerContext, params: Value) -> Value {
     let mut all_memory_ids: Vec<i64> = memories.iter().map(|r| r.memory.id).collect();
 
     if depth > 1 {
+        let get_memory = ctx.observational_memory_query(&params);
         let mut seen_ids: HashSet<i64> = all_memory_ids.iter().copied().collect();
         let mut frontier: Vec<i64> = all_memory_ids.clone();
 
@@ -156,10 +158,10 @@ pub fn memory_build_context(ctx: &HandlerContext, params: Value) -> Value {
 
             // Fetch the actual memories for the new frontier
             for id in &next_frontier {
-                if let Ok(mem) = ctx
-                    .storage
-                    .with_connection(|conn| crate::storage::queries::get_memory(conn, *id))
-                {
+                if let Ok(mem) = ctx.storage.with_connection(|conn| {
+                    ensure_memory_access(conn, ctx.principal.as_ref(), *id)?;
+                    get_memory(conn, *id)
+                }) {
                     // Apply timeframe filter to expanded memories too
                     if let Some(cutoff) = time_cutoff {
                         if mem.created_at < cutoff {

@@ -230,7 +230,7 @@ Total tools: **301**
 | `memory_events_clear` | advanced | memory.admin | always | destructiveHint | none |
 | `sync_version` | advanced | sync | always | readOnlyHint | none |
 | `sync_delta` | advanced | sync | always | readOnlyHint | `since_version` |
-| `sync_state` | advanced | sync | always | readOnlyHint | `agent_id` |
+| `sync_state` | advanced | sync | always | mutating (no MCP hints) | `agent_id` |
 | `sync_cleanup` | advanced | sync | always | destructiveHint | none |
 | `memory_share` | advanced | memory.admin | always | mutating (no MCP hints) | `from_agent`, `memory_id`, `to_agent` |
 | `memory_shared_poll` | advanced | memory.admin | always | readOnlyHint | `agent_id` |
@@ -3901,7 +3901,7 @@ Get or update sync state for a specific agent. Tracks what each agent has synced
 - Tier: `advanced`
 - Group: `sync`
 - Required feature: `always`
-- Annotations: readOnlyHint
+- Annotations: mutating (no MCP hints)
 - Required inputs: `agent_id`
 
 | Input | Type | Required | Summary |

@@ -3,7 +3,8 @@ use std::time::Duration;
 use axum::http::HeaderMap;
 
 use super::super::events::{
-    event_type_to_str, parse_event_type, realtime_event_to_sse, EventsQuery, SSE_RETRY_MS,
+    authorized_workspace_filter, event_type_to_str, parse_event_type, realtime_event_to_sse,
+    EventsQuery, SSE_RETRY_MS,
 };
 use crate::realtime::{EventType, RealtimeEvent};
 
@@ -262,6 +263,127 @@ fn test_replay_events_after_last_id() {
 #[test]
 fn test_retry_constant_is_3000ms() {
     assert_eq!(SSE_RETRY_MS, 3000);
+}
+
+#[test]
+fn sse_workspace_defaults_depend_on_the_principal() {
+    use crate::auth::{PermissionSet, TokenClaims, TransportPrincipal, UserId};
+    use axum::http::StatusCode;
+
+    let anonymous = TransportPrincipal::anonymous_loopback();
+    assert_eq!(
+        authorized_workspace_filter(&anonymous, None),
+        Ok(Some("default".to_string()))
+    );
+    assert_eq!(
+        authorized_workspace_filter(&anonymous, Some("other")),
+        Err(StatusCode::FORBIDDEN)
+    );
+    let stored = TransportPrincipal::from_token_claims(TokenClaims {
+        user_id: UserId::from_string("reader"),
+        key_id: "test".to_string(),
+        permissions: PermissionSet::read_only(),
+        namespace: Some("example".to_string()),
+        issued_at: chrono::Utc::now(),
+        expires_at: None,
+    })
+    .unwrap();
+    assert_eq!(
+        authorized_workspace_filter(&stored, None),
+        Ok(Some("example".to_string()))
+    );
+    let owner = TransportPrincipal::from_process_bearer(Some("Bearer secret"), "secret").unwrap();
+    assert_eq!(authorized_workspace_filter(&owner, None), Ok(None));
+    assert_eq!(
+        authorized_workspace_filter(&owner, Some(" ")),
+        Err(StatusCode::BAD_REQUEST)
+    );
+}
+
+#[tokio::test]
+async fn sse_replay_and_live_events_share_the_authorized_workspace() {
+    use std::sync::{atomic::AtomicUsize, Arc};
+
+    use axum::{body::Body, http::Request};
+    use tokio_stream::StreamExt;
+    use tower::ServiceExt;
+
+    use super::super::security_config::HttpSecurityConfig;
+    use super::support::{test_app_with_limits, CountingMcpHandler};
+    use crate::realtime::RealtimeManager;
+
+    let manager = RealtimeManager::new();
+    let app = test_app_with_limits(
+        Arc::new(CountingMcpHandler {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        None,
+        Some(manager.clone()),
+        HttpSecurityConfig::default(),
+        0,
+        0,
+    );
+    let anonymous_requests = ["/v1/events", "/v1/events?workspace=DEFAULT"];
+    for (index, path) in anonymous_requests.into_iter().enumerate() {
+        let first = (index as i64) * 10;
+        manager.broadcast(RealtimeEvent::memory_created(
+            first + 1,
+            "a".into(),
+            "other",
+        ));
+        manager.broadcast(RealtimeEvent::sync_completed("in", 0));
+        manager.broadcast(RealtimeEvent::memory_created(
+            first + 2,
+            "b".into(),
+            "default",
+        ));
+        let last_id = manager
+            .get_events_after(0)
+            .into_iter()
+            .find(|e| e.memory_id == Some(first + 1))
+            .unwrap()
+            .seq_id
+            .unwrap()
+            - 1;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header("last-event-id", last_id.to_string())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        manager.broadcast(RealtimeEvent::memory_created(
+            first + 3,
+            "c".into(),
+            "other",
+        ));
+        manager.broadcast(RealtimeEvent::memory_created(
+            first + 4,
+            "d".into(),
+            "default",
+        ));
+
+        let mut stream = response.into_body().into_data_stream();
+        for expected_id in [first + 2, first + 4] {
+            let event = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let data = stream.next().await.unwrap().unwrap();
+                    let text = std::str::from_utf8(&data).unwrap();
+                    if let Some(data) = text.lines().find_map(|line| line.strip_prefix("data: ")) {
+                        break serde_json::from_str::<RealtimeEvent>(data).unwrap();
+                    }
+                }
+            })
+            .await
+            .expect("received scoped event");
+            assert_eq!(event.memory_id, Some(expected_id), "{path}");
+        }
+    }
 }
 
 // ---- H2: constant-time token comparison --------------------------------

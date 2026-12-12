@@ -59,8 +59,8 @@ fn seed(db_path: &Path) -> Seeded {
 ///
 /// The server keeps the database open in WAL mode while this runs, so the
 /// raw reader only sees the server's later commits if the server never drops
-/// its SQLite locks (G1). `assert_raw_reader_sees_accepted_read` is the
-/// positive control that keeps the "unchanged" assertions from being vacuous.
+/// its SQLite locks (G1). The keyed test checks that accepted tracking and
+/// explicit writes are visible to this independent reader.
 fn row_state(db_path: &Path, id: i64) -> String {
     let conn = rusqlite::Connection::open(db_path).expect("open raw db");
     let row: Vec<rusqlite::types::Value> = conn
@@ -80,20 +80,6 @@ fn row_state(db_path: &Path, id: i64) -> String {
         )
         .expect("reinforcement count");
     format!("{row:?} reinforcements={reinforcements}")
-}
-
-/// Positive control: an accepted `memory_get` records access/reinforcement,
-/// and a raw reader opened after earlier raw reads must observe that commit.
-fn assert_raw_reader_sees_accepted_read(port: u16, db_path: &Path, id: i64, tool: &str) {
-    let before = row_state(db_path, id);
-    let read = tool_payload(port, tool, json!({"id": id, "workspace": "default"}), None);
-    assert_eq!(read["id"], id, "{tool}: positive control read: {read}");
-    assert_ne!(
-        before,
-        row_state(db_path, id),
-        "{tool}: accepted read is not visible to the raw reader; \
-         row_state comparisons would be vacuous"
-    );
 }
 
 fn spawn(args: &[&str], seeded: &mut Option<Seeded>) -> ServerProcess {
@@ -201,6 +187,7 @@ fn test_claimed_workspace_does_not_authorize_foreign_id() {
             "{tool}: foreign and nonexistent IDs must be indistinguishable"
         );
 
+        let before = row_state(&db, default_id);
         let legit = tool_payload(
             port,
             tool,
@@ -212,9 +199,24 @@ fn test_claimed_workspace_does_not_authorize_foreign_id() {
             "{tool}: legit default read: {legit}"
         );
         assert_eq!(legit["content"], DEFAULT_CONTENT, "{tool}: {legit}");
-
-        assert_raw_reader_sees_accepted_read(port, &db, default_id, tool);
+        assert_eq!(
+            before,
+            row_state(&db, default_id),
+            "{tool}: authorized anonymous reads must not record access or reinforcement"
+        );
     }
+
+    let before = row_state(&db, default_id);
+    let (status, denied) = rpc(
+        port,
+        "tools/call",
+        json!({"name": "memory_update", "arguments": {
+            "id": default_id, "workspace": "default", "content": "not a permitted change"
+        }}),
+        None,
+    );
+    assert_eq!(status, 403, "anonymous write: {denied}");
+    assert_eq!(row_state(&db, default_id), before, "denied anonymous write");
 }
 
 #[test]
@@ -275,6 +277,7 @@ fn anonymous_resources_read_is_bound_to_persisted_workspace() {
         );
     }
 
+    let own_before = row_state(&db, default_id);
     let own = read(format!("engram://memory/{default_id}"));
     assert!(
         own["result"]["contents"][0]["text"]
@@ -295,7 +298,7 @@ fn anonymous_resources_read_is_bound_to_persisted_workspace() {
         "default list leaked: {listed}"
     );
 
-    assert_raw_reader_sees_accepted_read(port, &db, default_id, "memory_get");
+    assert_eq!(row_state(&db, default_id), own_before, "own resource read");
 }
 
 #[test]
@@ -367,7 +370,7 @@ fn keyed_principal_reads_any_workspace_by_id() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let port = pick_loopback_port().to_string();
     let mut seeded = None;
-    let _process = spawn(
+    let process = spawn(
         &[
             "--transport",
             "http",
@@ -382,8 +385,62 @@ fn keyed_principal_reads_any_workspace_by_id() {
     );
     let Seeded { private_id, .. } = seeded.expect("seeded ids");
     let port: u16 = port.parse().expect("port");
+    let db = process.db_path();
+    let before = row_state(&db, private_id);
 
-    let read = tool_payload(port, "memory_get", json!({"id": private_id}), Some(API_KEY));
-    assert_eq!(read["id"], private_id, "process bearer is unscoped: {read}");
-    assert_eq!(read["content"], PRIVATE_SECRET);
+    let (status, denied) = rpc(
+        port,
+        "tools/call",
+        json!({"name": "memory_get", "arguments": {"id": private_id}}),
+        None,
+    );
+    assert_eq!(status, 401, "missing bearer: {denied}");
+    assert_eq!(row_state(&db, private_id), before, "unkeyed read");
+
+    for tool in ["memory_get", "memory_get_public"] {
+        let before = row_state(&db, private_id);
+        let read = tool_payload(
+            port,
+            tool,
+            json!({"id": private_id, "_permission_mode": "read_only"}),
+            Some(API_KEY),
+        );
+        assert_eq!(read["id"], private_id, "keyed read-only mode: {read}");
+        assert_eq!(read["content"], PRIVATE_SECRET);
+        assert_eq!(row_state(&db, private_id), before, "{tool}: read-only mode");
+
+        let read = tool_payload(port, tool, json!({"id": private_id}), Some(API_KEY));
+        assert_eq!(read["id"], private_id, "writable keyed read: {read}");
+        assert_eq!(read["content"], PRIVATE_SECRET);
+        assert_ne!(
+            row_state(&db, private_id),
+            before,
+            "{tool}: the independent reader must see authorized access tracking"
+        );
+    }
+
+    let updated_content = "authorized control update";
+    let updated = tool_payload(
+        port,
+        "memory_update",
+        json!({"id": private_id, "content": updated_content}),
+        Some(API_KEY),
+    );
+    assert_eq!(
+        updated["id"], private_id,
+        "writable keyed update: {updated}"
+    );
+    assert_eq!(updated["content"], updated_content);
+    let persisted_content: String = rusqlite::Connection::open(&db)
+        .expect("open raw db")
+        .query_row(
+            "SELECT content FROM memories WHERE id = ?1",
+            [private_id],
+            |r| r.get(0),
+        )
+        .expect("read updated memory");
+    assert_eq!(
+        persisted_content, updated_content,
+        "authorized write must persist"
+    );
 }

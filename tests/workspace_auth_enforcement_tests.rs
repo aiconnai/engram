@@ -335,6 +335,184 @@ fn row_state(ctx: &HandlerContext, id: i64) -> String {
         .expect("read row state")
 }
 
+#[test]
+fn read_only_memory_getters_leave_access_and_reinforcement_unchanged() {
+    let mut ctx = test_ctx();
+    let id = seed_memory(&ctx, OWN_CONTENT, OWN_WS);
+    let before = row_state(&ctx, id);
+
+    for tool in ["memory_get", "memory_get_public", "memory_get_full"] {
+        for key in ["_permission_mode", "permission_mode"] {
+            let mut args = json!({"id": id, "workspace": OWN_WS});
+            args[key] = json!("read_only");
+            let result = dispatch(&ctx, tool, args);
+            assert_eq!(result["content"], OWN_CONTENT, "{key}: {result}");
+            assert_eq!(row_state(&ctx, id), before, "{tool}: {key}");
+        }
+    }
+    let explained = dispatch(
+        &ctx,
+        "memory_search",
+        json!({
+            "query": OWN_CONTENT,
+            "workspace": OWN_WS,
+            "explain": true,
+            "_permission_mode": "read_only"
+        }),
+    );
+    assert!(
+        explained["results"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["memory"]["id"] == id)),
+        "{explained}"
+    );
+    assert_eq!(row_state(&ctx, id), before, "explained search");
+
+    ctx.principal = Some(create_principal(
+        "reader",
+        Some(OWN_WS),
+        PermissionSet::read_only(),
+    ));
+    for tool in ["memory_get", "memory_get_public"] {
+        let result = dispatch(&ctx, tool, json!({"id": id, "workspace": OWN_WS}));
+        assert_eq!(result["content"], OWN_CONTENT, "{result}");
+        assert_eq!(row_state(&ctx, id), before, "{tool}: read-only token");
+    }
+}
+
+#[test]
+fn observational_reads_respect_the_write_ceiling() {
+    let mut ctx = test_ctx();
+    let id = seed_memory(&ctx, OWN_CONTENT, OWN_WS);
+    let linked = seed_memory(&ctx, "linked sprint planning note", OWN_WS);
+    let link = dispatch(
+        &ctx,
+        "memory_link",
+        json!({"from_id": id, "to_id": linked, "edge_type": "related_to"}),
+    );
+    assert!(!ToolError::is_error_response(&link), "{link}");
+
+    let total_changes = || {
+        ctx.storage
+            .with_connection(|conn| {
+                Ok(conn.query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0))?)
+            })
+            .unwrap()
+    };
+    let before = total_changes();
+    let mut writers = Vec::new();
+    let calls = [
+        ("memory_stats", json!({}), "total_memories"),
+        ("memory_soft_trim", json!({"id": id}), "trimmed_content"),
+        ("memory_content_stats", json!({"id": id}), "stats"),
+        ("drawer_open", json!({"id": id}), "content"),
+        ("memory_compress", json!({"id": id}), "compressed_tokens"),
+        ("memory_decompress", json!({"id": id}), "content"),
+        (
+            "memory_compress_for_context",
+            json!({"ids": [id, linked]}),
+            "entries",
+        ),
+        (
+            "memory_compress_aaak",
+            json!({"memory_id": id}),
+            "compressed",
+        ),
+        (
+            "memory_get_archived_output",
+            json!({"archive_id": id}),
+            "content",
+        ),
+        (
+            "memory_build_context",
+            json!({"query": "zebracorn", "workspace": OWN_WS, "depth": 2}),
+            "prompt",
+        ),
+    ];
+    for (tool, mut args, response_key) in calls {
+        args["_permission_mode"] = json!("read_only");
+        let before_call = total_changes();
+        let result = dispatch(&ctx, tool, args);
+        assert!(result.get(response_key).is_some(), "{tool}: {result}");
+        if tool == "memory_build_context" {
+            assert_eq!(result["memories_used"], 2, "{result}");
+        }
+        if total_changes() != before_call {
+            writers.push(tool);
+        }
+    }
+    assert!(
+        writers.is_empty(),
+        "observational calls wrote rows: {writers:?}"
+    );
+    assert_eq!(total_changes(), before);
+
+    let before = row_state(&ctx, id);
+    ctx.principal = Some(create_principal("reader", None, PermissionSet::read_only()));
+    let args = json!({"id": id, "permission_mode": "scoped_write"});
+    let result = dispatch(&ctx, "drawer_open", args.clone());
+    assert_eq!(result["content"], OWN_CONTENT, "{result}");
+    assert_eq!(row_state(&ctx, id), before, "read-only credential");
+
+    ctx.principal = Some(create_principal(
+        "writer",
+        None,
+        PermissionSet::standard_user(),
+    ));
+    let result = dispatch(&ctx, "drawer_open", args.clone());
+    assert_eq!(result["content"], OWN_CONTENT, "{result}");
+    let tracked = engram::storage::queries::get_memory_readonly;
+    let memory = ctx
+        .storage
+        .with_connection(|conn| tracked(conn, id))
+        .unwrap();
+    assert_eq!(memory.access_count, 1);
+    assert!(memory.last_accessed_at.is_some());
+
+    let result = dispatch(&ctx, "memory_get", args);
+    assert_eq!(result["content"], OWN_CONTENT, "{result}");
+    let reinforced = ctx
+        .storage
+        .with_connection(|conn| tracked(conn, id))
+        .unwrap();
+    assert_eq!(reinforced.access_count, 2);
+    assert!(reinforced.stability > memory.stability);
+}
+
+#[test]
+fn palace_visualization_export_requires_write_permission() {
+    use engram::mcp::permission::{required_mode_for_call, PermissionMode};
+
+    let ctx = test_ctx();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("palace.txt");
+    let render = json!({"workspace": OWN_WS, "format": "ascii", "_permission_mode": "read_only"});
+    let mut export = render.clone();
+    export["output_path"] = json!(path);
+
+    assert_eq!(
+        required_mode_for_call("palace_visualize", &render),
+        PermissionMode::ReadOnly
+    );
+    assert_eq!(
+        required_mode_for_call("palace_visualize", &export),
+        PermissionMode::ScopedWrite
+    );
+    let rendered = dispatch(&ctx, "palace_visualize", render);
+    assert!(rendered["rendered"].is_string(), "{rendered}");
+    let denied = dispatch(&ctx, "palace_visualize", export.clone());
+    assert_eq!(denied["error"]["code"], "permission_denied", "{denied}");
+    assert!(!path.exists());
+
+    export["_permission_mode"] = json!("scoped_write");
+    let written = dispatch(&ctx, "palace_visualize", export);
+    assert_eq!(written["rendered"], rendered["rendered"], "{written}");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        rendered["rendered"]
+    );
+}
+
 fn memory_count(ctx: &HandlerContext) -> i64 {
     ctx.storage
         .with_connection(|conn| {

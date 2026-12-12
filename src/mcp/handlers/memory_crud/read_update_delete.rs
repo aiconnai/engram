@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use super::super::HandlerContext;
 use super::strip_private_content;
 use crate::mcp::error::ToolError;
+use crate::mcp::permission::allows_implicit_memory_write;
 use crate::mcp::progress::ProgressReporterExt;
 use crate::mcp::workspace_guard::ensure_memory_access;
 use crate::realtime::RealtimeEvent;
@@ -44,50 +45,48 @@ pub(crate) fn validate_non_negative_int(
 }
 
 pub fn memory_get(ctx: &HandlerContext, params: Value) -> Value {
-    let id = match extract_id(&params, "id") {
-        Ok(id) => id,
-        Err(err) => return err,
-    };
-    let do_strip = params
+    let strip_private = params
         .get("strip_private")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    ctx.storage
-        .with_connection(|conn| {
-            // Authorize the persisted row before access tracking/reinforcement.
-            ensure_memory_access(conn, ctx.principal.as_ref(), id)?;
-            let mut memory = get_memory(conn, id)?;
-            if let Ok(Some(new_stability)) =
-                crate::intelligence::stability::record_reinforcement(conn, id, chrono::Utc::now())
-            {
-                memory.stability = new_stability;
-            }
-            if do_strip {
-                memory.content = strip_private_content(&memory.content);
-            }
-            Ok(json!(memory))
-        })
-        .unwrap_or_else(|e| ToolError::from(e).into_value())
+    read_memory(ctx, &params, strip_private)
 }
 
 /// Variant of `memory_get` that always strips `<private>…</private>` sections.
 ///
 /// Equivalent to calling `memory_get` with `strip_private: true`.
 pub fn memory_get_public(ctx: &HandlerContext, params: Value) -> Value {
-    let id = match extract_id(&params, "id") {
+    read_memory(ctx, &params, true)
+}
+
+fn read_memory(ctx: &HandlerContext, params: &Value, strip_private: bool) -> Value {
+    let id = match extract_id(params, "id") {
         Ok(id) => id,
         Err(err) => return err,
     };
+    let track_access = allows_implicit_memory_write(params, ctx.principal.as_ref());
     ctx.storage
         .with_connection(|conn| {
+            // Authorize the persisted row before access tracking/reinforcement.
             ensure_memory_access(conn, ctx.principal.as_ref(), id)?;
-            let mut memory = get_memory(conn, id)?;
-            if let Ok(Some(new_stability)) =
-                crate::intelligence::stability::record_reinforcement(conn, id, chrono::Utc::now())
-            {
-                memory.stability = new_stability;
+            let mut memory = if track_access {
+                let mut memory = get_memory(conn, id)?;
+                if let Ok(Some(new_stability)) =
+                    crate::intelligence::stability::record_reinforcement(
+                        conn,
+                        id,
+                        chrono::Utc::now(),
+                    )
+                {
+                    memory.stability = new_stability;
+                }
+                memory
+            } else {
+                get_memory_readonly(conn, id)?
+            };
+            if strip_private {
+                memory.content = strip_private_content(&memory.content);
             }
-            memory.content = strip_private_content(&memory.content);
             Ok(json!(memory))
         })
         .unwrap_or_else(|e| ToolError::from(e).into_value())
@@ -96,7 +95,7 @@ pub fn memory_get_public(ctx: &HandlerContext, params: Value) -> Value {
 /// Drop deleted / content-changed memories from the in-memory vector index so
 /// search never serves a stale or deleted vector. The embedding drain re-inserts
 /// the fresh vector once a changed memory is re-embedded.
-fn drop_from_vector_index(ctx: &HandlerContext, ids: &[i64]) {
+pub(in crate::mcp::handlers) fn drop_from_vector_index(ctx: &HandlerContext, ids: &[i64]) {
     let mut index = ctx.hnsw_index.write();
     for id in ids {
         index.remove(id);

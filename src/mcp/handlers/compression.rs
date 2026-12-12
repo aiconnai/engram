@@ -14,7 +14,6 @@ use crate::storage::enrichment_events::{emit_best_effort, EnrichmentEvent};
 /// Compress a memory's content using rule-based semantic compression.
 pub fn memory_compress(ctx: &HandlerContext, params: Value) -> Value {
     use crate::intelligence::compression_semantic::{CompressionConfig, SemanticCompressor};
-    use crate::storage::queries::get_memory;
 
     let id = match params.get("id").and_then(|v| v.as_i64()) {
         Some(id) => id,
@@ -26,6 +25,7 @@ pub fn memory_compress(ctx: &HandlerContext, params: Value) -> Value {
         .map(|v| v as f32)
         .unwrap_or(0.1);
 
+    let get_memory = ctx.observational_memory_query(&params);
     ctx.storage
         .with_connection(|conn| {
             crate::mcp::workspace_guard::ensure_memory_access(conn, ctx.principal.as_ref(), id)?;
@@ -53,13 +53,12 @@ pub fn memory_compress(ctx: &HandlerContext, params: Value) -> Value {
 
 /// Retrieve the original (uncompressed) content of a memory.
 pub fn memory_decompress(ctx: &HandlerContext, params: Value) -> Value {
-    use crate::storage::queries::get_memory;
-
     let id = match params.get("id").and_then(|v| v.as_i64()) {
         Some(id) => id,
         None => return ToolError::missing_argument("id").into_value(),
     };
 
+    let get_memory = ctx.observational_memory_query(&params);
     ctx.storage
         .with_connection(|conn| {
             crate::mcp::workspace_guard::ensure_memory_access(conn, ctx.principal.as_ref(), id)?;
@@ -78,7 +77,6 @@ pub fn memory_decompress(ctx: &HandlerContext, params: Value) -> Value {
 /// Compress a set of memories to fit within a token budget for LLM context.
 pub fn memory_compress_for_context(ctx: &HandlerContext, params: Value) -> Value {
     use crate::intelligence::context_compression::{ContextCompressor, MemoryInput};
-    use crate::storage::queries::get_memory;
 
     let ids: Vec<i64> = params
         .get("ids")
@@ -97,6 +95,7 @@ pub fn memory_compress_for_context(ctx: &HandlerContext, params: Value) -> Value
         .map(|v| v as usize)
         .unwrap_or(4096);
 
+    let get_memory = ctx.observational_memory_query(&params);
     let result = ctx.storage.with_connection(|conn| {
         let mut inputs: Vec<MemoryInput> = Vec::new();
         for &id in &ids {

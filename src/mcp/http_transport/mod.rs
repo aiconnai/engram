@@ -10,7 +10,7 @@ use std::sync::Arc;
 use axum::http::HeaderMap;
 
 use super::protocol::McpHandler;
-use crate::auth::{Permission, ResourceType, TransportPrincipal, TransportPrincipalError};
+use crate::auth::{TransportPrincipal, TransportPrincipalError};
 use crate::realtime::RealtimeManager;
 
 mod events;
@@ -68,14 +68,6 @@ fn authenticate_transport_principal(
         ),
         None => Ok(TransportPrincipal::anonymous_loopback()),
     }
-}
-
-fn principal_can_read_workspace(
-    principal: &TransportPrincipal,
-    requested_workspace: Option<&str>,
-) -> bool {
-    principal.has_permission(Permission::Read, ResourceType::Memory)
-        && principal.allows_workspace(requested_workspace)
 }
 
 #[cfg(test)]

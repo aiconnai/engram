@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::HandlerContext;
 use crate::error::EngramError;
-use crate::storage::queries::get_memory;
+use crate::mcp::workspace_guard::ensure_memory_access;
 
 /// Navigate the Memory Palace: discover available wings and rooms with drawer counts.
 pub fn palace_navigate(ctx: &HandlerContext, params: Value) -> Value {
@@ -145,18 +145,13 @@ pub fn drawer_open(ctx: &HandlerContext, params: Value) -> Value {
         None => return json!({"error": "id is required"}),
     };
 
+    let get_memory = ctx.observational_memory_query(&params);
     ctx.storage
-        .with_connection(|conn| match get_memory(conn, id) {
-            Ok(memory) => {
-                if let Some(ref principal) = ctx.principal {
-                    if !principal.allows_workspace(Some(&memory.workspace)) {
-                        return Ok(json!({
-                            "error": format!("Permission denied: cannot access memory in workspace '{}'", memory.workspace)
-                        }));
-                    }
-                }
-
-                Ok(json!({
+        .with_connection(|conn| {
+            match ensure_memory_access(conn, ctx.principal.as_ref(), id)
+                .and_then(|()| get_memory(conn, id))
+            {
+                Ok(memory) => Ok(json!({
                     "id": memory.id,
                     "content": memory.content,
                     "memory_type": memory.memory_type.as_str(),
@@ -167,12 +162,12 @@ pub fn drawer_open(ctx: &HandlerContext, params: Value) -> Value {
                     "created_at": memory.created_at,
                     "updated_at": memory.updated_at,
                     "metadata": memory.metadata,
-                }))
+                })),
+                Err(EngramError::NotFound(_)) => {
+                    Ok(json!({"error": format!("Drawer with ID {} not found", id)}))
+                }
+                Err(e) => Err(e),
             }
-            Err(EngramError::NotFound(_)) => {
-                Ok(json!({"error": format!("Drawer with ID {} not found", id)}))
-            }
-            Err(e) => Err(e),
         })
         .unwrap_or_else(|e| json!({"error": e.to_string()}))
 }
@@ -192,6 +187,14 @@ pub fn palace_visualize(ctx: &HandlerContext, params: Value) -> Value {
     let output_path = params.get("output_path").and_then(|v| v.as_str());
 
     if let Some(path) = output_path {
+        if let Some(denial) = crate::mcp::permission::check_tool_authorization(
+            None,
+            "palace_visualize",
+            &params,
+            ctx.principal.as_ref(),
+        ) {
+            return denial;
+        }
         if let Err(e) = ctx.storage.refuse_active_sqlite_artifact(path) {
             return json!({"error": e.to_string()});
         }

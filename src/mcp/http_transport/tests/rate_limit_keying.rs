@@ -5,7 +5,7 @@ use super::support::{json_rpc_request_with_headers, test_app_with_rate_limits};
 
 #[tokio::test]
 async fn test_post_mcp_rate_limit_uses_custom_key_header() {
-    let app = test_app_with_rate_limits(Some("secret-key"), 100, 1, Some("x-tenant-id"));
+    let app = test_app_with_rate_limits(Some("secret-key"), 1, 1, Some("x-tenant-id"));
     let tenant_a = app
         .clone()
         .oneshot(json_rpc_request_with_headers(
@@ -41,7 +41,7 @@ async fn test_post_mcp_rate_limit_uses_custom_key_header() {
 
 #[tokio::test]
 async fn test_post_mcp_rate_limit_ignores_unverified_x_real_ip() {
-    let app = test_app_with_rate_limits(Some("secret-key"), 100, 1, None);
+    let app = test_app_with_rate_limits(Some("secret-key"), 1, 1, None);
 
     let first_ip = app
         .clone()
@@ -78,7 +78,7 @@ async fn test_post_mcp_rate_limit_ignores_unverified_x_real_ip() {
 
 #[tokio::test]
 async fn test_post_mcp_rate_limit_ignores_unverified_forwarding_headers() {
-    let app = test_app_with_rate_limits(Some("secret-key"), 100, 1, None);
+    let app = test_app_with_rate_limits(Some("secret-key"), 1, 1, None);
 
     let xff_first = app
         .clone()
@@ -130,7 +130,7 @@ async fn test_post_mcp_rate_limit_ignores_unverified_forwarding_headers() {
 
 #[tokio::test]
 async fn test_post_mcp_rate_limit_empty_key_disables_header_keying() {
-    let app = test_app_with_rate_limits(Some("secret-key"), 100, 1, Some(""));
+    let app = test_app_with_rate_limits(Some("secret-key"), 1, 1, Some(""));
 
     let tenant_a = app
         .clone()

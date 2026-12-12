@@ -12,10 +12,13 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::{Stream, StreamExt};
 
 use super::request_id::RequestId;
-use super::{authenticate_transport_principal, principal_can_read_workspace, AppState};
+use super::{authenticate_transport_principal, AppState};
+use crate::auth::{Permission, ResourceType, TransportPrincipal};
 use crate::mcp::progress::ProgressNotification;
+use crate::mcp::workspace_guard::DEFAULT_WORKSPACE;
 use crate::observability::{CorrelationId, OperationEvent};
 use crate::realtime::{EventType, RealtimeEvent};
+use crate::types::normalize_workspace;
 
 // ---------------------------------------------------------------------------
 // SSE query parameters
@@ -32,7 +35,8 @@ pub(super) struct EventsQuery {
     pub(super) event_types: Option<String>,
 
     /// Filter events to a specific workspace (matched against `data.workspace`).
-    /// If omitted, events from all workspaces are streamed.
+    /// If omitted, a restricted principal receives events only for its
+    /// workspace; a principal allowed to read all workspaces gets all events.
     pub(super) workspace: Option<String>,
 }
 
@@ -113,6 +117,29 @@ pub(super) fn progress_to_sse(notification: &ProgressNotification) -> Event {
     Event::default().event("progress").data(data)
 }
 
+/// Compute and authorize the same workspace that replay and live delivery use.
+/// `Ok(None)` is reserved for principals allowed to read all workspaces.
+pub(super) fn authorized_workspace_filter(
+    principal: &TransportPrincipal,
+    requested: Option<&str>,
+) -> Result<Option<String>, StatusCode> {
+    if !principal.has_permission(Permission::Read, ResourceType::Memory) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let effective = requested.or_else(|| match principal {
+        TransportPrincipal::AnonymousLoopback(_) => Some(DEFAULT_WORKSPACE),
+        _ => principal.auth_context().namespace.as_deref(),
+    });
+    let workspace = effective
+        .map(normalize_workspace)
+        .transpose()
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    if !principal.allows_workspace(workspace.as_deref()) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(workspace)
+}
+
 /// `GET /v1/events` — resumable Server-Sent Events stream of `RealtimeEvent`s.
 ///
 /// Each event is sent as:
@@ -162,10 +189,20 @@ pub(super) async fn handle_events(
             return Err(reject(StatusCode::UNAUTHORIZED, "unauthorized"));
         }
     };
-    if !principal_can_read_workspace(&principal, query.workspace.as_deref()) {
-        state.metrics.on_events_request(true, false);
-        return Err(reject(StatusCode::FORBIDDEN, "forbidden"));
-    }
+    let workspace_filter = match authorized_workspace_filter(&principal, query.workspace.as_deref())
+    {
+        Ok(workspace) => workspace,
+        Err(status) => {
+            let forbidden = status == StatusCode::FORBIDDEN;
+            state.metrics.on_events_request(forbidden, false);
+            let outcome = if forbidden {
+                "forbidden"
+            } else {
+                "invalid_workspace"
+            };
+            return Err(reject(status, outcome));
+        }
+    };
 
     // If realtime is not enabled, return 503.
     let manager = match state.realtime {
@@ -194,32 +231,15 @@ pub(super) async fn handle_events(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok());
 
-    let event_type_filter = query.parsed_event_types();
-    let workspace_filter = query.workspace.clone();
-
     // Build a filter closure reused for both replay and live events.
-    let apply_filters = {
-        let et_filter = event_type_filter.clone();
-        let ws_filter = workspace_filter.clone();
-        move |event: &RealtimeEvent| -> bool {
-            if let Some(ref types) = et_filter {
-                if !types.contains(&event.event_type) {
-                    return false;
-                }
-            }
-            if let Some(ref ws) = ws_filter {
-                let event_ws = event
-                    .data
-                    .as_ref()
-                    .and_then(|d: &serde_json::Value| d.get("workspace"))
-                    .and_then(|v: &serde_json::Value| v.as_str());
-                match event_ws {
-                    Some(ews) if ews == ws => {}
-                    _ => return false,
-                }
-            }
-            true
-        }
+    let event_type_filter = query.parsed_event_types();
+    let apply_filters = move |event: &RealtimeEvent| -> bool {
+        event_type_filter
+            .as_ref()
+            .is_none_or(|types| types.contains(&event.event_type))
+            && workspace_filter
+                .as_deref()
+                .is_none_or(|workspace| event.workspace() == Some(workspace))
     };
 
     // Subscribe to the live broadcast channel *before* draining the buffer so

@@ -443,13 +443,10 @@ fn resolve_hook_workspace(
     params: &Value,
     principal: Option<&engram::auth::TransportPrincipal>,
 ) -> Option<String> {
+    if !engram::mcp::permission::allows_implicit_memory_write(params, principal) {
+        return None;
+    }
     if let Some(p) = principal {
-        if !p.has_permission(
-            engram::auth::Permission::Write,
-            engram::auth::ResourceType::Memory,
-        ) {
-            return None;
-        }
         if let Some(ns) = p
             .auth_context()
             .namespace
@@ -882,6 +879,7 @@ fn main() -> Result<()> {
     // Start background cleanup thread if enabled
     if args.cleanup_interval_seconds > 0 {
         let cleanup_storage = storage.clone();
+        let cleanup_cache = handler.search_cache.clone();
         let cleanup_hnsw = handler.hnsw_index.clone();
         let cleanup_hnsw_enabled = handler.search_config.hnsw_enabled;
         let interval = std::time::Duration::from_secs(args.cleanup_interval_seconds);
@@ -901,6 +899,7 @@ fn main() -> Result<()> {
                     Ok(deleted) => {
                         if deleted > 0 {
                             tracing::info!("Cleaned up {} expired memories", deleted);
+                            cleanup_cache.clear();
                             if cleanup_hnsw_enabled {
                                 engram::search::hnsw_sync::sync_hnsw_logged(
                                     &cleanup_storage,
