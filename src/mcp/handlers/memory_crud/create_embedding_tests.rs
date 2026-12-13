@@ -567,7 +567,13 @@ fn deferred_exact_skip_does_not_recover_an_old_embedding_for_pending_content() {
         .unwrap();
     assert!(ctx
         .storage
-        .with_transaction(|conn| persist_computed_embedding(conn, id, old_content, &old, "test"))
+        .with_transaction(|conn| persist_computed_embedding(
+            conn,
+            id,
+            old_content,
+            &old,
+            ctx.embedder.model_name()
+        ))
         .unwrap());
     ctx.hnsw_index.write().insert(id, &old);
     let result = memory_update(&peer, json!({"id": id, "content": new_content}));
@@ -589,7 +595,7 @@ fn deferred_exact_skip_does_not_recover_an_old_embedding_for_pending_content() {
             id,
             new_content,
             &updated,
-            "test"
+            peer.embedder.model_name()
         ))
         .unwrap());
     assert_eq!(create(&ctx, new_content, params)["id"], id);
@@ -783,4 +789,33 @@ fn expiry_cleanup_refreshes_hot_search_and_vector_index_after_commit() {
     let mut cold = args;
     cold["skip_cache"] = json!(true);
     assert_eq!(memory_search(&ctx, cold), json!([]));
+}
+
+#[test]
+fn foreign_model_is_not_mirrored_on_deferred_dedup() {
+    for mode in ["skip", "merge"] {
+        let (_dir, _embedder, ctx, peer) = peer_contexts();
+        let content = "same dimension different embedding model";
+        let id = create(&peer, content, json!({}))["id"].as_i64().unwrap();
+        peer.storage
+            .with_connection(|conn| {
+                assert_eq!(
+                    conn.execute(
+                        "UPDATE embeddings SET model='other-model' WHERE memory_id=?1",
+                        [id]
+                    )?,
+                    1
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert!(!ctx.hnsw_index.read().contains(&id));
+        let result = create(
+            &ctx,
+            content,
+            json!({"dedup_mode":mode, "defer_embedding":true}),
+        );
+        assert_eq!(result["id"], id);
+        assert!(!ctx.hnsw_index.read().contains(&id), "mode={mode}");
+    }
 }

@@ -31,7 +31,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use chrono::{SecondsFormat, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
@@ -185,10 +185,10 @@ impl MemoryGardener {
     /// full report is still returned.
     pub fn garden(&self, conn: &Connection, workspace: &str) -> Result<GardenReport> {
         // MCP already runs in a transaction; CLI and direct callers also
-        // need one commit for the effects and their delta. Use a deferred
-        // transaction here so scoring does not take the write lock up front.
+        // need one commit for the effects and their delta. Reserve the writer
+        // before reading so WAL snapshot upgrades cannot bypass the busy handler.
         if !self.config.dry_run && conn.is_autocommit() {
-            let tx = conn.unchecked_transaction()?;
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let report = self.run_garden(&tx, workspace)?;
             tx.commit()?;
             Ok(report)
@@ -388,7 +388,7 @@ impl MemoryGardener {
     /// `report_id` must be a valid id from `garden_log`.
     pub fn garden_undo(&self, conn: &Connection, report_id: i64) -> Result<usize> {
         if conn.is_autocommit() {
-            let tx = conn.unchecked_transaction()?;
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let restored = self.undo_archives(&tx, report_id)?;
             tx.commit()?;
             Ok(restored)
@@ -777,6 +777,55 @@ mod tests {
         )
         .unwrap()
         .id
+    }
+
+    // SQLite calls the busy handler synchronously. Fail fast but distinguish
+    // a normal lock conflict from a deferred snapshot upgrade that skips it.
+    fn check_standalone_garden_contention(undo: bool) {
+        use std::cell::Cell;
+        thread_local! { static BUSY: Cell<bool> = const { Cell::new(false) }; }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("garden.db");
+        let mut conn = Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+        crate::storage::migrations::run_migrations(&conn).unwrap();
+        insert_memory(&conn, "old note", 0.8, "2010-01-01T00:00:00Z", "ws");
+        let gardener = gardener_with(0.0, 0.99, 30);
+        let report_id = undo.then(|| {
+            let report = gardener.garden(&conn, "ws").unwrap();
+            assert_eq!(report.memories_archived, 1);
+            gardener.save_report(&conn, "ws", &report).unwrap()
+        });
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        BUSY.set(false);
+        conn.busy_handler(Some(|_| {
+            BUSY.set(true);
+            false
+        }))
+        .unwrap();
+        let run = || match report_id {
+            Some(id) => gardener.garden_undo(&conn, id),
+            None => gardener.garden(&conn, "ws").map(|r| r.memories_archived),
+        };
+        assert!(run().is_err());
+        assert!(conn.is_autocommit());
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert!(BUSY.get(), "write contention bypassed the busy handler");
+        assert_eq!(run().unwrap(), 1);
+        if undo {
+            assert_eq!(run().unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn standalone_garden_honors_busy_handler() {
+        check_standalone_garden_contention(false);
+    }
+
+    #[test]
+    fn standalone_garden_undo_honors_busy_handler() {
+        check_standalone_garden_contention(true);
     }
 
     #[test]

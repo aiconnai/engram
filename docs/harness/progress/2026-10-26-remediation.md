@@ -938,3 +938,12 @@ offline ADR-06, a precondição por ETag e a espera na parada do worker; os tick
 continuam exclusivos a Push/Pull. Reter a verificação de workspace e o caminho
 versionado no arquivamento. Validar Core, cloud simulada, BPMN e sensores no novo
 HEAD. Pareceres anteriores não aprovam a integração; PR em rascunho.
+
+### 2026-12-12 · revisão da PR #290 sobre 0e2d9e1c
+
+Três regressões reproduzidas antes da correção: garden e garden_undo avulsos
+ignoravam o busy handler sob contenção WAL; a deduplicação diferida aceitava
+vetor de outro modelo. Reservar escrita antes da leitura nas operações mutáveis
+sem transação externa e conferir modelo e dimensão no snapshot de recuperação.
+Documentar Bidirectional em sync, não em sync_tracked. Manter o rascunho;
+validar novamente os gates e obter recibo humano antes da aprovação.

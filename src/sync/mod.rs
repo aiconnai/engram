@@ -52,7 +52,7 @@ use chrono::{DateTime, Utc};
 pub enum SyncDirection {
     Push,
     Pull,
-    /// Reserved for conflict-safe reconciliation; rejected by `SyncWorker::sync`.
+    /// Offline reconciliation via `SyncWorker::sync`; not supported by `SyncWorker::sync_tracked`.
     Bidirectional,
 }
 

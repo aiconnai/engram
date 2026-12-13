@@ -95,7 +95,7 @@ não significa falha de decodificação. `Allow` dispensa ambas as buscas.
 | `Merge` | Mescla sobre a linha atual, mantendo conteúdo e vetor. | Auditoria de atualização; depois do commit invalida cache do workspace e notifica atualização se habilitada. |
 | Inserção | Persiste memória, versão, evento e trabalho de embedding. | Auditoria de criação; depois do commit atualiza vocabulário, trata vetor, invalida cache e notifica criação se habilitada. |
 
-O [caminho de escrita](../../src/mcp/handlers/memory_crud/create.rs#L130) usa
+O [caminho de escrita](../../src/mcp/handlers/memory_crud/create.rs#L134) usa
 `BEGIN IMMEDIATE`. Para o hash, a decisão já ocorre ali. Para o `Merge` semântico,
 [revalida o alvo](../../src/storage/queries/core/dedup.rs#L122), inclusive escopo,
 workspace, vigência, versão, conteúdo, hash e similaridade do vetor atual. Relê tags

@@ -87,6 +87,8 @@ fn recover_dedup_embedding(ctx: &HandlerContext, memory: &Memory) -> bool {
               WHERE id = ? AND content = ? AND workspace = ?
                 AND scope_type = ? AND scope_id IS ?
                 AND has_embedding = 1 AND valid_to IS NULL
+                AND EXISTS (SELECT 1 FROM embeddings e WHERE e.memory_id = memories.id
+                            AND e.model = ? AND e.dimensions = ?)
                 AND (expires_at IS NULL OR expires_at > ?))",
             params![
                 memory.id,
@@ -94,6 +96,8 @@ fn recover_dedup_embedding(ctx: &HandlerContext, memory: &Memory) -> bool {
                 memory.workspace,
                 memory.scope.scope_type(),
                 memory.scope.scope_id(),
+                ctx.embedder.model_name(),
+                ctx.embedder.dimensions(),
                 chrono::Utc::now().to_rfc3339(),
             ],
             |row| row.get(0),
