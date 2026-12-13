@@ -62,6 +62,7 @@ pub(crate) use memory_create::{
 pub use memory_delete::delete_memory;
 pub(crate) use memory_delete::delete_memory_if_active;
 pub use memory_read::{get_memory, get_memory_readonly, load_tags};
+pub(crate) use memory_update::requeue_changed_content;
 pub use memory_update::update_memory;
 pub(crate) use metadata::metadata_value_to_param;
 pub use procedure::{get_episodic_timeline, get_procedural_memories, record_procedure_outcome};
@@ -80,6 +81,16 @@ use memory_read::get_memory_internal;
 /// deletion). Roll back the row and its side effects together, even inside
 /// the caller's transaction. The name is fixed, never derived from input.
 fn with_memory_savepoint<T>(conn: &Connection, write: impl FnOnce() -> Result<T>) -> Result<T> {
+    // An outermost SAVEPOINT starts deferred. Claim the writer before
+    // reading, so contention uses SQLite's busy handler instead of a
+    // snapshot upgrade that cannot wait. Never commit a caller's transaction.
+    if conn.is_autocommit() {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let value = write()?;
+        tx.commit()?;
+        return Ok(value);
+    }
     conn.execute_batch("SAVEPOINT engram_memory_write")?;
     let result = write().and_then(|value| {
         conn.execute_batch("RELEASE engram_memory_write")?;

@@ -947,3 +947,12 @@ vetor de outro modelo. Reservar escrita antes da leitura nas operações mutáve
 sem transação externa e conferir modelo e dimensão no snapshot de recuperação.
 Documentar Bidirectional em sync, não em sync_tracked. Manter o rascunho;
 validar novamente os gates e obter recibo humano antes da aprovação.
+
+### 2026-12-13 · PR #290 · nova rodada após parecer em d4239c88
+
+Cinco testes reproduziram o desvio de hash no delta (mescla, compressão e
+compressão com arquivo), o vetor HNSW obsoleto e a promoção de snapshot WAL.
+Publicar uma só versão por ID, com histórico e nova fila de embedding;
+invalidar o índice somente após commit. Preservar o savepoint aninhado e
+reservar a escrita no modo avulso. Revalidar o diff completo contra main;
+o parecer anterior e seu template não autorizam o novo candidato.

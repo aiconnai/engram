@@ -207,17 +207,27 @@ pub fn memory_garden(ctx: &HandlerContext, params: Value) -> Value {
 
     match garden_result {
         Ok(report) => {
-            let deleted_ids: Vec<_> = report
-                .actions
-                .iter()
-                .filter_map(|action| match action {
-                    GardenAction::Prune { memory_id, .. } => Some(*memory_id),
-                    GardenAction::Merge { source_ids, .. } => source_ids.get(1).copied(),
-                    _ => None,
-                })
-                .collect();
-            if !deleted_ids.is_empty() {
-                super::memory_crud::drop_from_vector_index(ctx, &deleted_ids);
+            let mut stale_ids = Vec::new();
+            let mut deleted = false;
+            for action in &report.actions {
+                match action {
+                    GardenAction::Prune { memory_id, .. } => {
+                        stale_ids.push(*memory_id);
+                        deleted = true;
+                    }
+                    GardenAction::Merge { source_ids, .. } => {
+                        // The survivor's old vector is stale too.
+                        stale_ids.extend_from_slice(source_ids);
+                        deleted = true;
+                    }
+                    GardenAction::Compress { memory_id } => stale_ids.push(*memory_id),
+                    _ => {}
+                }
+            }
+            if !stale_ids.is_empty() {
+                super::memory_crud::drop_from_vector_index(ctx, &stale_ids);
+            }
+            if deleted {
                 // ON DELETE SET NULL also changes summaries outside the garden's
                 // workspace. The action list only names the deleted sources.
                 ctx.search_cache.clear();

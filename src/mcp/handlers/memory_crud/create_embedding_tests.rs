@@ -819,3 +819,45 @@ fn foreign_model_is_not_mirrored_on_deferred_dedup() {
         assert!(!ctx.hnsw_index.read().contains(&id), "mode={mode}");
     }
 }
+
+#[test]
+fn garden_evicts_merged_and_compressed_vectors_after_commit() {
+    use crate::mcp::handlers::autonomous::{memory_garden, memory_garden_preview};
+    let ctx = make_ctx(Arc::new(SwitchableEmbedder::new()));
+    let ids = [
+        "summer afternoon garden celery tomato",
+        "summer afternoon garden celery potato",
+        &"long content ".repeat(400),
+    ]
+    .map(|text| {
+        create(&ctx, text, json!({"importance":0.9}))["id"]
+            .as_i64()
+            .unwrap()
+    });
+    let preview = memory_garden_preview(&ctx, json!({}));
+    assert!(preview.get("error").is_none(), "{preview}");
+    // A failed event write rolls back the entire pass. Neither the survivor
+    // nor the deleted source may be evicted before that commit succeeds.
+    ctx.storage
+        .with_connection(|conn| {
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER refuse_garden BEFORE INSERT ON memory_events
+            WHEN json_extract(NEW.data, '$.action') = 'garden_delete'
+            BEGIN SELECT RAISE(ABORT, 'rollback garden'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(memory_garden(&ctx, json!({})).get("error").is_some());
+    ctx.storage
+        .with_connection(|conn| {
+            conn.execute_batch("DROP TRIGGER refuse_garden")?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(ids.iter().all(|id| ctx.hnsw_index.read().contains(id)));
+    let report = memory_garden(&ctx, json!({}));
+    assert_eq!(report["memories_merged"], 1, "{report}");
+    assert_eq!(report["memories_compressed"], 1, "{report}");
+    assert!(ids.iter().all(|id| !ctx.hnsw_index.read().contains(id)));
+}

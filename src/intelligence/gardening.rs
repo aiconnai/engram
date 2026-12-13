@@ -36,8 +36,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 use crate::storage::queries::{
-    advance_sync_head, archive_memory_for_garden, record_event, record_garden_tombstone,
-    update_memory, update_memory_lifecycle_state, MemoryEventType,
+    advance_sync_head, apply_garden_change, record_event, record_garden_tombstone, update_memory,
+    update_memory_lifecycle_state, MemoryEventType,
 };
 use crate::types::{LifecycleState, MemoryType, UpdateMemoryInput};
 
@@ -275,11 +275,7 @@ impl MemoryGardener {
                     });
 
                     if !self.config.dry_run {
-                        // Update the first memory with combined content
-                        conn.execute(
-                            "UPDATE memories SET content = ?1, updated_at = ?2 WHERE id = ?3",
-                            params![combined, now_str, remaining[i].id],
-                        )?;
+                        apply_garden_change(conn, remaining[i].id, Some(&combined), None)?;
                         // Delete the second memory
                         hard_delete_with_dependent_summaries(
                             conn,
@@ -320,26 +316,30 @@ impl MemoryGardener {
         }
 
         // ------------------------------------------------------------------
-        // 5. Compress — truncate very long memories (> 4096 chars)
+        // 5. Compress — truncate very long memories (> 4096 bytes)
         // ------------------------------------------------------------------
         const MAX_CONTENT: usize = 4096;
+        const SUFFIX: &str = " [compressed]";
         for m in &memories {
             if pruned_ids.contains(&m.id) || merged_ids.contains(&m.id) {
                 continue;
             }
-            if m.content.len() > MAX_CONTENT {
+            // UTF-8 truncation can leave the prefix a few bytes short of
+            // the limit. Never slice into our marker on a subsequent run.
+            let text = m.content.strip_suffix(SUFFIX).unwrap_or(&m.content);
+            if text.len() > MAX_CONTENT {
                 let truncated = format!(
-                    "{} [compressed]",
-                    crate::text_util::truncate_bytes(&m.content, MAX_CONTENT)
+                    "{}{SUFFIX}",
+                    crate::text_util::truncate_bytes(text, MAX_CONTENT)
                 );
                 let freed = m.content.len().saturating_sub(truncated.len());
                 tokens_freed += freed;
                 actions.push(GardenAction::Compress { memory_id: m.id });
                 if !self.config.dry_run {
-                    conn.execute(
-                        "UPDATE memories SET content = ?1, updated_at = ?2 WHERE id = ?3",
-                        params![truncated, now_str, m.id],
-                    )?;
+                    let archive = archived_ids
+                        .contains(&m.id)
+                        .then_some(report_created_at.as_str());
+                    apply_garden_change(conn, m.id, Some(&truncated), archive)?;
                 }
                 compressed_ids.insert(m.id);
             }
@@ -349,7 +349,9 @@ impl MemoryGardener {
             // The canonical transition versions the final row, including any
             // compression or dependent-summary change from this run.
             for id in &archived_ids {
-                archive_memory_for_garden(conn, *id, &report_created_at)?;
+                if !compressed_ids.contains(id) {
+                    apply_garden_change(conn, *id, None, Some(&report_created_at))?;
+                }
             }
             publish_garden_delta(conn, &actions, changed_summaries, &archived_ids)?;
         }
@@ -512,11 +514,14 @@ fn publish_garden_delta(
             }
             GardenAction::Merge { source_ids, .. } => {
                 if let [survivor, deleted] = source_ids.as_slice() {
-                    updated.insert(*survivor);
+                    updated.remove(survivor); // Already versioned, even if also a summary.
                     removed.insert(*deleted);
                 }
             }
-            GardenAction::Compress { memory_id } | GardenAction::Retag { memory_id, .. } => {
+            GardenAction::Compress { memory_id } => {
+                updated.remove(memory_id);
+            }
+            GardenAction::Retag { memory_id, .. } => {
                 updated.insert(*memory_id);
             }
             GardenAction::Archive { .. } => {} // Already published by the canonical transition.
@@ -828,6 +833,48 @@ mod tests {
         check_standalone_garden_contention(true);
     }
 
+    fn seed_vector(conn: &Connection, id: i64, content: &str) {
+        assert!(crate::embedding::persist_computed_embedding(
+            conn,
+            id,
+            content,
+            &[1.0, 0.0],
+            "garden-test"
+        )
+        .unwrap());
+    }
+
+    fn assert_rewritten(conn: &Connection, row: &crate::types::Memory) {
+        use crate::storage::queries::{compute_dedup_hash, get_memory_versions};
+        assert_eq!(row.content_hash, Some(compute_dedup_hash(&row.content)));
+        assert_eq!(row.version, 2);
+        let history = get_memory_versions(conn, row.id).unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].content, row.content);
+        assert_ne!(history[1].content, row.content);
+        assert!(!row.has_embedding);
+        let pending: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM embedding_queue WHERE memory_id=? AND status='pending')",
+            [row.id], |r| r.get(0)).unwrap();
+        assert!(pending);
+    }
+
+    #[test]
+    fn garden_compression_versions_content_only_once() {
+        use crate::storage::queries::get_sync_delta;
+        let conn = setup_conn();
+        let text = "🌿".repeat(1023) + "abc🌿more garden text";
+        let id = create_sync_fixture(&conn, &text, 0.9);
+        seed_vector(&conn, id, &text);
+        let gardener = MemoryGardener::with_defaults();
+        gardener.garden(&conn, "default").unwrap();
+        let delta = get_sync_delta(&conn, 1).unwrap();
+        assert_eq!((delta.to_version, delta.updated.len()), (2, 1));
+        assert_rewritten(&conn, &delta.updated[0]);
+        gardener.garden(&conn, "default").unwrap();
+        assert_eq!(get_sync_delta(&conn, 2).unwrap().to_version, 2);
+    }
+
     #[test]
     fn garden_archive_and_undo_keep_decision_and_publish_one_transition_each() {
         use crate::storage::queries::get_sync_delta;
@@ -849,6 +896,7 @@ mod tests {
             [id],
         ).unwrap();
 
+        seed_vector(&conn, id, &"old garden decision ".repeat(300));
         let gardener = gardener_with(0.0, 0.99, 30);
         let report = gardener.garden(&conn, "default").unwrap();
         assert_eq!(
@@ -864,6 +912,7 @@ mod tests {
             LifecycleState::Archived
         );
         assert!(archived.updated[0].content.ends_with("[compressed]"));
+        assert_rewritten(&conn, &archived.updated[0]);
 
         let report_id = gardener.save_report(&conn, "default", &report).unwrap();
         assert_eq!(gardener.garden_undo(&conn, report_id).unwrap(), 1);
@@ -1028,6 +1077,7 @@ mod tests {
         let conn = setup_conn();
         let pruned = create_sync_fixture(&conn, "very low unrelated garden importance", 0.0);
         let survivor = create_sync_fixture(&conn, "summer afternoon garden celery tomato", 0.9);
+        seed_vector(&conn, survivor, "summer afternoon garden celery tomato");
         let merged = create_sync_fixture(&conn, "summer afternoon garden celery potato", 0.9);
         let already_deleted =
             create_sync_fixture(&conn, "existing tombstone remains readable", 0.0);
@@ -1048,6 +1098,7 @@ mod tests {
             assert_eq!(delta.updated.len(), 1);
             assert_eq!(delta.updated[0].id, survivor);
             assert!(delta.updated[0].content.contains("potato"));
+            assert_rewritten(&conn, &delta.updated[0]);
         }
         let physical: i64 = conn
             .query_row(

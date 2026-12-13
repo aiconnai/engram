@@ -30,56 +30,89 @@ pub fn update_memory_lifecycle_state(
     id: i64,
     lifecycle_state: LifecycleState,
 ) -> Result<Memory> {
-    update_lifecycle_state(conn, id, lifecycle_state, None)
+    write_transition(conn, id, Some(lifecycle_state), None, None)
 }
 
-pub(crate) fn archive_memory_for_garden(
+/// A garden pass may compress and archive the same row. Both effects
+/// must share a version, history entry and sync event, even for expired rows.
+pub(crate) fn apply_garden_change(
     conn: &Connection,
     id: i64,
-    report_created_at: &str,
-) -> Result<Memory> {
-    update_lifecycle_state(conn, id, LifecycleState::Archived, Some(report_created_at))
+    content: Option<&str>,
+    report_created_at: Option<&str>,
+) -> Result<()> {
+    let state = report_created_at.map(|_| LifecycleState::Archived);
+    write_transition(conn, id, state, content, report_created_at)?;
+    Ok(())
 }
 
-fn update_lifecycle_state(
+fn write_transition(
     conn: &Connection,
     id: i64,
-    lifecycle_state: LifecycleState,
+    lifecycle_state: Option<LifecycleState>,
+    content: Option<&str>,
     garden_report_created_at: Option<&str>,
 ) -> Result<Memory> {
     let current = get_current_memory_including_expired(conn, id)?;
     let now = chrono::Utc::now().to_rfc3339();
-    let lifecycle_state_value = lifecycle_state.to_string();
+    let lifecycle_state_value = lifecycle_state.map(|state| state.to_string());
 
-    let updated = conn.execute(
-        "UPDATE memories
-         SET lifecycle_state = ?1,
-             updated_at = ?2,
-             version = version + 1
-         WHERE id = ?3
-           AND valid_to IS NULL",
-        params![&lifecycle_state_value, &now, id],
-    )?;
+    let updated = if let Some(text) = content {
+        conn.execute(
+            "UPDATE memories SET content = ?1, content_hash = ?2,
+                    lifecycle_state = COALESCE(?3, lifecycle_state),
+                    updated_at = ?4, version = version + 1
+             WHERE id = ?5 AND valid_to IS NULL",
+            params![
+                text,
+                super::compute_dedup_hash(text),
+                &lifecycle_state_value,
+                &now,
+                id
+            ],
+        )?
+    } else {
+        conn.execute(
+            "UPDATE memories SET lifecycle_state = ?1, updated_at = ?2, version = version + 1
+             WHERE id = ?3 AND valid_to IS NULL",
+            params![&lifecycle_state_value, &now, id],
+        )?
+    };
 
     if updated == 0 {
         return Err(EngramError::NotFound(id));
     }
 
+    if content.is_some() {
+        super::requeue_changed_content(conn, id, &now)?;
+    }
     let tags_json = serde_json::to_string(&current.tags)?;
     let metadata_json = serde_json::to_string(&current.metadata)?;
     conn.execute(
         "INSERT INTO memory_versions (memory_id, version, content, tags, metadata, created_at)
          VALUES (?, (SELECT version FROM memories WHERE id = ?), ?, ?, ?, ?)",
-        params![id, id, &current.content, tags_json, metadata_json, &now],
+        params![
+            id,
+            id,
+            content.unwrap_or(&current.content),
+            tags_json,
+            metadata_json,
+            &now
+        ],
     )?;
 
-    let mut event = serde_json::json!({
-        "changed_fields": ["lifecycle_state"],
-        "lifecycle_state": {
-            "from": current.lifecycle_state.to_string(),
-            "to": lifecycle_state_value,
-        },
-    });
+    let mut fields = Vec::new();
+    let mut event = serde_json::json!({});
+    if content.is_some() {
+        fields.push("content");
+    }
+    if let Some(state) = lifecycle_state_value {
+        fields.push("lifecycle_state");
+        event["lifecycle_state"] = serde_json::json!({
+            "from": current.lifecycle_state.to_string(), "to": state,
+        });
+    }
+    event["changed_fields"] = serde_json::json!(fields);
     if let Some(report_created_at) = garden_report_created_at {
         event["garden_archive"] = serde_json::json!({
             "report_created_at": report_created_at,
