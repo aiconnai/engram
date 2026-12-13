@@ -71,7 +71,7 @@ fn embed_after_commit(ctx: &HandlerContext, memory: &Memory) {
     }
 }
 
-/// Return whether the local search cache needs invalidation after deferred dedup.
+/// Evict obsolete hits and report whether workspace-wide invalidation is needed.
 /// A different SQLite open may have already embedded the memory, or replaced
 /// its vector, without updating this graph. Never queue or compute an embedding.
 fn recover_dedup_embedding(ctx: &HandlerContext, memory: &Memory) -> bool {
@@ -106,17 +106,21 @@ fn recover_dedup_embedding(ctx: &HandlerContext, memory: &Memory) -> bool {
             ],
             |row| row.get(0),
         )?;
+        if !live {
+            snapshot.commit()?;
+            // A peer may have rewritten the content or changed vector spaces.
+            // Discard hits for this ID even without a graph delta. Preserve
+            // cached misses while a deferred job is still pending.
+            ctx.search_cache.invalidate_for_memory(memory.id);
+            return Ok(false);
+        }
         // A peer can complete the job without notifying our linear search
         // cache. No graph delta exists to signal that a cached miss is stale.
         if !ctx.search_config.hnsw_enabled {
             snapshot.commit()?;
-            return Ok(live);
+            return Ok(true);
         }
-        let embedding = if live {
-            get_embedding(&snapshot, memory.id)?
-        } else {
-            None
-        };
+        let embedding = get_embedding(&snapshot, memory.id)?;
         snapshot.commit()?;
         // Keep the connection lock through publication so a writer using the
         // same Storage cannot invalidate the row between read and mirror.
@@ -134,7 +138,8 @@ fn recover_dedup_embedding(ctx: &HandlerContext, memory: &Memory) -> bool {
                 error = %crate::observability::redact::redacted(&e),
                 "Could not recover persisted embedding for the local vector index"
             );
-            false
+            // An unavailable snapshot cannot establish cache freshness.
+            true
         }
     }
 }

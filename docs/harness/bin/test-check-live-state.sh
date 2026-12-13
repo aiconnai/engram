@@ -187,6 +187,11 @@ update_fixture_commit "$FIXTURE_SNAPSHOT"
 PARENT_OUTPUT="$(run_expect_success "parent HEAD fixture passes" run_fixture_strict)"
 assert_contains "$PARENT_OUTPUT" "PASS live state matches current repository facts" "parent fixture simulates post-commit pass"
 
+# A closeout commit records its first parent using the repository abbreviation.
+update_fixture_commit "$(git -C "$FIXTURE_REPO" rev-parse --short HEAD^)"
+SHORT_PARENT_OUTPUT="$(run_expect_success "abbreviated first parent passes" run_fixture_strict)"
+assert_contains "$SHORT_PARENT_OUTPUT" "PASS live state matches current repository facts" "abbreviated parent closes the task"
+
 update_fixture_commit "1aa14e5"
 STALE_OUTPUT="$(run_expect_failure "stale HEAD fixture fails" run_fixture_strict)"
 assert_contains "$STALE_OUTPUT" "stale Last commit: found 1aa14e5" "stale fixture names stale SHA"

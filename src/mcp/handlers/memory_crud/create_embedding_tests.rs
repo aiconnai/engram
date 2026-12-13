@@ -1002,3 +1002,61 @@ fn peer_completion_invalidates_linear_miss_on_deferred_skip() {
     assert_eq!(fresh[0]["memory"]["id"], id);
     assert_eq!(hot, fresh);
 }
+
+#[test]
+fn deferred_skip_evicts_positive_cache_after_peer_invalidates_vector() {
+    use crate::mcp::handlers::search::memory_search;
+    for enabled in [true, false] {
+        for rewrite in [false, true] {
+            let (_dir, embedder, mut ctx, peer) = peer_contexts();
+            ctx.search_config.hnsw_enabled = enabled;
+            let text = "old peer cached semantic result";
+            let id = create(&ctx, text, json!({}))["id"].as_i64().unwrap();
+            let args =
+                json!({"query":text,"workspace":"default","strategy":"semantic","rerank":false});
+            let before = memory_search(&ctx, args.clone());
+            assert_eq!(before[0]["memory"]["id"], id, "{before}");
+            let hits = ctx.search_cache.stats().exact_hits;
+            assert_eq!(memory_search(&ctx, args.clone()), before);
+            assert_eq!(ctx.search_cache.stats().exact_hits, hits + 1);
+            let current = if rewrite {
+                let new = "peer rewrite awaiting fresh embedding";
+                assert_eq!(
+                    memory_update(&peer, json!({"id":id,"content":new}))["id"],
+                    id
+                );
+                new
+            } else {
+                peer.storage
+                    .with_connection(|conn| {
+                        assert_eq!(
+                            conn.execute(
+                                "UPDATE embeddings SET model='peer-model' WHERE memory_id=?",
+                                [id]
+                            )?,
+                            1
+                        );
+                        Ok(())
+                    })
+                    .unwrap();
+                text
+            };
+            let calls = embedder.calls.load(Ordering::SeqCst);
+            assert_eq!(
+                create(
+                    &ctx,
+                    current,
+                    json!({"dedup_mode":"skip","defer_embedding":true})
+                )["id"],
+                id
+            );
+            assert_eq!(embedder.calls.load(Ordering::SeqCst), calls);
+            let hot = memory_search(&ctx, args.clone());
+            let mut cold = args;
+            cold["skip_cache"] = json!(true);
+            let fresh = memory_search(&ctx, cold);
+            assert_eq!(fresh, json!([]));
+            assert_eq!(hot, fresh, "enabled={enabled} rewrite={rewrite}");
+        }
+    }
+}
