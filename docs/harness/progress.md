@@ -6,10 +6,10 @@
 | Active sprint | `Remediação pós-levantamento 2026-10-26` |
 | Active task | `remediation-2026-10-26` |
 | Active plan | `docs/harness/progress/2026-10-26-remediation.md` |
-| Last review | `2026-11-25 — parecer independente Sonnet PASS sobre 2e84a594..646636f6, com dois achados médios e um baixo. Receipt humano pendente. docs/harness/reviews/2026-11-25-remediation-2026-10-26-post.md` |
+| Last review | `2026-12-08 — post-review independente serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650) + watcher_integration FSEvents predicate hardening (subagente read-only com inputs obrigatórios de CODE_REVIEW_POLICY.md, REVIEW_VERDICT PASS): docs/harness/reviews/2026-12-08-remediation-2026-10-26-post.md (cobre b5c66d83..25a47a62 na branch fix/serde-json-rustsec-2026-0649-0650). Parecer técnico independente, NÃO substitui receipts humanos H1 pendentes.` |
 | Last sensors | `docs/harness/.sensors-last (verified by sensors.sh verify-current)` |
-| Last commit | `9794a835` |
-| Last live-state check | `2026-12-12 — lote 6/6 sobre 9794a835. Após o full, executar check-live-state.sh --progress docs/harness/progress.md. Revisão do candidato e recibo de operador pendentes.` |
+| Last commit | `51abf796` |
+| Last live-state check | `2026-12-12 — PR #290 sobre f37722d9. Após sensores completos: check-live-state.sh --progress docs/harness/progress.md. Revisão e recibo do candidato integrado pendentes.` |
 
 > Resumo vivo, **≤150 linhas** (task H6). Orçamentos, medição e regras de retenção:
 > [`context-budget.md`](./context-budget.md). O texto anterior deste arquivo foi movido
@@ -23,20 +23,16 @@
   pipeline, claims públicos). [SPEC](./SPEC.md); [plano](./plans/2026-10-26-remediation-plan.md);
   log ativo [`progress/2026-10-26-remediation.md`](./progress/2026-10-26-remediation.md).
 - **Handoff (2026-10-27), ler antes de agir**: [`progress/2026-10-27-remediation-handoff.md`](./progress/2026-10-27-remediation-handoff.md).
-- **Autorização atual** (owner, chat, 2026-10-30): após resolução local completa ([plano consolidado](./plans/2026-10-27-repository-execution-plan.md),
-  [canvas](./canvas/2026-10-29-resolve-all.md)), provisionar `ron@ldinho.com.br` em `docs/releases/allowed-signers` (`82f79bed`),
-  executar `git push` de `fix/resolve-all-2026-10-29` e abrir PR contra `main` (merges #244–#262 encerraram em 2026-10-27T09:35Z).
-- **Limites**: merge deste PR, tag/GitHub Release (`v0.24.0`), publicação em registries, remoção de branches/worktrees
-  e settings do GitHub **não** estão autorizados (aguardam CI remoto e decisão do owner); sem dados reais,
-  chamadas pagas ou produção. [Negativo do harness](./WHAT_WE_DONT_DO.md); [escopo canônico](./SPEC.md).
-- **Última evidência**: [Provisionamento e PR (2026-10-30)](./progress/2026-10-26-remediation.md#provisionamento-de-signer-ssh-e-abertura-de-pr-2026-10-30):
-  42/42 mutantes em `text_util.rs` (0 timeouts), verify-tag SSH fail-closed + signer `82f79bed` (14/14), defaults RFC 0004,
-  merge-gate fail-closed, fixes S1 + unidades 1–5 e CI/SDKs locais verdes. Receipts humanos pendentes.
+- **Autorização atual** (owner, chat, 2026-12-08 `1`): sobre `main` `b5c66d83` (`#288`), atualizar `serde_json` `1.0.149` → `1.0.157` em `Cargo.lock` e `fuzz/Cargo.lock` (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, zero novas exceções), validar `sensors.sh` + review independente, abrir/mesclar o PR na `main` com CI verde e disparar dry-runs `release.yml` (`v0.24.1`, `dry_run=true`) + `sdk-release.yml` (`channel=all`, `dry_run=true`).
+- **Limites**: merge do PR em `main` exige todos os checks obrigatórios verdes no `HEAD` exato (nunca `--admin`); sem push de novas tags, criação de GitHub Release ou publicação externa em `crates.io`, `PyPI`, `npm` e `Homebrew` sem aprovação humana separada; receipts humanos `H1` permanecem pendentes (nunca fabricados); sem remoção de branches/worktrees, dados reais ou inferência paga. [Negativo do harness](./WHAT_WE_DONT_DO.md); [Gates](./GATES.md); [SPEC](./SPEC.md).
+- **Última evidência**: `#287` (`7ca53b8b`) + `#288` (`b5c66d83`) mesclados em `main` + [`serde_json 1.0.157` supply-chain remediation](./progress/2026-10-26-remediation.md#serde_json-10157-supply-chain-remediation-rustsec-2026-0649-rustsec-2026-0650-2026-12-08) (`25a47a62`, [post-review PASS](./reviews/2026-12-08-remediation-2026-10-26-post.md)).
 - **Como retomar**: `bash docs/harness/bin/bootstrap.sh` → leitura obrigatória na ordem de
   `AGENTS.md`/`CLAUDE.md` (inalterada) → este arquivo → active plan →
   `bash docs/harness/bin/doctor.sh`. Seção histórica inteira, sem cortar parágrafo:
   `python3 docs/harness/bin/measure-context.py --section docs/harness/progress-history.md#<âncora>`.
 
+- **Merges #266–#276 em `main` (`37ef480a`, 2026-11-10)**: helper de assinatura (`#266`), `rusqlite` `0.41.1` (`#267`, [log](./progress/2026-10-26-remediation.md#rustsec-2026-0459-rusqlite-update--2026-11-10)), keyless HTTP/read-only A-1..A-4 (`#268`, [log](./progress/2026-10-26-remediation.md#keyless-http-and-read-only-authorization--2026-11-10)), B-1/B-2 honestos (`#270`, [log](./progress/2026-10-26-remediation.md#honest-consolidation-and-embedding-migrate--2026-11-10)), Vitest 5 (`#274`), `SECURITY.md`/`CLAUDE.md` (`#275`) e `CHANGELOG.md` (`#276`) mesclados com CI e release dry-run PASS; receipts `H1` pendentes.
+- **Release closeout anterior (`7ca7a9b8`, 2026-11-07)**: CI 42371841522, Standing 42366783284 e manual Nightly 41966511833 completo PASS ([auditoria](audits/2026-11-07-release-closeout.md); [cloud](plans/2026-11-04-cloud-download-cancellation.md)).
 ## Sprint atual — frentes (estado ao abrir; o integrador atualiza)
 
 Pilha #244–#262 mesclada no main `2e84a594` em 2026-10-27. Follow-up Nightly/release local preparado;

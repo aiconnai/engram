@@ -43,7 +43,17 @@ fn main() -> Result<()> {
         return model::handle_model_action(action);
     }
 
-    let storage = open_storage(&cli.db_path)?;
+    let expanded_db_path = shellexpand::tilde(&cli.db_path).into_owned();
+    let _storage_lock = if command_requires_exclusive_storage_lock(&cli.command) {
+        Some(engram::storage::StorageLock::acquire(
+            &expanded_db_path,
+            "engram-cli",
+        )?)
+    } else {
+        None
+    };
+
+    let storage = open_storage(&expanded_db_path)?;
 
     match cli.command {
         Commands::Create {
@@ -139,4 +149,112 @@ fn open_storage(db_path: &str) -> Result<Storage> {
     };
 
     Storage::open(config)
+}
+
+fn command_requires_exclusive_storage_lock(command: &Commands) -> bool {
+    match command {
+        Commands::Maintenance { action } => match action {
+            maintenance::MaintenanceAction::Status { .. } => false,
+            maintenance::MaintenanceAction::Compact { apply, .. } => *apply,
+            maintenance::MaintenanceAction::Rebuild { apply, .. } => *apply,
+            maintenance::MaintenanceAction::QueueHygiene { apply, dry_run, .. } => {
+                *apply && !*dry_run
+            }
+        },
+        Commands::Import { action } => match action {
+            portability::ImportAction::Markdown {
+                confirm, dry_run, ..
+            } => !portability::resolve_effective_dry_run(*confirm, *dry_run),
+        },
+        #[cfg(feature = "snapshot")]
+        Commands::Snapshot { action } => match action {
+            snapshot::SnapshotAction::Load { strategy, .. } => matches!(
+                strategy.trim().parse::<engram::snapshot::LoadStrategy>(),
+                Ok(parsed) if parsed != engram::snapshot::LoadStrategy::DryRun
+            ),
+            snapshot::SnapshotAction::Create { .. } | snapshot::SnapshotAction::Inspect { .. } => {
+                false
+            }
+        },
+        Commands::Mine { watch, .. } => *watch,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod lock_policy_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn cli_exclusive_lock_policy_distinguishes_mutating_and_readonly_commands() {
+        for readonly_argv in [
+            vec!["engram", "maintenance", "status", "--json"],
+            vec!["engram", "maintenance", "compact"],
+            vec!["engram", "maintenance", "rebuild"],
+            vec![
+                "engram",
+                "maintenance",
+                "queue-hygiene",
+                "--apply",
+                "--dry-run",
+            ],
+            vec!["engram", "import", "markdown"],
+            vec!["engram", "mine", "./docs"],
+        ] {
+            let parsed = Cli::try_parse_from(&readonly_argv).expect("parse readonly argv");
+            assert!(
+                !command_requires_exclusive_storage_lock(&parsed.command),
+                "readonly command {readonly_argv:?} must not acquire StorageLock"
+            );
+        }
+
+        for mutating_argv in [
+            vec!["engram", "maintenance", "compact", "--apply"],
+            vec!["engram", "maintenance", "rebuild", "--apply"],
+            vec!["engram", "maintenance", "queue-hygiene", "--apply"],
+            vec!["engram", "import", "markdown", "--confirm"],
+            vec!["engram", "mine", "./docs", "--watch"],
+        ] {
+            let parsed = Cli::try_parse_from(&mutating_argv).expect("parse mutating argv");
+            assert!(
+                command_requires_exclusive_storage_lock(&parsed.command),
+                "mutating/watch command {mutating_argv:?} must acquire StorageLock"
+            );
+        }
+
+        #[cfg(feature = "snapshot")]
+        {
+            for dry_strategy in ["dry_run", "dryrun", "dry-run", "DRYRUN", "invalid_strategy"] {
+                let parsed = Cli::try_parse_from([
+                    "engram",
+                    "snapshot",
+                    "load",
+                    "snap.egm",
+                    "--strategy",
+                    dry_strategy,
+                ])
+                .expect("parse snapshot load");
+                assert!(
+                    !command_requires_exclusive_storage_lock(&parsed.command),
+                    "snapshot strategy '{dry_strategy}' must not acquire StorageLock before validation"
+                );
+            }
+            for write_strategy in ["merge", "replace", "isolate"] {
+                let parsed = Cli::try_parse_from([
+                    "engram",
+                    "snapshot",
+                    "load",
+                    "snap.egm",
+                    "--strategy",
+                    write_strategy,
+                ])
+                .expect("parse snapshot load write");
+                assert!(
+                    command_requires_exclusive_storage_lock(&parsed.command),
+                    "snapshot write strategy '{write_strategy}' must acquire StorageLock"
+                );
+            }
+        }
+    }
 }

@@ -1,16 +1,16 @@
 <?xml version='1.0' encoding='utf-8'?>
 <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Defs_P06" targetNamespace="https://aiconnai.com/engram/bpmn/P06" exporter="Engram | BPMN 2.0.2">
   <bpmn:process id="P06" name="P06 | ATUAL • Nuvem e transferência" isExecutable="false">
-    <bpmn:documentation>AS-IS • SyncWorker::sync retorna o aceite da fila ou erro. sync_tracked devolve um ticket opcional para o chamador acompanhar a operação. O worker informa transferência e registro local separadamente. Canal fechado sem resultado significa desfecho desconhecido; reconciliar antes de repetir. O canal é temporário. Para pedidos rastreados, tentar persistir a observação terminal por UUID na base local. Ausência não comprova falha. O backend S3 usa configuração do SDK; criptografia do conteúdo depende da configuração e da chave. A segunda entrada é o consumo assíncrono da fila. Pull protege a base viva. O push da base ativa usa snapshot. Erros ao gravar status geram aviso. Pedido explícito não tem retry automático. Evidência por elemento em ../rastreabilidade.md.</bpmn:documentation>
+    <bpmn:documentation>AS-IS • SyncWorker::sync retorna o aceite da fila ou erro. sync aceita Bidirectional offline com validação remota e escrita condicional. Apenas para Push e Pull, sync_tracked devolve um ticket para o chamador acompanhar a operação. O worker informa transferência e registro local separadamente. Canal fechado sem resultado significa desfecho desconhecido; reconciliar antes de repetir. O canal é temporário. Para pedidos rastreados, tentar persistir a observação terminal por UUID na base local. Ausência não comprova falha. O backend S3 usa configuração do SDK; criptografia do conteúdo depende da configuração e da chave. A segunda entrada é o consumo assíncrono da fila. Pull protege a base viva. O push da base ativa usa snapshot. Erros ao gravar status geram aviso. Pedido explícito não tem retry automático. Evidência por elemento em ../rastreabilidade.md.</bpmn:documentation>
     <bpmn:startEvent id="P06_start">
       <bpmn:outgoing>P06_f0</bpmn:outgoing>
     </bpmn:startEvent>
-    <bpmn:exclusiveGateway id="P06_dir" name="Push ou pull?" gatewayDirection="Diverging" default="P06_f1">
+    <bpmn:exclusiveGateway id="P06_dir" name="Direção aceita pela API?" gatewayDirection="Diverging" default="P06_f1">
       <bpmn:incoming>P06_f0</bpmn:incoming>
       <bpmn:outgoing>P06_f1</bpmn:outgoing>
       <bpmn:outgoing>P06_f3</bpmn:outgoing>
     </bpmn:exclusiveGateway>
-    <bpmn:task id="P06_dir_act" name="Recusar Bidirectional mesmo com force">
+    <bpmn:task id="P06_dir_act" name="Recusar ticket bidirecional">
       <bpmn:incoming>P06_f1</bpmn:incoming>
       <bpmn:outgoing>P06_f2</bpmn:outgoing>
     </bpmn:task>
@@ -38,7 +38,7 @@
       <bpmn:incoming>P06_f6</bpmn:incoming>
       <bpmn:outgoing>P06_f7</bpmn:outgoing>
     </bpmn:task>
-    <bpmn:task id="P06_transfer" name="Push: enviar cópia segura; pull: validar destino e baixar">
+    <bpmn:task id="P06_transfer" name="Enviar, baixar ou reconciliar snapshots offline">
       <bpmn:incoming>P06_f7</bpmn:incoming>
       <bpmn:outgoing>P06_f8</bpmn:outgoing>
     </bpmn:task>

@@ -792,9 +792,8 @@ Returns sync state: last sync time, pending changes, conflict count.
 
 Sync happens automatically on a debounced schedule. The sync layer:
 - Detects local changes since last sync
-- Uploads to S3/R2 with optional AES-256 encryption
-- Handles conflict resolution (3-way merge)
-- Supports bidirectional sync
+- Uploads consistent SQLite snapshots to S3/R2 with optional AES-256 encryption and conditional `ETag` (`If-None-Match` / `If-Match`) checks
+- Supports offline baseline-verified `SyncDirection::Bidirectional` snapshot convergence (refusing live databases, pulling when only remote advanced, pushing when only local advanced, and failing closed on divergence unless `force=true`)
 
 ### Media Asset Sync (Multimodal + Cloud)
 

@@ -29,7 +29,7 @@ pub(crate) fn http_client() -> reqwest::Client {
 }
 
 pub(crate) fn http_client_with(connect: Duration, total: Duration) -> reqwest::Client {
-    reqwest::Client::builder()
+    crate::http_client::loopback_safe_builder()
         .connect_timeout(connect)
         .timeout(total)
         .build()

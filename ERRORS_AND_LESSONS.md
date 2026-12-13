@@ -19,26 +19,6 @@ Tech Debt, Security, Performance, Fragile Areas
 
 ---
 
-<!-- [placeholder] -->
-
-### [Dependencies] Example: version mismatch after update
-**Context:** After updating a dependency, imports or builds break
-**Wrong:** Blindly updating all deps at once without testing
-**Right:** Update one dependency at a time, run tests between each
-**Date:** (template)
-
-### [Config] Example: environment variable not loaded
-**Context:** App fails on startup with missing config error
-**Wrong:** Hardcoding the value as a workaround
-**Right:** Check .env file exists, verify loading mechanism, add to .env.example
-**Date:** (template)
-
-### [Logic] Example: off-by-one in pagination
-**Context:** API returns duplicate or missing items at page boundaries
-**Wrong:** Using 1-based offset with 0-based index
-**Right:** Standardize on 0-based indexing internally, convert at boundaries
-**Date:** (template)
-
 ### [Data Processing] Dream candidate kind changes need schema and storage updates
 **Context:** Adding a new `dream_candidates.kind` value such as `agent_writeback`.
 **Wrong:** Updating only Rust allowlists or metadata while SQLite still has a CHECK constraint that rejects the new kind.
@@ -131,11 +111,11 @@ Tech Debt, Security, Performance, Fragile Areas
 **Right:** Map the registry channel to its SDK identifier explicitly and exclude only the metadata output from the artifact hash list. Exercise both channels twice and assert compatibility, source SHA and the exact archive hashes.
 **Date:** 2026-10-27
 
-### [Testing] `cargo package --no-verify` poisons `target/package/tmp-registry` for interdependent crates
-**Context:** Packaging unpublished interdependent workspace crates (`cargo package -p engram-types -p engram-core --registry crates-io --offline`) on Cargo 1.96.
-**Wrong:** Running `cargo package --no-verify` first in the default `target/` directory and then re-running `cargo package` without `--no-verify` in the same `target/` directory, which fails with `no hash listed for engram-types` because the `--no-verify` run wrote index entries without checksum hashes into `target/package/tmp-registry`.
-**Right:** Run verified `cargo package -p engram-types -p engram-core --registry crates-io --offline` against a clean `--target-dir` without running `--no-verify` in that directory first.
-**Date:** 2026-10-29
+### [Testing] `cargo package` with `--no-verify` or `--offline` fails `tmp-registry` verification for unpublished workspace crates
+**Context:** Packaging unpublished interdependent workspace crates (`engram-types` + `engram-core`) with `cargo package -p engram-types -p engram-core --registry crates-io --locked` on Cargo 1.96.
+**Wrong:** Running `cargo package --no-verify` first in a reused `--target-dir` (which writes hashless entries into `target/package/tmp-registry`), or passing `--offline` when `engram-types` is not yet published on crates.io (which reproduces `no hash listed for engram-types` on Cargo 1.96 even in a fresh `--target-dir`).
+**Right:** Run verified online `cargo package -p engram-types -p engram-core --registry crates-io --locked --target-dir <fresh-dir>` with normal crates.io index access and an isolated `--target-dir`, and never substitute `--no-verify` for acceptance.
+**Date:** 2026-11-12
 
 ### [Logic] `chrono` `%f` formats 9-digit nanoseconds without a decimal point (unlike SQLite `strftime('%f')`)
 **Context:** Formatting RFC3339 timestamps in Rust (`src/intelligence/consolidation_offline.rs`) to match SQLite's `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`.
@@ -149,7 +129,20 @@ Tech Debt, Security, Performance, Fragile Areas
 **Right:** Use an RAII SQL `SAVEPOINT` guard (`SAVEPOINT name` / `RELEASE SAVEPOINT name` / `ROLLBACK TO SAVEPOINT name; RELEASE SAVEPOINT name`), which works identically in autocommit mode and nested inside `BEGIN IMMEDIATE`.
 **Date:** 2026-10-29
 
+### [Config] Inherited CDPATH changes directory canonicalization output
+**Context:** Verifying an SDK archive from a relative artifact directory before entering a consumer.
+**Wrong:** Capturing `cd "$artifact_dir" && pwd -P`; CDPATH can redirect cd and print an extra path.
+**Right:** Clear CDPATH for that cd and test empty, dot and a competing search directory with spaces.
+**Date:** 2026-11-07
+
+### [Dependencies] `Connection::execute`/`prepare` reject multi-statement SQL since rusqlite 0.35
+**Context:** Upgrading `rusqlite` 0.31 to 0.41 (RUSTSEC-2026-0459); a test passed a `CREATE TABLE; CREATE INDEX; CREATE INDEX` constant to `conn.execute`.
+**Wrong:** Relying on `execute`/`prepare` with several statements: older versions ran only the first one and silently dropped the rest; 0.35+ fails with `MultipleStatement` (or the error of the unprepared tail).
+**Right:** Use `execute_batch` for multi-statement DDL. `u64`/`usize` `ToSql`/`FromSql` and the statement cache are opt-in features since 0.38 (`fallible_uint`, `cache`); keep `default-features = false` so the wasm-only `sqlite-wasm-rs` stack stays out of the lockfile.
+**Date:** 2026-11-10
+
 ## Rationalization Table
+
 
 Common excuses that lead to mistakes. If you catch yourself thinking these, stop.
 

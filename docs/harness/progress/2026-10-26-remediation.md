@@ -286,6 +286,626 @@ Novo GO explícito do owner no chat (`2026-10-30`):
 3. **Limites mantidos**: merge do PR, criação de tag/GitHub Release (`v0.24.0`), publicação em
    crates.io/PyPI/npm, remoção de branches/worktrees e inferência paga seguem **não** autorizados.
 
+## P0 export Markdown autorizado — 2026-11-01
+
+Owner autorizou seguir no hotfix separado, sobre origin/main revalidada `2e84a594`, branch local
+`fix/markdown-export-safety`. Tag 0.24.0 aguarda resultado; sem push/PR/merge/tag/publicação ou dados
+reais autorizados. [Log](2026-11-01-markdown-export-safety.md),
+[canvas](../canvas/2026-11-01-markdown-export-safety.md), RISK-0010 open. Checkout principal e
+documentos do programa de evolução não foram incorporados ao hotfix. Regressores RED e candidato
+local corrigido em verificação; revisão nova/post-gate pendentes, sem aprovação retroativa.
+
+
+P0: full final PASS em `2026-11-01T09:02:00Z`, 515 s, sem exclusões, depois de dois achados
+de revisão (ACL macOS e timestamps) reproduzidos/corrigidos. 78 testes Markdown e 23 integrações
+passam. Parecer estático v2 sem novo defeito concreto não é aprovação formal ou receipt humano.
+RISK-0010 open até integração/fechamento; sem tag/push/PR/merge. Commit local em preparação.
+
+
+Código P0 commitado localmente em `0cd2d2d562bb514ac9870a1e2e8e3f657d9feaa4`; hook passou habilitado.
+Quinze blobs do commit correspondem ao snapshot estático v2; live-state estrito PASS e worktree
+limpa antes do fechamento documental. Sem push/PR/merge/tag; formal post-gate/receipt e integração
+no candidato de release continuam pendentes, RISK-0010 open.
+
+
+### Follow-up Markdown, 2026-11-01
+
+Export local `9bca4efa`: tags codificadas, sincronização por lote, decoder público, testes RED/GREEN,
+review estático com um achado corrigido e 11 hashes reconciliados; Linux nativo 81+22 PASS (1 probe
+manual ignorado), sensores full PASS/459 s sem exclusões. Log próprio markdown-portability-followup.
+Import RISK-0011 em branch própria; tag aguarda bloqueantes, sem push/PR/merge/publicação.
+
+
+### Candidato separado import, 2026-11-01
+
+RISK-0011: guard de raiz/mode, reader ancorado/limitado sem links, autorização por workspace persistido
+com classificação/aplicação no mesmo TX. RED2PASS/12FAIL antes da correção; review detectou parser/tab
+e resultado pós-commit, ambos corrigidos com reprodução e GREEN. 100 testes Markdown + integrações
+G1/vault/routing verdes; Linux arm64 100+25 PASS (probe/helper declarados). Full PASS/422s sem exclusões,
+CI complementar13PASS; baseline documental de ENGRAM_EXPORT_BASE_DIR atualizado sem supressões.
+Log próprio 2026-11-01-markdown-import-safety, outputs crus e hashes. Candidato local sobre9bca4efa;
+formal post-gate/receipt humano e integração pendentes. Nenhum merge/tag/publicação nesta retomada.
+
+
+## Candidato integrado local, 2026-11-01
+
+Integração646636f6 +1faa5c6f mantém79889460, todos os fixes da remediação e o hardening Markdown.
+Raiz/IDOR/unknown preservados; reader omite metadados e lixeira ocultos, MCP responde dry_run.
+Testes focais103+CLI3/G1/vault e SDKs verdes, gates do combinado ainda pendentes.
+[Log próprio](2026-11-01-markdown-release-integration.md); formal post-gate/receipt humano pendentes,
+sem publicação/merge de main/tag. Planejamento sujo no checkout principal permanece preservado.
+
+
+### Verificação do combinado9040153b
+
+Full novo PASS em2026-11-02T00:19:12Z (01/11 local),422s, sem exclusões; executou sobre o merge
+commitado9040153b, não sobre uma branch isolada. CLI real3PASS/7invocações (semconfirm não altera
+estado lógico; confirm aplica2; flagsconflitantes recusam antes doDB). ComplementoCI14comandosPASS.
+Linux arm64/Rust1.97.1:103Markdown+29integraçõesPASS (probe/helper explícitos), SDKPython2 eTS4+types.
+Review estático corrigiu perda de história documental; formal post-gate/receipt humano permanecem
+pendentes. Handoff altera só metadados, sem fonte executável nova depois dos gates.
+
+
+## Markdown portability architecture — 2026-11-02
+
+Owner approved local implementation after Q1–Q3/design confirmation. Isolated
+branch refactor/markdown-portability-core based on integrated60ed4eec. Preserve
+contracts and safety; [task evidence](2026-11-02-markdown-portability-core.md).
+
+Markdown architecture: implementação0da56ffc em branch própria, full PASS410s
+(2026-11-02T16:51:50Z),112+20 testes focais PASS, duas opiniões estáticas sem
+achados. [Evidência](2026-11-02-markdown-portability-core.md). Post-gate formal
+PENDING por revisão/receipt ausentes; publicação não ampliada.
+
+
+Markdown handoff (owner: "fix all",2026-11-02): persistido o parecer Terra6.1/high
+PASS e override do Sonnet. Produto igual a0da56ffc; nenhum defeito novo identificado.
+Pendência do gate agora é receipt humano; procedimento guiado externo preparado.
+[Estado atual](2026-11-02-markdown-portability-core.md#current-handoff-status).
+
+## Cloud download cancellation — 2026-11-04
+
+Task: cloud-download-cancellation; base d9915e992c375751c3b88c5f5577f113b188a4bb.
+PR #264 is published; all six required checks and ten PR workflows passed on that
+base. Ronaldo's renewed H1 receipt covers60ed4eec..d9915e99, verified on2026-11-03;
+it does not authorize a later HEAD or merge. Historical handoff entries above retain
+their original dates and pending states.
+
+The requested xhigh two-axis review of main2e84a594..d9915e99 found Standards0 and
+Spec1MED: cancelling a queued Tokio file open can outlive the future-owned cleanup
+guard and create an orphan temporary afterward. Owner requested this fix in chat.
+[Plan](../plans/2026-11-04-cloud-download-cancellation.md) and
+[canvas](../canvas/2026-11-04-cloud-download-cancellation.md) define the bounded change.
+
+The regression exercises the real offline CloudStorage download with one blocking
+worker and channel barriers, including completion of create_dir_all before queuing
+file preparation. No sleeps, real credentials or remote object store are used.
+RED: the new queued-open regression ran exactly one test and failed on the orphan
+`.download-*.tmp` (0.01s). GREEN: the same test passed after the ownership fix;
+all37 cloud tests then passed (0.65s), including queued preparation, an undelivered
+prepared result and a commit already queued at cancellation. The last case may
+finish a complete replacement; the first two preserve the original destination.
+
+Preparation and commit now own the guard inside blocking work or its result;
+file handles close before cleanup, and ownership starts only after exclusive
+creation. The existing downloaded Vec is moved, not copied. Public signatures,
+mode preservation, encryption and SQLite guards remain unchanged.
+
+An initial unsupported `--no-default-features --features cloud` compilation failed
+on the existing reqwest import; no behavior result is claimed for it. Focused
+verification uses defaults plus cloud. Cloud all-targets Clippy and formatting
+passed. Full sensors PASS on2026-11-04T19:04:50Z in389s, without exclusions:
+required-feature Clippy/tests, server/watcher, WASM, rustdoc, MCP reference,
+offline harness lane, PR-title fixtures and doctor. The existing warning about
+the broader remediation review remains; negative title fixtures intentionally
+print FAIL while the aggregate result is PASS. The tracked-tree secret scan passed.
+
+Independent xhigh static review returned PASS on the working patch. Source hashes
+still match that snapshot: cloud.rs fc2588322f14a97f8ce4e10bfeea722f51af4d6e1e2d4f00c7040710f910288d;
+cloud_tests_failure.rs 7126d98a2f6d19f13b4196b0b66076a8e961daa079da412a61dd81850b05bdcb.
+These are static-review/test observations, not a final-commit approval or receipt.
+After freezing, rebind the review to the actual HEAD and preserve the opinion plus
+the human-only completion procedure in ignored local artifacts. The new receipt
+and remote CI are pending at this committed handoff; merge/release remain separate.
+
+## Release validation and SDK dry-run — 2026-11-05
+
+Task:sdk-release-dry-run. Owner authorized the three post-merge validation steps.
+Main7ca7a9b8 contains PR264, merge explicitly approved despite disclosed H5 refusal;
+the cloud H1 receipt was separately verified for d9915e99..3bffe826. No H5 eligible
+verdict or broader receipt is inferred. Historical pending entries remain snapshots.
+
+Main CI and both live SDK workflows passed. Manual Nightly41966511833 and SDK
+dry-run41966515107 bind to7ca7a9b8. Both Rust crates passed verified offline packaging
+from a clean target; registry/channel observations match the matrix at04:16:20Z.
+The SDK dry-run failed on two confirmed release-only paths. The bounded candidate
+fixes parser compatibility and artifact-path resolution; real RED/GREEN reproductions
+and15 passing workflow tests are recorded in the
+[audit](../audits/2026-11-05-release-validation.md). Full fix sensors passed at2026-11-05T04:42:56Z in409s without exclusions,
+after repairing the required negative-scope link and retaining the initial failure.
+Real local package installs/live checks and104 TypeScript tests also passed.
+Nightly mutation outcome, frozen review/H1 and corrected remote dry-run remain
+pending. No release operation.
+
+## Release closeout — 2026-11-07
+
+Owner requested execution of the updated assessment. New isolated branch
+fix/release-closeout-2026-11-07 starts at SDK fix2c7544db over main7ca7a9b8;
+old worktrees/planning files are preserved. [Plan](../plans/2026-11-07-release-closeout.md),
+[canvas](../canvas/2026-11-07-release-closeout.md),
+[evidence](../audits/2026-11-07-release-closeout.md),
+[evolution v4](../plans/2026-11-07-engram-evolution-plan-v4.md).
+
+The07/11 assessment confirmed full manual Nightly41966511833 terminal PASS with
+seven successful jobs including mutations, plus current CI/Standing and live SDKs
+on main. Scheduled Nightly skipped mutations; scopes are preserved separately.
+The SDK remote dry-run remains failed and its local correction is not upstream.
+
+Independent static Terra/xhigh inspection found CDPATH contamination in the new
+artifact-dir canonicalization. Existing test reproduced failure with CDPATH=.;
+the extended real-npm regression failed for dot and a competing search directory.
+Clear CDPATH for that cd; full15 workflow tests then passed. Packaging floor and
+publication guards unchanged. The new bytes need new review/H1, not the old bundle.
+
+Step6 architecture/template cleanup integrated selectively; evidence/plan/risk
+states reconciled without replacing historical reviews. Main Markdown fixes are
+integrated; publication and formal risk closure remain separate. Release notice
+preparation includes cache-clear plus Markdown import/export changes. No notices,
+tag, registry upload, GitHub setting or deletion performed. Final local checks
+and human-only completion are recorded in the evidence report as they finish.
+
+Closeout checks: Python wheel/sdist+Twine PASS; TypeScript type/build/104tests PASS;
+artifact-backed installed verifier PASS (Python happy1PASS/2unselected, npm CRUD,
+wrong-auth and cross-workspace negatives). Initial sandbox socket/cache/Git-link
+limitations were rerun with the required permissions, not exclusions or code fixes.
+The first full sensor failed545s at15:34:14Z only because Last evidence lacked its
+required active-log link. Link restored; focused50 context tests PASS. Keep the
+first fail in sensor history and execute the full retry. Fresh registry checks PASS.
+
+Full retry finished PASS at2026-11-07T15:46:02Z,417s, without exclusions, after the
+evidence pointer fix; all deterministic stages/doctor passed. The existing review
+warning and negative-title fixture failures are expected outputs, not skipped gates.
+Final metadata/review/commit binding follows; no human receipt or remote success
+is inferred from this local PASS.
+
+## Release execution — missing artifact signer, 2026-11-07
+
+PR265 merged as85502ad8 after owner instruction; tree matches reviewed69777156.
+Owner then requested release. SDK dry-run42430284800 PASS on that exact merge.
+Core dry-run42430325179 reached bundle creation and failed: missing
+scripts/sign-candidate-manifest.sh, removed in3128d444 but later called by64d515fc.
+No tag/publication. Isolated fix branch restores the interface and adds actual bundle
+CLI regressions to the existing PDF packaging tests. Canvas records limits.
+
+Protected release-github/release-pypi/release-npm environments were absent on read-only
+inspection; proposed settings await their separate owner decision. Signing probe
+matched the allowed owner SSH fingerprint without creating a tag. Cargo1.96 multi-crate
+packaging fails offline even in a tiny independent workspace; the same probe passes
+with index access. Full real archives are being verified online, without upload.
+
+Regression RED: the real bundle CLI failed4/4 target subcases on the missing helper.
+GREEN: restored RSA envelope v1 helper, fail-closed schema/digest/signature checks,
+private ephemeral keys and EXIT cleanup; all17 packaging tests PASS in2.328s.
+Tests cover actual create/verify for four target layouts, tampering/malformed envelopes,
+no key-temp leaks and rejection without GitHub identity attestation in trusted mode.
+Existing GitHub provenance verification is unchanged. ShellCheck and syntax PASS.
+Cargo verified both real archives online with --locked on85502ad8 (exit0); both
+offline attempts retained as failures, and a separate minimal workspace reproduces
+the Cargo offline-only issue. No --no-verify, publication or source workaround used.
+
+Full da correção: PASS em2026-11-08T00:57:42Z,406s, sem exclusões. Negative-title
+fixtures imprimem FAIL esperado; agregado PASS. Doctor conserva WARN histórico da
+tarefa ativa. Static peer review dos sete paths congelados não encontrou defeito;
+nenhuma atestação de modelo/custo ou max é inferida. Leitura posterior da readiness
+corrige a recomendação offline à luz do repro mínimo e da verificação online real.
+O snapshot inicial era apenas de leitura (modo físico644); nova captura preserva os
+modos declarados, incluindo755 do helper, antes do bind final. Fontes executáveis
+permanecem iguais aos testes17 e ao full; somente evidências/docs atualizadas depois.
+Core dry-run42430325179 terminou FAILURE nos quatro alvos pelo helper ausente;
+nenhuma release foi criada. O candidato corrigido requer novo H1 e nova matriz.
+
+Post-full metadata check initially failed because Last live-state check used generic
+wording instead of the required checker invocation. Restored the literal CLI path;
+reran doctor/strict and the focused context-budget checks without changing tests
+or executable source. This was a post-full metadata failure, not a suppressed sensor.
+
+The first focused context-budget run after those metadata edits returned49PASS/1FAIL:
+Limites omitted the literal push/merge boundary required by the unchanged fixture.
+Restored that boundary wording and reran the same50 tests; no test weakening.
+
+Final context-budget rerun:50/50PASS in14.469s. Doctor and strict live-state PASS
+after restoring the required literal CLI and push/merge boundaries. Full sensor
+receipt remains406s with source/test hashes unchanged; no sensor exclusion.
+
+## RUSTSEC-2026-0459 rusqlite update — 2026-11-10
+
+Task: rusqlite-rustsec-2026-0459, branch claude/friendly-goldberg-b9b1cd from main 85502ad8.
+Delegated by the 2026-11-09 read-only review; the owner has not authorized push, PR, merge,
+tag or publication. Before the change `cargo audit` reported 1 vulnerability and
+`cargo deny check advisories` FAILED on libsqlite3-sys 0.28.0 in both lockfiles.
+
+Primary source read first: rusqlite GitHub release notes v0.32.0 to v0.41.1. Relevant breaks:
+0.35 rejects multi-statement SQL in `execute`/`prepare`; 0.38 makes `u64`/`usize`
+`ToSql`/`FromSql` (`fallible_uint`) and the statement cache (`cache`) opt-in; 0.41 turns
+`column_names` into an iterator (unused here) and declares Rust 1.89 (toolchain is 1.96.0).
+
+Change: `rusqlite = 0.41` with `default-features = false` and features `bundled`, `vtab`,
+`functions`, `trace`, `cache`, `fallible_uint`. Lock: rusqlite 0.41.1, libsqlite3-sys 0.39.1
+(SQLite 3.45.0 to 3.54.1), hashlink 0.12.2. With default features the wasm-only
+`sqlite-wasm-rs`/`rsqlite-vfs` stack would enter the lock and force thiserror 2.0.21; turning
+them off (0.31 had none) avoids that. Cargo's re-resolution also moved three `socket2` edges
+(hyper-util, quinn, quinn-udp) from 0.5.10 to the already-locked 0.6.5; those edges were
+restored by hand and `cargo metadata --locked` accepts the result, so no unrelated package
+changes. `fuzz/Cargo.lock` additionally resynced with the root manifest (rustix,
+linux-raw-sys, foldhash, hashbrown 0.17.1; ahash dropped). Bundled compile flags differ only by
+the removed `SQLITE_ENABLE_MEMORY_MANAGEMENT` and the obsolete `SQLITE_ENABLE_STAT2`.
+
+No `src/` production change. The first full sensors run FAILED at 2026-11-10T05:13:59Z (175s):
+4 `storage::feedback` unit tests passed a three-statement DDL constant to `conn.execute`
+(1845 passed). Older rusqlite silently ran only the first statement; the test setup now uses
+`execute_batch`, as production does in `search/utility.rs`. A scan of literal and constant SQL
+passed to `execute`/`prepare`/`query_row` in `src/`, `tests/` and `benches/` found no other site.
+
+Evidence after the fix: full sensors PASS at 2026-11-10T05:22:27Z, 484s, no exclusions.
+`cargo audit` (root and `--file fuzz/Cargo.lock`): 0 vulnerabilities, only the governed
+allowed warnings. `cargo deny check advisories bans licenses sources` on the root: all ok.
+`tests/storage_posix_lock_regression_tests.rs` 8 passed/1 ignored and
+`tests/storage_concurrency_regression_tests.rs` 7 passed; `cargo check --locked` in `fuzz/` ok.
+
+Not run: `duckdb-graph`/`full` feature builds (duckdb links libduckdb-sys, not libsqlite3-sys;
+`cargo tree -i libsqlite3-sys` shows rusqlite as the only dependent), the `benches/search.rs`
+sqlite-vec benchmark at runtime (it compiles under clippy `--all-targets`), Linux and remote CI.
+Pre-existing and unrelated: `cargo deny --manifest-path fuzz/Cargo.toml check licenses` fails on
+the unlicensed `engram-fuzz` and libfuzzer-sys NCSA; CI only audits that lockfile.
+No Review Canvas; independent review and human H1 receipt are pending, as is every remote step.
+
+## Keyless HTTP and read-only authorization — 2026-11-10
+
+Task: keyless-http-authz-2026-11-10, branch claude/revise-e-avalie-62b8e4 from main 85502ad8.
+Origin: findings A-1 to A-4 of the 2026-11-10 read-only review. The owner authorized the fix
+commit, then push and PR of this branch (chat, 2026-11-10); merge stays a separate decision.
+[Canvas](../canvas/2026-11-10-keyless-http-authz.md).
+
+`7a572e15` closes: `palace_visualize` with `output_path` now needs the Markdown export mode and
+refuses paths outside `ENGRAM_EXPORT_BASE_DIR` before creating directories (A-1); an unnamed
+`/v1/events` stream is confined to `default` for a restricted principal (A-2);
+`memory_build_context` depth expansion stays in the searched and readable workspace (A-3); a
+keyless HTTP server refuses `Host`/`Origin` that do not name this machine, with
+`ENGRAM_HTTP_ALLOWED_HOSTS` and `ENGRAM_CORS_ORIGINS` as allowlists (A-4). `1b92dc93` adds the
+duplicate/malformed header and `Origin: null` test. The tests were written with the fix, not
+before it; no RED step was observed.
+
+Verification on the candidate tree: clippy `-D warnings` and nextest with
+`CI_REQUIRED_FEATURES` (2437 passed, 3 skipped); full sensors PASS at 2026-11-10T05:58:38Z,
+587s, without exclusions. Not done: a browser DNS-rebinding exercise. Known limits are in the
+canvas (stdio without a permission mode still writes anywhere; check-then-write race;
+`include_graph` neighbour IDs). Independent post-review and the human H1 receipt are pending;
+no remote success is inferred from this local PASS.
+
+After merging main `984ced80` (PR #266 and #267, rusqlite 0.41.1) into the branch as
+`09afe27f`, the full sensors rerun PASSED at 2026-11-10T07:10:28Z, 940s, without exclusions.
+
+## Honest consolidation and embedding migrate — 2026-11-10
+
+Task: honest-consolidation-and-migration-2026-11-10, branch
+fix/honest-consolidation-and-migration from main 85502ad8. Origin: findings B-1 and B-2 of the
+2026-11-10 read-only review. Owner decision (chat, 2026-11-10): downgrade both to honest
+reporting now; implement the real operations after the release.
+[Canvas](../canvas/2026-11-10-honest-consolidation-and-migration.md).
+
+`4e8bb283`: `memory_consolidate_batch` and the scheduler tick are report-only. Every report is
+a dry run, the response adds `applied: false` and a `note`, and no `consolidation` enrichment
+events are emitted. A failure to persist the report is logged (redacted) instead of dropped.
+`memory_embedding_migrate` without `dry_run` returns an error and writes nothing; its dry-run
+count surfaces storage errors. Tool descriptions, `docs/MCP_TOOLS.md`, the SDK doc comments and
+the `CHANGELOG.md` `Fixed` section are updated; no tool name, schema key or SDK signature
+changed. Tests were written first, and RED was observed on all three behaviour tests before
+the fix.
+
+Full sensors PASS at 2026-11-10T06:31:13Z, 984s, without exclusions; advertised-contracts and
+public-claims PASS. Independent post-review and the human H1 receipt are pending.
+
+## Pre-v0.24.0 review remediation (Option A) — 2026-11-13
+
+Task: `remediation-2026-10-26` (`pre-v0.24.0-remediation`), branch `fix/pre-v0.24.0-remediation`
+from `origin/main` `37ef480a334f82e0867c4446365834ed5bb472ea` (after PRs `#266`–`#276` merged on
+`main`). Owner selected Option A (`Node >= 22.12`, isolated worktree, full local gates, branch push
+and single PR creation, stopping before `H1` merge and `v0.24.0` tag/advisory/registry publication).
+[Canvas](../canvas/2026-11-12-pre-v0.24.0-remediation.md); independent post-review:
+[`2026-11-13-remediation-2026-10-26-post.md`](../reviews/2026-11-13-remediation-2026-10-26-post.md).
+
+`fdfd41ce` closes all 13 findings from the `85502ad8..37ef480a` release-readiness review plus
+remaining pre-`v0.24.0` security/scope blockers (`deep-001`..`003`, `deep-005`, `deep-006`,
+`contracts-001`..`003`, `shallow-003`, `shallow-007`, `shallow-009`, `GHSA-6q7w-w273-gq6p` Markdown
+import cross-workspace ID overwrite guard, `A-5` `memory_search_by_image` `ENGRAM_MEDIA_BASE_DIR`
+confinement + pre-canonicalize active SQLite artifact refusal, `A-6`/`A-7`/`Q-A` handler scope
+guards, compression tools in `ID_SCOPED_TOOLS`, single-ID `memory_decay_single`, `read_only` server
+hook suppression, and canonical `refs/remotes/origin/main` + `--end-of-options` tag verification).
+`B-3`/`B-4` (`fu-archival`), `SAVEPOINT` `is_autocommit()` refactors, and the surviving mutant test
+are explicitly deferred to `v0.24.1`.
+
+Verification on `fdfd41ce`: full `sensors.sh` PASS at `2026-11-13T17:28:16Z` (`duration_sec=836`,
+`mode=full`, zero exclusions); TypeScript SDK `npm ci && npm run type-check && npm test` (`104/104`
+PASS); Python SDK `pytest tests/` (`216` passed, `3` skipped); `test_sdk_release_workflow.py`
+(`15/15` PASS); `test_check_pdf_worker_packaging.py` (`18/18` PASS); `check-sdk-contract-alignment`,
+`check-advertised-contracts`, `check-public-claims`, `bump-version.py --check`, and
+`extract-release-notes.sh` all PASS.
+
+Follow-up on PR `#277` (`b7959bbb`, 2026-11-13): GitHub CI run `43474684895` surfaced four newly
+published RustSec advisories (`RUSTSEC-2026-0486` `rustix 1.1.3`, `RUSTSEC-2026-0523`/`0524`
+`quinn-proto 0.11.18`, `RUSTSEC-2026-0538` `quinn-udp 0.5.14`). Owner explicitly authorized (`A1` +
+`A2`, chat, 2026-11-13) updating `Cargo.lock`, merging PR `#277` into `main` once all required CI
+checks are green (with human `H1` receipts remaining pending and never fabricated), and running the
+`release.yml` dry-run on merged `main`, while keeping tag `v0.24.0`, `GHSA-*` publication, and
+external registries (`crates.io`, `PyPI`, `npm`, `Homebrew`) out of scope. `b7959bbb` updates
+`rustix 1.1.3 -> 1.1.6` (`linux-raw-sys 0.11.0 -> 0.12.1`), `quinn-proto 0.11.18 -> 0.11.19`, and
+`quinn-udp 0.5.14 -> 0.5.16` without adding advisory waivers; `cargo audit`, `cargo audit --file
+fuzz/Cargo.lock`, `cargo deny check advisories bans licenses sources`, and full `sensors.sh` at
+`2026-11-13T23:35:03Z` (`duration_sec=1185`, `mode=full`, zero exclusions) all PASSED, and
+independent post-review `v2`
+([`2026-11-13-remediation-2026-10-26-v2-post.md`](../reviews/2026-11-13-remediation-2026-10-26-v2-post.md))
+recorded `REVIEW_VERDICT: PASS`. Human `H1` post-gate receipts (for `#266`–`#277`) and the
+owner-signed `v0.24.0` tag remain pending.
+
+### Post-v0.24.0 GitHub Release & Advisory Reconciliation (`2026-11-14`)
+
+PR `#277` (`c9d47061`) merged into `main` at `f4be2c401789917c0bb1d27469ac0d992d8d712d` on
+`2026-11-14T00:00:10Z` with 27/27 PR checks green and push workflows green (`43531158703`),
+followed by passing dry-runs `43531227625` (`release.yml`), `43547337840` (`sdk-release.yml`),
+`43581239677` (`Nightly`), `43590523739` (`Standing Checks`), and `43596881579` (`CI`). After the
+owner signed and pushed tag `v0.24.0` (`f4be2c40`), the owner authorized (`A1` + `A2`, chat,
+`2026-11-14`) approving `release-github` (`26634632310`) on Release run `43611154035`, verifying
+all 4 target asset bundles with `scripts/verify-github-release.sh` (`PASS`, release published
+`2026-11-14T17:05:28Z`), publishing advisories `GHSA-8xxr-p5q8-c7cg` (`2026-11-14T17:08:08Z`) and
+`GHSA-6q7w-w273-gq6p` (`2026-11-14T17:08:09Z`) as-is without requesting CVEs, and reconciling docs
+and `docs/releases/channel-matrix.toml` on `main`.
+
+Commit `D1` (`d8db705a`) synced `docs/releases/channel-matrix.toml`, `SECURITY.md`, `CLAUDE.md`,
+`CHANGELOG.md`, `docs/releases/v0.24.0-readiness.md`, and
+`docs/harness/canvas/2026-11-12-pre-v0.24.0-remediation.md`. Full `sensors.sh` at
+`2026-11-14T17:38:35Z` (`duration_sec=1648`, `mode=full`, zero exclusions) PASSED, and independent
+post-review ([`2026-11-14-remediation-2026-10-26-post.md`](../reviews/2026-11-14-remediation-2026-10-26-post.md))
+recorded `REVIEW_VERDICT: PASS`. Human `H1` post-gate receipts (`#266`–`#277` and post-release sync)
+remain pending and never fabricated, and external registries (`crates.io` `0.21.1`, PyPI `0.4.0`,
+npm `0.3.0`, Homebrew `0.21.2`) remain untouched.
+
+### Post-v0.24.0 Maintenance Package (`2026-11-16`)
+
+Following PR `#278` merge into `main` (`e5767618cd50fa1b71ef886b0f94b37b0694734e`), Sunday
+`Nightly` (`43702773481`) reported 1 missed mutant in `src/intelligence/entity_extraction.rs:93:9`
+(`ExtractedEntityType::default_confidence -> f32` replaced with `1.0`). Owner selected **Option A2**
+(`2026-11-16`, chat) and authorized landing the maintenance package and merging into `main` once CI
+is green:
+- `M1` (`c1d1d3b7`): added `test_extracted_entity_default_confidences` in
+  `src/intelligence/entity_extraction.rs`; added `pub(crate) fn archive_memory_if_active` and
+  `#[cfg(test)] pub(crate) fn update_footprint` in `src/storage/queries/lifecycle.rs` and routed
+  `retention.rs`, `consolidation_offline.rs`, and `conflicts.rs` bulk archival through normal update
+  bookkeeping (`version`, `memory_versions`, `memory_events`, `sync_state.pending_changes`) without
+  changing `engram-core` public Rust API (`check-advertised-contracts.py` `PASS`, `19908` lines);
+  replaced `MINIMAL_SCHEMA` in `consolidation_offline.rs` tests with `run_migrations(&conn)`; and
+  updated `SavepointGuard` (`consolidation_offline.rs`) and `reset_interrupted_sync` (`src/sync/worker.rs`)
+  to use `BEGIN IMMEDIATE` when `conn.is_autocommit()` is true while preserving nested `SAVEPOINT`
+  transactions. Verified `cargo clippy -- -D warnings` (both CI features and `--features cloud`),
+  targeted `--lib` tests including `cargo test --locked --features cloud --lib sync::worker` (`6/6`),
+  and unchanged `Cargo.lock`.
+- `M2` (`ce011e91`): closed both `[LOW]` findings from `2026-11-14-remediation-2026-10-26-post.md`
+  (added `release` to `SCOPES` in `docs/harness/bin/check-commit-msg.sh`, updated
+  `docs/releases/v0.24.0-readiness.md` and `CLAUDE.md` at `297` lines `< 300`) and added
+  [`2026-11-16-post-v0.24.0-maintenance.md`](../canvas/2026-11-16-post-v0.24.0-maintenance.md).
+- Full `sensors.sh` at `2026-11-16T15:32:30Z` (`duration_sec=380`, `mode=full`, zero exclusions)
+  `PASS`, and independent post-review
+  ([`2026-11-16-remediation-2026-10-26-post.md`](../reviews/2026-11-16-remediation-2026-10-26-post.md))
+  recorded `REVIEW_VERDICT: PASS` (1 non-blocking `[LOW]` note on `reset_interrupted_sync` commit
+  error cleanup). Human `H1` post-gate receipts remain pending (never fabricated) and external
+  registries remain untouched.
+
+### Context-Quality Schema/Workspace Hotfix & Post-`#280`/`#281` Harness Sync (`2026-11-19`)
+
+Following PR `#279` (`3b1cdb15`) and the owner's merges of PR `#281` (`33992508`, time-limiting
+`RUSTSEC-2026-0543` `chrono 0.4.43` through `2026-12-31`) and PR `#280` (`597b71d3`, canonical SDK
+source directory metadata), a full read-only repository review on `2026-11-19` found runtime SQL
+schema mismatches (`deleted_at` and `tags` columns) in `src/intelligence/context_quality/` masked by
+`.unwrap_or_default()` in `auto_consolidate::run_consolidation`, plus live-state and `risk-register.yaml`
+drift after `#280`/`#281`. Owner authorized **Frente 1** (`2026-11-19`, chat) in a lean PR over
+`origin/main` (`597b71d3`):
+- `F1` (`95520a99`): aligned `conflicts.rs`, `duplicates.rs`, and `report.rs` with `SCHEMA_VERSION = 49`
+  (`valid_to IS NULL`, `expires_at`, `lifecycle_state`, normalized `memory_tags`, `get_memory_readonly`,
+  and strict same-workspace confinement); routed `ResolutionType::DeleteBoth` through
+  `pub(crate) fn delete_memory_if_active` in `src/storage/queries/core/memory_delete.rs` (`19908` public
+  Rust API baseline lines unchanged); propagated storage errors from `find_near_duplicates` and
+  `detect_conflicts` in `src/intelligence/auto_consolidate.rs` (skipping `EngramError::NotFound`);
+  closed the `2026-11-16` `[LOW]` commit-failure rollback gap in `src/sync/worker.rs` via `ResetTxGuard`
+  (tested with a deferred-FK `COMMIT` failure under `--features cloud`); and added RED→GREEN regression
+  tests in `context_quality/tests.rs`, `auto_consolidate.rs`, and `sync/worker.rs`.
+- `F2` (`3cf50bb0`): reconciled `docs/harness/risk-register.yaml` (`RISK-0008` for the 3 active
+  `2026-12-31` exceptions, `RISK-0010`/`RISK-0011` `monitoring` post-`v0.24.0`), `CLAUDE.md` (`297 < 300`
+  lines), and [`2026-11-19-context-quality-and-harness-sync.md`](../canvas/2026-11-19-context-quality-and-harness-sync.md).
+- Full `sensors.sh` at `2026-11-19T03:52:12Z` (`duration_sec=515`, `mode=full`, zero exclusions) `PASS`,
+  and independent post-review
+  ([`2026-11-19-remediation-2026-10-26-post.md`](../reviews/2026-11-19-remediation-2026-10-26-post.md))
+  recorded `REVIEW_VERDICT: PASS` (2 non-blocking `[LOW]` notes). Human `H1` post-gate receipts remain
+  pending (never fabricated) and external registries remain untouched.
+
+### Patch Candidate `v0.24.1` Preparation (`2026-11-19`)
+
+Following PR `#282` merge into `main` (`1c8dd209e4291c0e55c5add0935f62dea5baf18e`, push `CI`
+`44457161667` `success`), owner selected **Frente 2** (`2026-11-19`, chat) to prepare patch candidate
+`v0.24.1` consolidating PRs `#278`–`#282` over `v0.24.0` (`f4be2c40`):
+- `R1` (`a7f594b0`): bumped `engram-core` to `0.24.1` in `Cargo.toml`, `Cargo.lock`, and `fuzz/Cargo.lock`
+  (keeping `engram-types` `0.24.0` and Python/TS SDKs `0.7.0`); updated informational dependency paths
+  in `docs/security/advisory-exceptions.toml`; added `## [0.24.1]` and compare link in `CHANGELOG.md`;
+  re-observed channels live via `check-release-channels.py --read-only` (`2026-11-19T05:50:13Z`) and
+  staged `docs/releases/channel-matrix.toml` (`expected_present = false` for `v0.24.1` while keeping
+  `latest_released_tag = "v0.24.0"` and `docs.observed_version = "v0.24.0"`); and added
+  `docs/releases/v0.24.1-readiness.md` and
+  [`2026-11-19-prepare-v0.24.1.md`](../canvas/2026-11-19-prepare-v0.24.1.md).
+- Verified `bump-version.py --check`, `bump-version.py --release-plan --release-tag v0.24.1`,
+  `check-release-channels.py --read-only` (`20/20 OK`), `extract-release-notes.sh v0.24.1`,
+  `cargo package -p engram-types -p engram-core --no-verify --locked`, full `sensors.sh` at
+  `2026-11-19T06:01:13Z` (`duration_sec=385`, `mode=full`, zero exclusions) `PASS`, and independent
+  post-review ([`2026-11-19-remediation-2026-10-26-v2-post.md`](../reviews/2026-11-19-remediation-2026-10-26-v2-post.md))
+  with `REVIEW_VERDICT: PASS` (zero issues). Tag signing, GitHub Release, external registries, and
+  human `H1` post-gate receipts remain pending.
+
+### RustSec `2026-12-31` Remediation Plan & `metadata.as_of` Horizon Anchor (`2026-11-19`)
+
+Following PR `#283` merge into `main` (`531a80121d13621dff44a7899b1af6360e60b4eb`) and passing remote
+dry-runs `44535566914` (`release.yml`, `v0.24.1`) and `44535572381` (`sdk-release.yml`, `channel=all`),
+owner selected **Frente 3** (`2026-11-19`, chat):
+- `S1` (`6141e15e`): added `parse_as_of` and `as_of` horizon checks (`as_of <= today` and
+  `as_of <= expires <= as_of + 90 days`) in `scripts/check-security-exceptions.py`, anchored
+  `scripts/test_check_security_exceptions.py` on `parse_as_of(CONFIG)` (`8/8 OK`, removing the hardcoded
+  `TODAY = date(2026, 10, 5)` constant), updated `[metadata].as_of = 2026-11-19` in
+  `docs/security/advisory-exceptions.toml` while keeping all three `expires = 2026-12-31` dates unchanged,
+  documented the empirically verified wave plan (`W1-PDF` `lopdf 0.47` dropping `ttf-parser`, `W2-ONNX`
+  `tokenizers 1.0` dropping `paste`, and `W3A`/`W3B`/`W3C` `chrono -> jiff` + upstream `arrow-array`
+  constraint) in [`2026-11-19-rustsec-2026-12-31-remediation-plan.md`](../plans/2026-11-19-rustsec-2026-12-31-remediation-plan.md)
+  and [`2026-11-19-security-exceptions-plan.md`](../canvas/2026-11-19-security-exceptions-plan.md), and
+  linked `RISK-0008` in `docs/harness/risk-register.yaml`.
+- Full `sensors.sh` at `2026-11-19T15:58:23Z` (`duration_sec=314`, `mode=full`, zero exclusions) `PASS`,
+  and independent post-review
+  ([`2026-11-19-remediation-2026-10-26-v3-post.md`](../reviews/2026-11-19-remediation-2026-10-26-v3-post.md))
+  recorded `REVIEW_VERDICT: PASS` (1 `[LOW]` prose attribution/whitespace note resolved in `S2`).
+- On `2026-11-29`, after RustSec `advisory-db` (`3eebb90`, `2026-11-28`, `1571` advisories) published
+  `RUSTSEC-2026-0592` (`url <= 2.5.8` stack overflow in `Url::origin()` on nested `blob:` URLs) while
+  Sunday `Nightly` (`45012845418`, `46256278516`) stayed green, owner authorized **Option A** (chat):
+  `S3` (`5a993bdf`) updated `url` `2.5.8` → `2.5.9` (`form_urlencoded` `1.2.2` → `1.2.3`) in
+  `Cargo.lock` (`0` vulnerabilities in `cargo audit` and `cargo deny check advisories`), updated
+  `[metadata]` (`as_of = 2026-11-29`, `advisory_db_commit = "3eebb903ba6c43f60c57dc0e15fa61eef06231d1"`,
+  `advisory_db_date = 2026-11-28`) in `docs/security/advisory-exceptions.toml` (all three `2026-12-31`
+  expiries unchanged), synced `CHANGELOG.md`, `docs/releases/v0.24.1-readiness.md`, `CLAUDE.md`,
+  `docs/harness/risk-register.yaml`, and [`2026-11-19-security-exceptions-plan.md`](../canvas/2026-11-19-security-exceptions-plan.md),
+  verified full `sensors.sh` at `2026-11-29T15:23:38Z` (`duration_sec=639`, `mode=full`, zero exclusions)
+  `PASS` plus `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` `PASS`, and
+  recorded independent post-review
+  ([`2026-11-29-remediation-2026-10-26-post.md`](../reviews/2026-11-29-remediation-2026-10-26-post.md),
+  `REVIEW_VERDICT: PASS`). Authorized next: push PR `#284`, merge into `main` once `2026-11-29` CI is green,
+  and re-run `release.yml` (`v0.24.1`, `dry_run=true`) + `sdk-release.yml` (`channel=all`, `dry_run=true`)
+  on the merged `main` SHA; tag signing, GitHub Release, external registries, and human `H1` receipts stay pending.
+- PR `#284` (`843bb404`) merged into `main` as `8ddc788a2552d542ec9f9464da0d2223e5ea4565` with 27/27 PR checks
+  PASS, push `CI` `46280593398` (`21m42s`) PASS, `Release` dry-run `46280644893` (`v0.24.1`) PASS, and `SDK Release`
+  dry-run `46280647522` (`channel=all`) PASS.
+
+### Wave 1 (`W1-PDF`) `lopdf 0.47` & `ed25519-dalek 3.0.0` Remediation (`2026-11-29`)
+
+Following PR `#284` merge (`8ddc788a`), owner selected **Wave 1 (`W1-PDF`)** (`2`, chat) and **Option 1** (`1`, chat,
+authorizing `ed25519-dalek 2.1 -> 3.0.0` for `RUSTSEC-2026-0620` + PR + merge into `main` once CI is green):
+- `W1` (`cf57b643`): upgraded `lopdf` `0.42.0` → `0.47.0` (`default-features = false`) and removed `pdf-extract` and
+  `ttf-parser` (`0.25.1`, plus 6 transitive font/PostScript crates) from `Cargo.toml`/`Cargo.lock`; added bounded
+  `validate_pdf_page_media_box` (direct, indirect, and `/Parent`-inherited `/MediaBox` with `64`-hop depth and cycle
+  guards) in `src/intelligence/document_ingest.rs`; retired `RUSTSEC-2026-0192` from
+  `docs/security/advisory-exceptions.toml` (`3` → `2` governed records) and added `locked_crates` fail-closed
+  enforcement in `scripts/check-security-exceptions.py` (`11/11` `test_check_security_exceptions.py` `OK`); upgraded
+  optional `ed25519-dalek` `2.1` → `3.0.0` (`features = ["zeroize"]`, `curve25519-dalek` `4.1.3` → `5.1.0`, closing
+  `RUSTSEC-2026-0620`, verified against RFC 8032 §7.1 TEST 1 and `ZeroizeOnDrop` across `snapshot` and `attestation`
+  `55/55` + `13/13`); and added [`2026-11-29-w1-pdf-and-ed25519-remediation.md`](../canvas/2026-11-29-w1-pdf-and-ed25519-remediation.md).
+- `W2` (`056b79b4`): after independent review `v2`
+  ([`2026-11-29-remediation-2026-10-26-v2-post.md`](../reviews/2026-11-29-remediation-2026-10-26-v2-post.md)) caught
+  that `lopdf 0.47.0` rejects `compression-bomb.pdf` via structured `WorkerResponse.error` (exit `0`) before `512 MiB`
+  OOM on Linux, enforced `DEFAULT_MAX_PDF_STREAM_BYTES = 64 MiB` on `LoadOptions` and `extract_text_with_limit`, added
+  cross-platform `pdf_compression_bomb_fixture_is_rejected_before_unbounded_inflation` (`27/27` `document_ingest`), and
+  aligned `tests/pdf_worker.rs`. Independent re-review `v3`
+  ([`2026-11-29-remediation-2026-10-26-v3-post.md`](../reviews/2026-11-29-remediation-2026-10-26-v3-post.md)) recorded
+  `REVIEW_VERDICT: PASS` with zero issues, and full `sensors.sh` at `2026-11-29T17:40:48Z` (`duration_sec=382`,
+  `mode=full`, zero exclusions, on `bd1753aa`) PASSED. Human `H1` receipts, tag signing, and external registries remain pending.
+- PR `#285` (`ba637da8`) merged into `main` as `5f9d2d5316bdb87f809660bc607ffb6aa2be08eb` with 27/27 PR checks PASS and
+  all `9/9` `push` workflows on `main` PASS (including `CI` `46292135150` `21m47s`: `Coverage`, 4-target `Release Build`
+  with `engram-pdf-worker`, `Full Feature Tests`, `Test (ubuntu-latest)`, and `Test (macos-latest)`).
+
+### Wave 2 (`W2-ONNX`) `tokenizers 1.0.0-rc.5` & `paste` Retirement (`2026-11-29`)
+
+Following PR `#285` merge (`5f9d2d53`), owner selected **Wave 2 (`W2-ONNX`)** (`1`, chat, authorizing upgrade to
+`tokenizers 1.0`, removal of `RUSTSEC-2024-0436` `paste`, opening PR `#286`, and merging into `main` once CI is green):
+- `O1` (`70cb3c16`): upgraded optional `tokenizers` `0.23.1` → `1.0.0-rc.5` (`default-features = false`, pure-Rust
+  `normalizers`, `bpe`, `unigram`, `wordpiece`, `wordlevel`, `unicode-scripts`, and `regex`) in `onnx-embed` /
+  `local-embeddings`, removing `paste` (`1.0.15`), `macro_rules_attribute`, and C `onig`/`onig_sys` from `Cargo.lock`;
+  routed `src/embedding/onnx.rs` through `tokenizers::canonicalize_file` + `tokenizers::from_json` and
+  `EncodeOptions::default()` (`14/14` `embedding::onnx` unit tests PASS on `--locked --profile ci`, covering legacy `"1.0"`
+  WordPiece + `[CLS]`/`[SEP]`, fixed-padding `attention_mask`, `max_length` truncation, pure-Rust regex `Split` BPE, and
+  malformed JSON rejection); emptied `.cargo/audit.toml` (`ignore = []`), retired `RUSTSEC-2024-0436` from
+  `docs/security/advisory-exceptions.toml` (`2` → `1` governed record: `RUSTSEC-2026-0543` `chrono`), and added
+  fail-closed `locked_crates` enforcement for `paste` in `scripts/check-security-exceptions.py` (`13/13`
+  `test_check_security_exceptions.py` `OK`); and documented the design in
+  [`2026-11-29-w2-onnx-tokenizers-remediation.md`](../canvas/2026-11-29-w2-onnx-tokenizers-remediation.md).
+- Full `sensors.sh` at `2026-11-29T18:59:50Z` (`duration_sec=539`, `mode=full`, zero exclusions, on `70cb3c16`) PASSED,
+  `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo audit` (empty `.cargo/audit.toml`),
+  and `cargo deny check advisories bans licenses sources` PASSED, and independent post-review `v4`
+  ([`2026-11-29-remediation-2026-10-26-v4-post.md`](../reviews/2026-11-29-remediation-2026-10-26-v4-post.md)) recorded
+  `REVIEW_VERDICT: PASS` with zero findings. Authorized next: push PR `#286` and merge into `main` once CI is green;
+  Wave 3 (`chrono -> jiff`), tag signing, GitHub Release, external registries, and human `H1` receipts remain pending.
+- PR `#286` merged into `main` as `d3f5a6be51094249a0c48278931d849172b2abb0` with 27/27 PR checks PASS and all `9/9`
+  `push` workflows on `main` PASS.
+
+### Etapa A — Observable Watcher MCP & Offline `Bidirectional` Sync Contracts (`2026-12-03`..`2026-12-04`)
+
+Following PR `#286` (`d3f5a6be`) and architectural review `v1.0`, owner selected Option `1` (`2026-12-03`, decisions `A3`
+and `A4`, native AGY execution after post-restart proxy overrides blocked `p-claude-api` launchers with `exit 78` at zero
+spend) to deliver Etapa A and Etapa B in focused PRs before cutting `v0.24.1`:
+- **Etapa A implementation (`fix/etapa-a-observable-contracts`, PR `#287`)**:
+  - `src/bin/watcher.rs` + `tests/watcher_mcp_contract_tests.rs`: switched `MemorySender` from `"method": "memory_create"`
+    to canonical `"method": "tools/call"` (`params.name = "memory_create"`), added `ENGRAM_HTTP_API_KEY` fallback, bounded
+    response reads (`<= 1 MiB`), and strict verification of HTTP `200`, JSON-RPC `"2.0"`, exact `id`, `error.is_none()`,
+    `ToolCallResult.isError != Some(true)`, and positive created memory `id` (`V-01`..`V-03`); replaced `unbounded_channel`
+    with non-blocking `bounded_watcher_queue(1024, 16 MiB)` using RAII `QueuedEvent` `Drop` byte accounting and bounded
+    shutdown drain (`V-04`, `V-05`). Verified RED → GREEN (`14/14` `engram-watcher` bin tests + `2/2` end-to-end
+    `watcher_mcp_contract_tests` against real `engram-server`).
+  - `src/sync/worker.rs`, `src/sync/cloud.rs`, `src/sync/cloud_backend.rs`, `src/sync/cloud_tests_failure.rs`: implemented
+    `ADR-06` for `SyncDirection::Bidirectional` + `force` (refusing live databases per `INVARIANTS.md` #27, propagating
+    remote read/decryption failures without falling through to push, converging offline snapshots via `SHA-256` +
+    conditional `ETag` against an owner-only `0600` `.{db}.engram-sync-baseline` sidecar with `O_NOFOLLOW | O_CLOEXEC`, and
+    rejecting unlinked or two-way divergence unless `force=true`, plus gating `SyncWorker::stop()` final `Push` on
+    `dirty.has_pending()`, `V-13`, `V-14`). Verified RED → GREEN (`101/101` `sync::` tests PASS).
+  - Documented in [`2026-12-03-adr-06-bidirectional-sync-and-mcp-contracts.md`](../../adr/2026-12-03-adr-06-bidirectional-sync-and-mcp-contracts.md),
+    [`2026-12-03-etapa-a-observable-contracts.md`](../canvas/2026-12-03-etapa-a-observable-contracts.md), `docs/AI_GUIDE.md`,
+    and `CHANGELOG.md`.
+  - Full `sensors.sh` at `2026-12-03T22:27:47Z` (`duration_sec=417`, `mode=full`, zero exclusions, on `36a1cacc`) PASSED,
+    independent post-review ([`2026-12-03-remediation-2026-10-26-post.md`](../reviews/2026-12-03-remediation-2026-10-26-post.md))
+    recorded `REVIEW_VERDICT: PASS`, and PR `#287` (`02da72b0`) merged into `main` as `7ca53b8b80a29e7cdbe16e57de9f7fbb94bf1bf1`
+    with `27/27` PR checks PASS (`2026-12-04`, owner `1`).
+
+### Etapa B Runtime Lifecycle, `StorageLock`, HNSW Recovery & PDF Worker Hardening (`2026-12-03`)
+
+Following the code-grounded `v1.0` architectural review of `d3f5a6be` and merge of `#287` (`7ca53b8b`), owner authorized
+merging PR `#288` (`1`, chat, `2026-12-04`) once all required checks are green:
+- Implemented `V-06` (`StorageLock` on canonicalized parent path with `0700` missing dirs and `0600` `O_NOFOLLOW | O_CLOEXEC`
+  acquired **before** `Storage::open` in `engram-server` and mutating/watch `engram-cli` commands while keeping read-only CLI
+  commands unlocked), `V-07` (`BackgroundSupervisor` + `serve_http_with_shutdown` coordinating `TransportMode::Both` `stdio`
+  EOF and daemon shutdown, supervised `dream-phase` without bare `tokio::spawn` panics, and `StorageLock` retention via
+  `std::mem::forget` if a local writer exceeds the `5s` drain deadline), `V-08`..`V-10` (`HnswMutationGate`, `warmup_hnsw_for_model`
+  with `(model, dimensions, metric)` identity and lightweight missing-live-ID backfill, and `checkpoint_hnsw_logged`), and
+  `engram-pdf-worker` `env_clear()` (`LLVM_PROFILE_FILE=/dev/null`) + `MAX_CONCURRENT_PDF_WORKERS = 4`
+  ([`2026-12-03-etapa-b-runtime-lifecycle.md`](../canvas/2026-12-03-etapa-b-runtime-lifecycle.md)).
+- Post-review hardening (`ce99c41b` → `3a69c8bc`): aligned shutdown tracing target (`engram::server`) and reader-thread joins in
+  `runtime_lifecycle_tests` (`3/3` PASS), updated `server::tests::storage_with_one_embedded_memory` to `embedder.model_name()`
+  with foreign-model exclusion verification (`9/9` PASS), delegated `SnapshotAction::Load` CLI lock classification to
+  `LoadStrategy::from_str` (`20/20` PASS), and shared `src/http_client.rs` + `MEDIA_ENV_LOCK`.
+- Full `sensors.sh` at `2026-12-03T22:29:42Z` (`duration_sec=452`, `mode=full`, zero exclusions, on `3a69c8bc`) PASSED, and
+  independent post-review ([`2026-12-03-remediation-2026-10-26-v2-post.md`](../reviews/2026-12-03-remediation-2026-10-26-v2-post.md))
+  recorded `REVIEW_VERDICT: PASS` across `d3f5a6be..3a69c8bc` (`27/27` PR checks PASS on `3a0a54d`; updated onto `#287` as
+  `4f516276` with `27/27` PR checks PASS and merged into `main` as `b5c66d837395c1854bb3cf717276e7b6b8ba2479`).
+- Tag signing (`v0.24.1`), GitHub Release, external registries, branch/worktree deletion, and human `H1` receipts remain pending
+  separate human decisions.
+
+### `serde_json 1.0.157` Supply-Chain Remediation (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`) (`2026-12-08`)
+
+Following scheduled `CI` (`47888073597`) and `Nightly` (`48073483349`) advisory detections on `2026-12-07`..`2026-12-08`
+(`RUSTSEC-2026-0649` and `RUSTSEC-2026-0650` on `serde_json 1.0.149`), owner authorized Option `1` (`1`, chat, `2026-12-08`:
+update `serde_json >= 1.0.157`, run `sensors.sh` + independent review, open/merge PR once CI is green, and dispatch `v0.24.1`
+`release.yml` + `sdk-release.yml` dry-runs):
+- Updated `serde_json` `1.0.149` → `1.0.157` in both `Cargo.lock` and `fuzz/Cargo.lock` (4-line lockfile-only bump per
+  lockfile, zero transitive dependency churn, zero new advisory exceptions in `.cargo/audit.toml`, `deny.toml`, or
+  `docs/security/advisory-exceptions.toml`). Verified `cargo audit` (`Cargo.lock` and `fuzz/Cargo.lock`, `1629` advisories),
+  `cargo deny check --disable-fetch advisories bans licenses sources`, and `scripts/check-security-exceptions.py` (`PASS`,
+  `1` governed record).
+- Hardened `tests/watcher_integration.rs` (`test_fs_watcher_detects_file_creation` and `test_fs_watcher_ignore_patterns`) to
+  poll for the target file event predicates (`hello.txt` / `main.rs`) rather than `!received.is_empty()`, preventing macOS
+  `FSEvents` root tempdir `Created` notifications from exiting the loop before child file events arrive.
+- Full `sensors.sh` at `2026-12-08T17:07:14Z` (`duration_sec=448`, `mode=full`, zero exclusions, on `25a47a62`) PASSED, and
+  independent post-review ([`2026-12-08-remediation-2026-10-26-post.md`](../reviews/2026-12-08-remediation-2026-10-26-post.md))
+  recorded `REVIEW_VERDICT: PASS` across `b5c66d83..25a47a62`.
+- Tag signing (`v0.24.1`), GitHub Release, external registries (`crates.io`, `PyPI`, `npm`, `Homebrew`), branch/worktree
+  deletion, and human `H1` receipts remain pending separate human decisions.
+
 ### 2026-12-12 · lote local 1/6 sobre `646636f6`
 
 P08: conferir HEAD e conteúdo sem copiar datas para o resumo. O parecer de novembro cobre somente a base, não estes lotes.
@@ -309,3 +929,12 @@ P04/P05: preservar eventos, cursores, proveniência de resumos e rollback por it
 ### 2026-12-12 · lote local 6/6 sobre `9794a835`
 
 P07 e mapa P01–P08: selecionar os alvos Core uma vez e validar diagramas e vínculos com código e testes. A redação de H1 evita o falso positivo de Gitleaks na base, sem exceções de scanner.
+
+### 2026-12-12 · reconciliação da PR #290 com main f37722d9
+
+Manter o decay da fachada limitado ao ID e a expansão de contexto sem efeitos.
+O decay por workspace continua limitado na aplicação. Preservar a convergência
+offline ADR-06, a precondição por ETag e a espera na parada do worker; os tickets
+continuam exclusivos a Push/Pull. Reter a verificação de workspace e o caminho
+versionado no arquivamento. Validar Core, cloud simulada, BPMN e sensores no novo
+HEAD. Pareceres anteriores não aprovam a integração; PR em rascunho.

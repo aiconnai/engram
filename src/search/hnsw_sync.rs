@@ -41,20 +41,63 @@ pub struct HnswSyncReport {
 /// Tombstone every indexed id that is not a live, embedded, unexpired memory.
 /// Returns how many entries were removed.
 pub fn reconcile_hnsw_with_db(conn: &Connection, hnsw: &mut HnswIndex<i64>) -> Result<usize> {
+    reconcile_hnsw_internal(conn, hnsw, None)
+}
+
+/// Tombstone every indexed id that does not have a live, unexpired memory backed
+/// by an embedding matching `model` and `hnsw.config().dim`.
+pub fn reconcile_hnsw_for_model(
+    conn: &Connection,
+    hnsw: &mut HnswIndex<i64>,
+    model: &str,
+) -> Result<usize> {
+    reconcile_hnsw_internal(conn, hnsw, Some(model))
+}
+
+fn reconcile_hnsw_internal(
+    conn: &Connection,
+    hnsw: &mut HnswIndex<i64>,
+    model: Option<&str>,
+) -> Result<usize> {
     let now = Utc::now().to_rfc3339();
+    let dim = hnsw.config().dim as i64;
     let indexed = hnsw.live_ids();
     let mut removed = 0;
 
     for chunk in indexed.chunks(RECONCILE_CHUNK) {
         let placeholders = vec!["?"; chunk.len()].join(", ");
-        let sql = format!(
-            "SELECT id FROM memories
-             WHERE valid_to IS NULL AND has_embedding = 1
-               AND (expires_at IS NULL OR expires_at > ?)
-               AND id IN ({placeholders})"
-        );
-        let mut args: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
-        args.push(now.clone().into());
+        let (sql, mut args): (String, Vec<rusqlite::types::Value>) = match model {
+            Some(model_name) => (
+                format!(
+                    "SELECT m.id FROM memories m
+                     INNER JOIN embeddings e ON e.memory_id = m.id
+                     WHERE m.valid_to IS NULL AND m.has_embedding = 1
+                       AND (m.expires_at IS NULL OR m.expires_at > ?)
+                       AND e.model = ? AND e.dimensions = ?
+                       AND m.id IN ({placeholders})"
+                ),
+                {
+                    let mut v = Vec::with_capacity(chunk.len() + 3);
+                    v.push(now.clone().into());
+                    v.push(model_name.to_string().into());
+                    v.push(dim.into());
+                    v
+                },
+            ),
+            None => (
+                format!(
+                    "SELECT id FROM memories
+                     WHERE valid_to IS NULL AND has_embedding = 1
+                       AND (expires_at IS NULL OR expires_at > ?)
+                       AND id IN ({placeholders})"
+                ),
+                {
+                    let mut v = Vec::with_capacity(chunk.len() + 1);
+                    v.push(now.clone().into());
+                    v
+                },
+            ),
+        };
         args.extend(chunk.iter().map(|id| (*id).into()));
 
         let mut stmt = conn.prepare(&sql)?;
@@ -83,6 +126,20 @@ pub fn sync_hnsw_with_db(conn: &Connection, hnsw: &mut HnswIndex<i64>) -> Result
     Ok(HnswSyncReport { removed, compacted })
 }
 
+/// Model-scoped variant of [`sync_hnsw_with_db`].
+pub fn sync_hnsw_for_model(
+    conn: &Connection,
+    hnsw: &mut HnswIndex<i64>,
+    model: &str,
+) -> Result<HnswSyncReport> {
+    let removed = reconcile_hnsw_for_model(conn, hnsw, model)?;
+    let compacted = hnsw.compact_if_needed(
+        HNSW_COMPACT_MIN_TOMBSTONES,
+        HNSW_COMPACT_MAX_TOMBSTONE_RATIO,
+    );
+    Ok(HnswSyncReport { removed, compacted })
+}
+
 /// Background-task entry point: sync the shared index under the storage lock
 /// (lock order storage -> index) and log the outcome. Errors are logged, never
 /// propagated, so a failing sync cannot stop the calling maintenance loop.
@@ -103,6 +160,35 @@ pub fn sync_hnsw_logged(
         }
         Err(e) => {
             tracing::warn!(
+                error = %crate::observability::redact::redacted(&e),
+                "HNSW index reconciliation failed"
+            );
+            None
+        }
+    }
+}
+
+/// Model-scoped background entry point for [`sync_hnsw_for_model`].
+pub fn sync_hnsw_for_model_logged(
+    storage: &crate::storage::Storage,
+    hnsw: &parking_lot::RwLock<HnswIndex<i64>>,
+    model: &str,
+) -> Option<HnswSyncReport> {
+    match storage.with_connection(|conn| sync_hnsw_for_model(conn, &mut hnsw.write(), model)) {
+        Ok(report) => {
+            if report.removed > 0 || report.compacted {
+                tracing::info!(
+                    model = %model,
+                    removed = report.removed,
+                    compacted = report.compacted,
+                    "HNSW index reconciled with the database"
+                );
+            }
+            Some(report)
+        }
+        Err(e) => {
+            tracing::warn!(
+                model = %model,
                 error = %crate::observability::redact::redacted(&e),
                 "HNSW index reconciliation failed"
             );
@@ -341,5 +427,198 @@ mod tests {
             !restarted.contains(&deleted),
             "checkpoint must be reconciled"
         );
+    }
+
+    #[test]
+    fn v08_vector_committed_before_checkpoint_without_observer_is_recovered_on_restart() {
+        let storage = Storage::open_in_memory().unwrap();
+        let mut live = new_index();
+        let (m1, m2) = storage
+            .with_connection(|conn| {
+                // M1 is committed in SQLite AND mirrored into `live` HNSW (non-empty checkpoint).
+                let m1 = embedded_memory(conn, &mut live, "already in hnsw", None);
+
+                // M2 commits its embedding in SQLite at t1, then worker pauses BEFORE observer
+                // inserts M2 into `live` HNSW.
+                let input = CreateMemoryInput {
+                    content: "committed before observer".to_string(),
+                    memory_type: MemoryType::Todo,
+                    tags: vec![],
+                    metadata: Default::default(),
+                    importance: None,
+                    scope: Default::default(),
+                    workspace: None,
+                    tier: MemoryTier::Permanent,
+                    defer_embedding: true,
+                    ttl_seconds: None,
+                    dedup_mode: Default::default(),
+                    dedup_threshold: None,
+                    event_time: None,
+                    event_duration_seconds: None,
+                    trigger_pattern: None,
+                    summary_of_id: None,
+                    media_url: None,
+                };
+                let m2 = create_memory(conn, &input).expect("create m2").id;
+                enqueue_embedding_job(conn, m2).expect("enqueue m2");
+                let vec2 = vector(m2 as usize);
+                assert!(persist_computed_embedding(
+                    conn,
+                    m2,
+                    "committed before observer",
+                    &vec2,
+                    "test",
+                )
+                .expect("persist m2"));
+
+                // Advance wall clock slightly so checkpoint.created_at > m2.embedding.created_at.
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                crate::search::checkpoint_hnsw_to_db(conn, &live, "default")?;
+                Ok((m1, m2))
+            })
+            .unwrap();
+
+        let mut restarted = new_index();
+        storage
+            .with_connection(|conn| crate::search::warmup_hnsw_from_db(conn, &mut restarted))
+            .unwrap();
+
+        assert!(restarted.contains(&m1));
+        assert!(
+            restarted.contains(&m2),
+            "V-08: vector committed before checkpoint (prior to observer) was omitted on restart"
+        );
+    }
+
+    #[test]
+    fn v09_corrupt_checkpoint_blob_and_failed_checkpoint_write_are_observable_and_recoverable() {
+        let storage = Storage::open_in_memory().unwrap();
+        let mut live = new_index();
+        let id = storage
+            .with_connection(|conn| {
+                let id = embedded_memory(conn, &mut live, "survives corrupt blob", None);
+                // Insert a corrupt HNSW checkpoint BLOB for ("test", DIM).
+                crate::storage::queries::save_hnsw_checkpoint(
+                    conn,
+                    "test",
+                    DIM,
+                    "cosine",
+                    1,
+                    b"corrupt-not-valid-hnsw-bytes",
+                )?;
+                Ok(id)
+            })
+            .unwrap();
+
+        // Warmup must reject the corrupt checkpoint BLOB and recover `id` via SQLite replay.
+        let mut recovered = new_index();
+        let count = storage
+            .with_connection(|conn| {
+                crate::search::warmup_hnsw_for_model(conn, &mut recovered, "test")
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(recovered.contains(&id));
+
+        // V-09: When `hnsw_checkpoints` write fails (e.g., table dropped/read-only),
+        // `checkpoint_hnsw_logged` must surface `Err` rather than silently succeeding.
+        let shared = parking_lot::RwLock::new(recovered);
+        storage
+            .with_connection(|conn| {
+                conn.execute_batch("DROP TABLE hnsw_checkpoints;")?;
+                Ok(())
+            })
+            .unwrap();
+        let err = crate::search::checkpoint_hnsw_logged(&storage, &shared, "test")
+            .expect_err("checkpoint write failure must be observable");
+        assert!(
+            err.to_string().contains("hnsw_checkpoints"),
+            "unexpected checkpoint error: {err}"
+        );
+    }
+
+    #[test]
+    fn v10_warmup_isolates_same_dimension_models_and_rejects_metric_mismatch() {
+        let storage = Storage::open_in_memory().unwrap();
+        let (tfidf_id, minilm_id) = storage
+            .with_connection(|conn| {
+                // Memory 1 embedded under "tfidf" (4d) and checkpointed under "tfidf".
+                let mut tfidf_hnsw = new_index();
+                let m_tfidf = CreateMemoryInput {
+                    content: "tfidf space memory".to_string(),
+                    memory_type: MemoryType::Todo,
+                    tags: vec![],
+                    metadata: Default::default(),
+                    importance: None,
+                    scope: Default::default(),
+                    workspace: None,
+                    tier: MemoryTier::Permanent,
+                    defer_embedding: true,
+                    ttl_seconds: None,
+                    dedup_mode: Default::default(),
+                    dedup_threshold: None,
+                    event_time: None,
+                    event_duration_seconds: None,
+                    trigger_pattern: None,
+                    summary_of_id: None,
+                    media_url: None,
+                };
+                let id1 = create_memory(conn, &m_tfidf)?.id;
+                enqueue_embedding_job(conn, id1)?;
+                let v1 = vec![1.0, 0.0, 0.0, 0.0];
+                assert!(persist_computed_embedding(
+                    conn,
+                    id1,
+                    "tfidf space memory",
+                    &v1,
+                    "tfidf",
+                )?);
+                tfidf_hnsw.insert(id1, &v1);
+                crate::search::checkpoint_hnsw_to_db(conn, &tfidf_hnsw, "tfidf")?;
+
+                // Memory 2 embedded under "all-MiniLM-L6-v2" with the EXACT SAME dimension (4d)!
+                let m_minilm = CreateMemoryInput {
+                    content: "minilm space memory".to_string(),
+                    ..m_tfidf
+                };
+                let id2 = create_memory(conn, &m_minilm)?.id;
+                enqueue_embedding_job(conn, id2)?;
+                let v2 = vec![0.0, 1.0, 0.0, 0.0];
+                assert!(persist_computed_embedding(
+                    conn,
+                    id2,
+                    "minilm space memory",
+                    &v2,
+                    "all-MiniLM-L6-v2",
+                )?);
+                Ok((id1, id2))
+            })
+            .unwrap();
+
+        // Restarting under "all-MiniLM-L6-v2" (same 4d!) must NOT load the "tfidf" checkpoint
+        // or mix "tfidf" vectors into the "all-MiniLM-L6-v2" HNSW index!
+        let mut minilm_index = new_index();
+        storage
+            .with_connection(|conn| {
+                crate::search::warmup_hnsw_for_model(conn, &mut minilm_index, "all-MiniLM-L6-v2")
+            })
+            .unwrap();
+        assert!(minilm_index.contains(&minilm_id));
+        assert!(
+            !minilm_index.contains(&tfidf_id),
+            "V-10: vectors from another embedding model of identical dimension must never mix"
+        );
+
+        // Metric switch ("tfidf" checkpoint was Cosine; new index is DotProduct):
+        // must reject the Cosine checkpoint and rebuild cleanly in DotProduct metric!
+        let mut dot_index = HnswIndex::new(HnswConfig::new(DIM, VectorMetric::DotProduct));
+        storage
+            .with_connection(|conn| {
+                crate::search::warmup_hnsw_for_model(conn, &mut dot_index, "tfidf")
+            })
+            .unwrap();
+        assert_eq!(dot_index.config().metric, VectorMetric::DotProduct);
+        assert!(dot_index.contains(&tfidf_id));
+        assert!(!dot_index.contains(&minilm_id));
     }
 }

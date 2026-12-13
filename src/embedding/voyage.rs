@@ -66,7 +66,7 @@ mod inner {
         pub fn new(config: VoyageConfig) -> Self {
             Self {
                 config,
-                client: reqwest::Client::new(),
+                client: crate::http_client::loopback_safe_client(),
             }
         }
 

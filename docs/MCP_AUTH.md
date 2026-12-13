@@ -112,7 +112,8 @@ If the limit is exceeded, the server returns `429 Too Many Requests` with
 
 ## Browser Clients
 
-By default, CORS allows localhost origins only. Set `ENGRAM_CORS_ORIGINS` to a
+By default, CORS allows loopback origins (`localhost`, `127.0.0.1`, `[::1]`, any
+port over `http` or `https`) only. Set `ENGRAM_CORS_ORIGINS` to a
 comma-separated allowlist for browser clients:
 
 ```bash
@@ -120,6 +121,24 @@ ENGRAM_CORS_ORIGINS="https://app.example.com,https://admin.example.com"
 ```
 
 Use `ENGRAM_CORS_ORIGINS="*"` only for explicitly open deployments.
+
+### Keyless servers: `Host` and `Origin`
+
+A server started without `ENGRAM_HTTP_API_KEY` accepts only loopback binds, and
+the browser's same-origin policy is then the only thing between it and any web
+page the operator opens. DNS rebinding defeats that policy, so a keyless server
+answers `403` on `POST /mcp`, `POST /v1/mcp` and `GET /v1/events` unless:
+
+- `Host` (when sent) names `localhost`, `127.0.0.1` or `[::1]`, any port, or a
+  name listed in `ENGRAM_HTTP_ALLOWED_HOSTS` (comma-separated, without port);
+- `Origin` (when sent) is a loopback origin (`http` or `https`, any port) while
+  `ENGRAM_CORS_ORIGINS` is unset or blank. Setting `ENGRAM_CORS_ORIGINS` to a
+  comma-separated list **replaces** that default: only the listed origins pass,
+  so add local dev origins such as `http://localhost:5173` explicitly if you
+  still need them. `*` accepts any non-empty origin.
+
+Clients that send neither header are unaffected. A server with an API key does
+not apply this check: the bearer token is its boundary.
 
 ## Fly.io deployment validation (auth + rate limit)
 

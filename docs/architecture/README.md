@@ -5,7 +5,7 @@ A aplicação não executa oito processos em série. Uma chamada pode terminar n
 de acesso, executar **uma** ferramenta ou falhar. O envio para a nuvem é independente.
 CI e verificação do checkout pertencem à engenharia, não ao ciclo de uma memória.
 
-Esta leitura descreve os processos desta revisão, após as mudanças sobre a base `646636f6`. A [matriz de rastreabilidade](rastreabilidade.md) associa
+Esta leitura descreve os processos desta revisão, após as mudanças sobre a base `f37722d9`. A [matriz de rastreabilidade](rastreabilidade.md) associa
 cada decisão selecionada a código, teste e limite da prova. A nota qualitativa do parecer
 original não serve como métrica: o parecer teve acesso apenas a parte do XML.
 
@@ -24,7 +24,7 @@ original não serve como métrica: o parecer teve acesso apenas a parte do XML.
 | [P03 · Busca](as-is/P03.bpmn) | Escopo antes do cache. Um acerto exato evita o provedor. Sem vetor, ainda pode haver busca. | [T03](to-be/T03.bpmn) · Formatador comum para os dois acertos; sem unificar a seleção nem o ranking. |
 | [P04 · Retenção](as-is/P04.bpmn) | A prévia já usa as etapas reais com rollback. Omitir `dry_run` **aplica**. Totais contam ações. | [T04](to-be/T04.bpmn) · Prévia e execução comparadas com corte fixo; o arquivamento agora aparece no delta. |
 | [P05 · Delta](as-is/P05.bpmn) | Uma página consome até 10.000 eventos, lê um extra e avança pelo último consumido, mesmo sem linhas vivas. | [T05](to-be/T05.bpmn) · Cursor não é confirmação. Teste com réplica SQLite repete a página após falha, sem duplicar efeitos. |
-| [P06 · Nuvem](as-is/P06.bpmn) | Pedido explícito aceito não é cópia concluída. `Bidirectional` é recusado mesmo com `force`. | [T06](to-be/T06.bpmn) · Consultar a observação local por UUID após reinício. Se ausente, reconciliar antes de repetir. |
+| [P06 · Nuvem](as-is/P06.bpmn) | Pedido explícito aceito não é cópia concluída. `sync` aceita reconciliação offline; tickets são exclusivos de Push e Pull. | [T06](to-be/T06.bpmn) · Consultar a observação local por UUID após reinício. Se ausente, reconciliar antes de repetir. |
 | [P07 · CI local](as-is/P07.bpmn) | `make ci` não é a execução completa de sensores nem o CI remoto. | [T07](to-be/T07.bpmn) · Executar os alvos Core juntos, sem repetir binários. Manter sensores separados. |
 | [P08 · Checkout](as-is/P08.bpmn) | `verify-current` compara o último recibo completo e estável com HEAD e conteúdo local. | [T08](to-be/T08.bpmn) · O fechamento estrito usa o recibo atual sem reescrever o resumo. A autorização de entrega é separada. |
 
@@ -68,8 +68,8 @@ trabalho assíncrono: a resposta ao cliente não espera esse caminho.
 ### P01 · quem pode executar
 
 [HTTP](../../src/mcp/http_transport/mcp_handler.rs#L76) → `handle_request_as` →
-[tools/call](../../src/bin/server.rs#L404) → [dispatch](../../src/mcp/handlers/mod.rs#L144)
-→ política → [workspace persistido](../../src/mcp/workspace_guard.rs#L313) → handler.
+[tools/call](../../src/bin/server.rs#L411) → [dispatch](../../src/mcp/handlers/mod.rs#L144)
+→ política → [workspace persistido](../../src/mcp/workspace_guard.rs#L297) → handler.
 Corpo inválido, credencial inválida, proibição e limite de taxa têm saídas distintas.
 Uma notificação aceita sem ID recebe 202 sem despacho. Uma negativa da ferramenta não
 precisa ser HTTP 403. Métricas também existem nos caminhos de erro; não são um diário
@@ -192,7 +192,11 @@ consumidor exigir entrega durável além do histórico já persistido.
   O teste de retomada usa uma réplica de teste, não um consumidor externo em produção.
 - **Nuvem:** o backend S3 usa a configuração do SDK e a criptografia de conteúdo depende
   da configuração. O pull recusa sobrescrever a base viva. A feature `cloud` inclui `http-client`.
-  `sync()` só aceita o pedido. [`sync_tracked()`](../../src/sync/worker.rs#L295) devolve
+  O retorno de `sync()` confirma apenas o enfileiramento. Em modo bidirecional offline,
+  a linha de base orienta a reconciliação. Sem avanço unilateral comprovado, cópias
+  divergentes geram conflito salvo autorização explícita com `force`. O worker
+  mantém a validação remota e a escrita condicional; a parada espera o worker
+  e só envia alterações pendentes. [`sync_tracked()`](../../src/sync/worker.rs#L313) devolve
   um ticket com UUID e direção. `wait()` separa transferência e registro em SQLite.
   O worker tenta gravar uma observação terminal por UUID em `sync_tasks`. Após reabrir
   a mesma base, [`get_sync_outcome`](../../src/sync/cloud_outcome.rs) distingue sucesso

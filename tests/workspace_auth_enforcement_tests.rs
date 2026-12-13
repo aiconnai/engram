@@ -483,9 +483,34 @@ fn observational_reads_respect_the_write_ceiling() {
 fn palace_visualization_export_requires_write_permission() {
     use engram::mcp::permission::{required_mode_for_call, PermissionMode};
 
+    // Exercise both filesystem policies without changing the environment of
+    // concurrent tests. Each child writes exclusively inside the test directory.
+    const CHILD: &str = "ENGRAM_TEST_PALACE_EXPORT_DIR";
+    let Some(test_dir) = std::env::var_os(CHILD) else {
+        let dir = tempfile::tempdir().unwrap();
+        for confined in [false, true] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "palace_visualization_export_requires_write_permission",
+                ])
+                .env(CHILD, dir.path())
+                .env_remove("ENGRAM_EXPORT_BASE_DIR");
+            if confined {
+                child.env("ENGRAM_EXPORT_BASE_DIR", dir.path());
+            }
+            assert!(child.status().unwrap().success(), "confined={confined}");
+        }
+        return;
+    };
     let ctx = test_ctx();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("palace.txt");
+    let confined = std::env::var_os("ENGRAM_EXPORT_BASE_DIR").is_some();
+    let path = std::path::PathBuf::from(test_dir).join(if confined {
+        "confined.txt"
+    } else {
+        "unconfined.txt"
+    });
     let render = json!({"workspace": OWN_WS, "format": "ascii", "_permission_mode": "read_only"});
     let mut export = render.clone();
     export["output_path"] = json!(path);
@@ -496,7 +521,11 @@ fn palace_visualization_export_requires_write_permission() {
     );
     assert_eq!(
         required_mode_for_call("palace_visualize", &export),
-        PermissionMode::ScopedWrite
+        if confined {
+            PermissionMode::ScopedWrite
+        } else {
+            PermissionMode::Maintenance
+        }
     );
     let rendered = dispatch(&ctx, "palace_visualize", render);
     assert!(rendered["rendered"].is_string(), "{rendered}");
@@ -505,6 +534,12 @@ fn palace_visualization_export_requires_write_permission() {
     assert!(!path.exists());
 
     export["_permission_mode"] = json!("scoped_write");
+    if !confined {
+        let denied = dispatch(&ctx, "palace_visualize", export.clone());
+        assert_eq!(denied["error"]["code"], "permission_denied", "{denied}");
+        assert!(!path.exists());
+        export["_permission_mode"] = json!("maintenance");
+    }
     let written = dispatch(&ctx, "palace_visualize", export);
     assert_eq!(written["rendered"], rendered["rendered"], "{written}");
     assert_eq!(
@@ -1526,6 +1561,18 @@ fn test_lifecycle_and_policy_id_scoped_tools_prevent_foreign_idor() {
             "memory_set_expiration",
             json!({"id": foreign_id, "ttl_seconds": 120, "workspace": OWN_WS}),
         ),
+        (
+            "memory_compress",
+            json!({"id": foreign_id, "workspace": OWN_WS}),
+        ),
+        (
+            "memory_decompress",
+            json!({"id": foreign_id, "workspace": OWN_WS}),
+        ),
+        (
+            "memory_compress_for_context",
+            json!({"ids": [foreign_id], "workspace": OWN_WS}),
+        ),
     ];
 
     for (tool, params) in dispatch_attempts {
@@ -1610,6 +1657,18 @@ fn test_lifecycle_and_policy_id_scoped_tools_prevent_foreign_idor() {
         (
             "memory_set_expiration",
             json!({"id": own_id, "ttl_seconds": 3600, "workspace": OWN_WS}),
+        ),
+        (
+            "memory_compress",
+            json!({"id": own_id, "workspace": OWN_WS}),
+        ),
+        (
+            "memory_decompress",
+            json!({"id": own_id, "workspace": OWN_WS}),
+        ),
+        (
+            "memory_compress_for_context",
+            json!({"ids": [own_id], "workspace": OWN_WS}),
         ),
         (
             "memory_decay",

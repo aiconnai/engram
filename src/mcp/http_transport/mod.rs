@@ -21,7 +21,7 @@ mod request_id;
 mod router;
 mod security_config;
 
-pub use router::serve_http;
+pub use router::{serve_http, serve_http_with_shutdown};
 
 use metrics::HttpTransportMetrics;
 use rate_limit::RateLimiterState;

@@ -6,10 +6,16 @@
 use serde_json::{json, Value};
 
 use super::tools::TOOL_DEFINITIONS;
-use crate::auth::{Permission, PermissionSet, ResourceType, TransportPrincipal};
+#[cfg(test)]
+use crate::auth::PermissionSet;
+use crate::auth::TransportPrincipal;
 use crate::observability::{record_permission_denied, PermissionDeniedReason};
 
-const MODE_ENV: &str = "ENGRAM_PERMISSION_MODE";
+pub(crate) use crate::auth::access::allows_all_workspaces;
+use crate::auth::access::{
+    check_environment_mode, markdown_required_mode, principal_allows_mode,
+    principal_permission_mode, ModeDenial, MODE_ENV,
+};
 
 const ADMIN_TOOLS: &[&str] = &[
     "agent_deregister",
@@ -42,38 +48,7 @@ const MAINTENANCE_TOOLS: &[&str] = &[
     "sync_cleanup",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum PermissionMode {
-    ReadOnly,
-    ScopedWrite,
-    Maintenance,
-    Admin,
-}
-
-impl PermissionMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ReadOnly => "read_only",
-            Self::ScopedWrite => "scoped_write",
-            Self::Maintenance => "maintenance",
-            Self::Admin => "admin",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.trim() {
-            "read_only" => Some(Self::ReadOnly),
-            "scoped_write" => Some(Self::ScopedWrite),
-            "maintenance" => Some(Self::Maintenance),
-            "admin" => Some(Self::Admin),
-            _ => None,
-        }
-    }
-
-    fn allows(self, required: Self) -> bool {
-        self >= required
-    }
-}
+pub use crate::auth::access::PermissionMode;
 
 /// Names the dispatcher routes to the same handler as a catalog tool. They must
 /// be classified exactly like their canonical tool (never fail open).
@@ -83,7 +58,8 @@ const DISPATCH_ALIASES: &[(&str, &str)] = &[
 ];
 
 /// Parameters that make an otherwise read-only tool write. A call carrying a
-/// non-null value other than `false` requires `scoped_write`.
+/// non-null value other than `false` requires at least `scoped_write`. File
+/// exports additionally require the mode determined by `markdown_required_mode`.
 const WRITE_FLAG_PARAMS: &[(&str, &str)] = &[
     ("memory_predict_links", "auto_apply"),
     ("palace_visualize", "output_path"),
@@ -150,6 +126,30 @@ pub fn required_mode(tool_name: &str) -> Option<PermissionMode> {
 pub fn required_mode_for_call(tool_name: &str, params: &Value) -> PermissionMode {
     let base = required_mode(tool_name).unwrap_or(PermissionMode::Admin);
     let canonical = canonical_tool_name(tool_name);
+    // Workspace write permission does not grant arbitrary server filesystem
+    // access. Only the administrator's configured export root permits it.
+    if matches!(
+        canonical,
+        "memory_export_markdown" | "memory_import_markdown"
+    ) {
+        return markdown_required_mode();
+    }
+    // `palace_visualize` is read-only until it is asked to save its rendering
+    // to a server path; that is the same filesystem write as a Markdown export.
+    if canonical == "palace_visualize"
+        && params
+            .get("output_path")
+            .is_some_and(|value| !value.is_null())
+    {
+        return markdown_required_mode();
+    }
+    // The query image is read from a server path. Without a configured media
+    // root nothing confines that read, so it needs the same elevated mode as
+    // unconfined Markdown filesystem access. With a root, the handler
+    // canonicalizes and confines the path (no `..` or symlink escape).
+    if canonical == "memory_search_by_image" && !media_base_dir_configured() {
+        return base.max(PermissionMode::Maintenance);
+    }
     let writes = WRITE_FLAG_PARAMS
         .iter()
         .filter(|(tool, _)| *tool == canonical)
@@ -163,6 +163,11 @@ pub fn required_mode_for_call(tool_name: &str, params: &Value) -> PermissionMode
     } else {
         base
     }
+}
+
+/// Whether `ENGRAM_MEDIA_BASE_DIR` confines server-side media reads.
+fn media_base_dir_configured() -> bool {
+    std::env::var("ENGRAM_MEDIA_BASE_DIR").is_ok_and(|root| !root.trim().is_empty())
 }
 
 fn permission_denial_for_call(
@@ -196,19 +201,15 @@ pub fn permission_denial_from_env(tool_name: &str) -> Option<Value> {
 }
 
 fn permission_denial_from_env_for_call(tool_name: &str, params: &Value) -> Option<Value> {
-    let raw = match std::env::var(MODE_ENV) {
-        Ok(value) if !value.trim().is_empty() => value,
-        Ok(_) | Err(std::env::VarError::NotPresent) => return None,
-        Err(std::env::VarError::NotUnicode(_)) => {
-            return Some(invalid_permission_mode(tool_name, "<non-unicode>"));
+    match check_environment_mode(required_mode_for_call(tool_name, params)) {
+        Ok(()) => None,
+        Err(ModeDenial::InvalidConfiguration(raw)) => {
+            Some(invalid_permission_mode(tool_name, &raw))
         }
-    };
-
-    let Some(mode) = PermissionMode::parse(&raw) else {
-        return Some(invalid_permission_mode(tool_name, &raw));
-    };
-
-    permission_denial_for_call(tool_name, params, mode)
+        Err(ModeDenial::Insufficient { current, required }) => {
+            Some(permission_denied(tool_name, current, required))
+        }
+    }
 }
 
 /// Returns the active permission mode configured in the process environment, if any.
@@ -255,7 +256,7 @@ fn status_report_for(active: Option<PermissionMode>, target_tool: Option<&str>) 
     let active_str = active.map(|m| m.as_str()).unwrap_or("unconstrained");
 
     if let Some(tool) = target_tool {
-        let req = required_mode(tool);
+        let req = required_mode(tool).map(|_| required_mode_for_call(tool, &Value::Null));
         let allowed = match (active, req) {
             (Some(act), Some(r)) => act.allows(r),
             (None, _) => true,
@@ -287,6 +288,7 @@ fn status_report_for(active: Option<PermissionMode>, target_tool: Option<&str>) 
                 .iter()
                 .filter(|t| {
                     required_mode(t.name)
+                        .map(|_| required_mode_for_call(t.name, &Value::Null))
                         .map(|r| act.allows(r))
                         .unwrap_or(false)
                 })
@@ -869,38 +871,7 @@ pub(crate) fn requests_all_workspaces(params: &Value) -> bool {
     }
 }
 
-pub(crate) fn allows_all_workspaces(principal: &TransportPrincipal) -> bool {
-    !matches!(principal, TransportPrincipal::AnonymousLoopback(_))
-        && principal.allows_workspace(None)
-}
-
-fn principal_allows_mode(principal: &TransportPrincipal, required: PermissionMode) -> bool {
-    let permissions = &principal.auth_context().permissions;
-    match required {
-        PermissionMode::ReadOnly => {
-            permissions.has_permission(Permission::Read, ResourceType::Memory)
-        }
-        PermissionMode::ScopedWrite => {
-            permissions.has_permission(Permission::Write, ResourceType::Memory)
-        }
-        PermissionMode::Maintenance | PermissionMode::Admin => {
-            permissions.has_permission(Permission::Admin, ResourceType::System)
-        }
-    }
-}
-
-fn principal_permission_mode(permissions: &PermissionSet) -> PermissionMode {
-    if permissions.has_permission(Permission::Admin, ResourceType::System) {
-        PermissionMode::Admin
-    } else if permissions.has_permission(Permission::Write, ResourceType::Memory) {
-        PermissionMode::ScopedWrite
-    } else {
-        PermissionMode::ReadOnly
-    }
-}
-
 fn invalid_permission_mode(tool_name: &str, raw: &str) -> Value {
-    record_permission_denied(PermissionDeniedReason::InvalidModeConfig);
     json!({
         "error": {
             "code": "invalid_permission_mode",
@@ -912,6 +883,9 @@ fn invalid_permission_mode(tool_name: &str, raw: &str) -> Value {
         }
     })
 }
+
+#[cfg(test)]
+pub(crate) static MEDIA_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -1064,6 +1038,32 @@ mod tests {
         assert!(allowed.is_none());
         assert!(denied.is_some());
         assert!(private.is_some());
+    }
+
+    #[test]
+    fn palace_visualize_with_output_path_is_a_filesystem_write() {
+        let render_only = json!({"workspace": "default"});
+        let save = json!({"workspace": "default", "output_path": "/tmp/palace.html"});
+
+        assert_eq!(
+            required_mode_for_call("palace_visualize", &render_only),
+            PermissionMode::ReadOnly
+        );
+        // scoped_write inside ENGRAM_EXPORT_BASE_DIR, maintenance otherwise.
+        assert!(required_mode_for_call("palace_visualize", &save) >= PermissionMode::ScopedWrite);
+        assert_eq!(
+            required_mode_for_call("palace_visualize", &json!({"output_path": null})),
+            PermissionMode::ReadOnly
+        );
+
+        let anonymous = TransportPrincipal::anonymous_loopback();
+        assert!(
+            check_tool_authorization(None, "palace_visualize", &render_only, Some(&anonymous))
+                .is_none()
+        );
+        assert!(
+            check_tool_authorization(None, "palace_visualize", &save, Some(&anonymous)).is_some()
+        );
     }
 
     #[test]
@@ -1299,6 +1299,97 @@ mod tests {
         // Unconstrained process: nothing is denied.
         let open = status_report_for(None, Some("memory_predict_links"));
         assert_eq!(open["allowed_with_write_flags"], true);
+
+        // `palace_visualize` surfaces `output_path` in `write_flag_params` and escalates
+        // to `markdown_required_mode` (`maintenance` when ENGRAM_EXPORT_BASE_DIR is unset,
+        // `scoped_write` when set).
+        let palace_ro = status_report_for(Some(PermissionMode::ReadOnly), Some("palace_visualize"));
+        assert_eq!(palace_ro["required_mode"], "read_only");
+        assert_eq!(palace_ro["allowed"], true);
+        assert_eq!(palace_ro["write_flag_params"], json!(["output_path"]));
+        assert!(matches!(
+            palace_ro["required_mode_with_write_flags"].as_str(),
+            Some("maintenance" | "scoped_write")
+        ));
+        assert_eq!(palace_ro["allowed_with_write_flags"], false);
+    }
+
+    /// Run `body` with `ENGRAM_MEDIA_BASE_DIR` set to `value` (or removed),
+    /// restoring the previous value afterwards.
+    fn with_media_base_dir<T>(value: Option<&str>, body: impl FnOnce() -> T) -> T {
+        let _guard = super::MEDIA_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = std::env::var_os("ENGRAM_MEDIA_BASE_DIR");
+        match value {
+            Some(v) => std::env::set_var("ENGRAM_MEDIA_BASE_DIR", v),
+            None => std::env::remove_var("ENGRAM_MEDIA_BASE_DIR"),
+        }
+        let out = body();
+        match previous {
+            Some(v) => std::env::set_var("ENGRAM_MEDIA_BASE_DIR", v),
+            None => std::env::remove_var("ENGRAM_MEDIA_BASE_DIR"),
+        }
+        out
+    }
+
+    #[test]
+    fn search_by_image_without_media_base_dir_requires_maintenance() {
+        let params = json!({"image_path": "/etc/hosts"});
+        for unset in [None, Some(""), Some("   ")] {
+            with_media_base_dir(unset, || {
+                assert_eq!(
+                    required_mode_for_call("memory_search_by_image", &params),
+                    PermissionMode::Maintenance,
+                    "unconfined server path read must be elevated (base dir {unset:?})"
+                );
+                let denial = permission_denial_for_call(
+                    "memory_search_by_image",
+                    &params,
+                    PermissionMode::ScopedWrite,
+                )
+                .expect("scoped_write must not read arbitrary server paths");
+                assert_eq!(denial["error"]["code"], "permission_denied");
+                assert_eq!(denial["error"]["required_mode"], "maintenance");
+                assert!(permission_denial_for_call(
+                    "memory_search_by_image",
+                    &params,
+                    PermissionMode::Maintenance
+                )
+                .is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn search_by_image_with_media_base_dir_stays_read_only() {
+        with_media_base_dir(Some("/tmp"), || {
+            let params = json!({"image_path": "/tmp/q.png"});
+            assert_eq!(
+                required_mode_for_call("memory_search_by_image", &params),
+                PermissionMode::ReadOnly
+            );
+            assert!(permission_denial_for_call(
+                "memory_search_by_image",
+                &params,
+                PermissionMode::ReadOnly
+            )
+            .is_none());
+        });
+    }
+
+    #[test]
+    fn other_read_only_tools_ignore_media_base_dir() {
+        with_media_base_dir(None, || {
+            assert_eq!(
+                required_mode_for_call("memory_get", &Value::Null),
+                PermissionMode::ReadOnly
+            );
+            assert_eq!(
+                required_mode_for_call("memory_list_media", &Value::Null),
+                PermissionMode::ReadOnly
+            );
+        });
     }
 
     #[test]

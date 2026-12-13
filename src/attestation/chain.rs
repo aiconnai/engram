@@ -166,7 +166,7 @@ impl AttestationChain {
 
             record.record_hash = Self::compute_record_hash_v2(&record);
 
-            // M3 (key zeroization): `SigningKey` is `ZeroizeOnDrop` in ed25519-dalek 2.x,
+            // M3 (key zeroization): `SigningKey` is `ZeroizeOnDrop` in ed25519-dalek 2.x/3.x,
             // so the copy created from `key_bytes` is zeroed when it drops here.
             // The caller's source buffer (the `sign_key: Option<&[u8; 32]>` argument)
             // is NOT zeroed automatically. Callers that own the key material should

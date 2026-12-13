@@ -56,7 +56,7 @@ engram/
 
 <!-- [inferred] -->
 - **Python:** 3.11+ recommended
-- **Node.js:** 18+ recommended
+- **Node.js:** 22.12+ recommended
 - **Rust:** stable toolchain
 
 ---
@@ -116,16 +116,20 @@ cargo test
 
 ## Code Architecture
 
-<!-- [placeholder] -->
+The Rust core separates canonical SQLite storage, retrieval, MCP adapters and background work.
+Markdown export/import share `src/portability/markdown/`; CLI and MCP adapt that core.
 
 ### Patterns
-<!-- Ex: MVC, Clean Architecture, Event-driven, Layered, etc. -->
+Keep database transactions local and bounded; perform filesystem/network preparation first.
+Enforce transport/workspace policy in adapters and stored-workspace checks at the data boundary.
 
 ### Key Modules
-<!-- List the main modules/packages and their responsibilities -->
+`storage` owns canonical data; `search`/`embedding` derive retrieval state; `mcp` exposes tools.
+`intelligence`, `hooks` and `sync` handle consolidation, lifecycle and optional replication.
 
 ### Data Flow
-<!-- Describe the primary data flow of the application -->
+MCP/HTTP/gRPC → permission/workspace guard → domain/storage → response.
+CLI invokes the same domain core. Cloud backup uses SQLite snapshots.
 
 ---
 
@@ -205,20 +209,23 @@ Spinning without progress is the most expensive failure mode. Detecting it early
 
 ## Active Risks
 
-State on `main` after the remediation stack (#244–#262) merged on 2026-10-27. Detail: `docs/harness/risk-register.yaml`, `docs/harness/known-issues/`.
+State after v0.24.0 (`f4be2c40`), PRs #278–#286, and prepared `v0.24.1` candidate; readiness: `docs/releases/v0.24.1-readiness.md`.
+Risk disposition and receipt scopes: `docs/harness/risk-register.yaml`, `docs/harness/known-issues/`.
 
-- **Authz regression from `e04d3307`** (RISK-0003): a restricted principal could write to a foreign workspace via `memory_create_batch` / `memory_ingest_fact_batch`. Fixed on `main` via #247, #254 and #255 (`c50b552e`, `f53b75a0`, gRPC e2e `83e3816c`); stays listed until the post-gate receipt.
-- **Unredacted logs** (RISK-0002): sync/cloud, hooks, multimodal and watcher were swept (41 sites, capture tests); the rest of the repository still needs a sweep; use `observability::redact` in new logs.
-- **No required review on `main`** (D8, RISK-0006): `enforce_admins=false`, no PR review rule; human merge is process, not a technical control. The 2026-10-27 stack was merged by Claude under an explicit owner exception.
-- **C4 SQLite descriptor-bound open** (RISK-0007): the ADR is still *Proposed*; Invariant #27 mitigates by path only.
-- **Advisories** (RISK-0008): resolved on `main` via #246 (`cargo audit` 0 vulnerabilities, `cargo deny` ok, no new exception; 2 governed exceptions expire 2026-12-31). `Security Audit` and `Cargo Deny` are green on `main` again since 2026-10-27.
-- **Evidence provenance** (RISK-0009): the 2026-10-14 verdict and the sunset review are PASS without a human receipt; `.sensors-log` has no row from 2026-09-03 to 2026-10-23.
+- **Authz regression from `e04d3307`** (RISK-0003): fixed via #247, #254 and #255; stays listed until the post-gate receipt.
+- **Keyless HTTP, read-only, and scope gaps** (A-1..A-7, Q-A): fixed across #268 and the 2026-11-12 pre-`v0.24.0` candidate (`Host`/`Origin` + `CorsLayer` loopback alignment, `palace_visualize` write gating/atomic writes/`write_flag_params`, `ENGRAM_MEDIA_BASE_DIR` confinement on `memory_search_by_image`, workspace-scoped `/v1/events`, context assembly/graph confinement, `memory_digest`/`harness_status`/`memory_agent_status` guards, compression `ID_SCOPED_TOOLS`, single-ID `decay`, and `read_only` hook suppression).
+- **False success** (B-1/B-2): `memory_consolidate_batch` is report-only and `memory_embedding_migrate` refuses writes unless `dry_run=true` since #270; real merge and re-embedding are not implemented (`B-3`/`B-4` archival bookkeeping fixed in #279; `context_quality` schema/workspace SQL fixed 2026-11-19).
+- **Unredacted logs** (RISK-0002): sync/cloud, hooks, multimodal and watcher swept; use `observability::redact` in new logs.
+- **No required review on `main`** (D8, RISK-0006): `enforce_admins=false`, no PR review rule; H1 human receipts remain pending for the 2026-10-27 stack, #266-#285, and #286.
+- **C4 SQLite descriptor-bound open** (RISK-0007): ADR still *Proposed*; Invariant #27 mitigates by path/inode checks.
+- **Advisories** (RISK-0008): #267/#277/#284/#285/#286 fixed `rusqlite`/`rustix`/`quinn-*`/`url 2.5.9`/`ttf-parser` (`lopdf 0.47`)/`curve25519-dalek 5.1.0` (`ed25519-dalek 3.0`)/`paste` (`tokenizers 1.0.0-rc.5`, `.cargo/audit.toml` `ignore = []`); 1 governed exception (`chrono` `RUSTSEC-2026-0543` from #281) expires `2026-12-31` (plan: `docs/harness/plans/2026-11-19-rustsec-2026-12-31-remediation-plan.md`). Secret scanning, push protection, Dependabot and private vulnerability reporting enabled 2026-11-10.
+- **Markdown export/import advisories & registries** (RISK-0010, RISK-0011): fixes shipped in GitHub Release `v0.24.0` (`f4be2c40`) with advisories `GHSA-8xxr-p5q8-c7cg` and `GHSA-6q7w-w273-gq6p` published `2026-11-14` (SDK repo URLs aligned in #280); registry packages (`crates.io` `0.21.1`, PyPI `0.4.0`, npm `0.3.0`, Homebrew `0.21.2`) and `H1` receipts remain open.
+- **Evidence provenance** (RISK-0009): several PASS verdicts lack a human H1 receipt.
 
 ---
 
 ## Formatting Standards
 
-<!-- [placeholder] -->
 - Use consistent indentation (spaces or tabs, not mixed)
 - Maximum line length: 100 characters
 - Files end with a single newline
@@ -243,7 +250,6 @@ Before writing any code, announce:
 
 Before starting any task:
 
-<!-- [placeholder] -->
 - [ ] Read ERRORS_AND_LESSONS.md for known pitfalls
 - [ ] Check if a local CLAUDE.md exists in the working directory
 - [ ] Understand the existing code before making changes
@@ -281,18 +287,11 @@ git worktree list                 # see all active worktrees
 
 ## Provenance
 
-Content in this file was assembled from:
-
-- `README.md`
-- hand corrections of 2026-10-26 (structure, commands, Key Decisions, Active Risks)
-
-Sections containing `migrated` in a comment came from existing files — verify accuracy.
-Sections containing `inferred` were detected from project structure — may need correction.
-Sections containing `placeholder` need manual input.
+Assembled from `README.md` and hand updates through 2026-11-29 (commands, Key Decisions, Active Risks).
 
 ---
 
 ## Document Information
 
-**Last Updated:** 2026-10-26
+**Last Updated:** 2026-11-29
 **Generated by:** claude-primer v1.8.1

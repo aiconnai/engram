@@ -231,7 +231,7 @@ impl LangfuseClient {
     /// Create a new Langfuse client
     pub fn new(config: LangfuseConfig) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: crate::http_client::loopback_safe_client(),
             config,
         }
     }

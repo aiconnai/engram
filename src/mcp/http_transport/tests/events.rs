@@ -6,6 +6,7 @@ use super::super::events::{
     authorized_workspace_filter, event_type_to_str, parse_event_type, realtime_event_to_sse,
     EventsQuery, SSE_RETRY_MS,
 };
+use crate::auth::TransportPrincipal;
 use crate::realtime::{EventType, RealtimeEvent};
 
 #[test]
@@ -387,3 +388,34 @@ async fn sse_replay_and_live_events_share_the_authorized_workspace() {
 }
 
 // ---- H2: constant-time token comparison --------------------------------
+
+#[test]
+fn anonymous_stream_without_workspace_is_confined_to_default() {
+    let anonymous = TransportPrincipal::anonymous_loopback();
+    let filter = authorized_workspace_filter(&anonymous, None)
+        .unwrap()
+        .expect("anonymous must be scoped");
+    assert_eq!(filter, "default");
+
+    let private = RealtimeEvent::memory_created(1, "secret".to_string(), "private");
+    let public = RealtimeEvent::memory_created(2, "hello".to_string(), "default");
+    assert_ne!(private.workspace(), Some(filter.as_str()));
+    assert_eq!(public.workspace(), Some(filter.as_str()));
+
+    // An event that names no workspace cannot be attributed, so it is withheld.
+    let mut unattributed = RealtimeEvent::memory_created(3, "x".to_string(), "default");
+    unattributed.data = None;
+    assert_eq!(unattributed.workspace(), None);
+}
+
+#[test]
+fn process_bearer_stream_without_workspace_stays_global() {
+    let owner = TransportPrincipal::from_process_bearer(Some("Bearer secret"), "secret").unwrap();
+    assert_eq!(authorized_workspace_filter(&owner, None), Ok(None));
+    assert_eq!(
+        authorized_workspace_filter(&owner, Some("alpha"))
+            .unwrap()
+            .as_deref(),
+        Some("alpha")
+    );
+}

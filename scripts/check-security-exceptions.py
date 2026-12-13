@@ -18,7 +18,7 @@ import argparse
 import dataclasses
 import sys
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Final
 
@@ -32,6 +32,7 @@ AUDIT_WARNING: Final = "cargo-audit:allowed-warning"
 DENY_IGNORE: Final = "cargo-deny:ignore"
 ALLOWED_TOOLS: Final = frozenset({AUDIT_IGNORE, AUDIT_WARNING, DENY_IGNORE})
 PDF_ADVISORY: Final = "RUSTSEC-2026-0192"
+PASTE_ADVISORY: Final = "RUSTSEC-2024-0436"
 MAX_HORIZON_DAYS: Final = 90
 
 
@@ -122,9 +123,18 @@ def local_date(table, key: str, advisory: str) -> date:
     """Read a required TOML local-date."""
 
     value = table.get(key)
-    if not isinstance(value, date):
+    if not isinstance(value, date) or isinstance(value, datetime):
         raise CheckError(f"{advisory}: missing TOML date {key}")
     return value
+
+
+def parse_as_of(path: Path) -> date:
+    """Read required [metadata].as_of review date from governed exception config."""
+
+    metadata = read_toml(path).get("metadata")
+    if not isinstance(metadata, dict):
+        raise CheckError("config must contain a [metadata] table with as_of")
+    return local_date(metadata, "as_of", "[metadata]")
 
 
 def parse_record(table) -> ExceptionRecord:
@@ -204,6 +214,24 @@ def cargo_deny_ban_skips(path: Path) -> frozenset[str]:
     return frozenset(skipped)
 
 
+def locked_crates(path: Path) -> frozenset[str]:
+    """Read package names from Cargo.lock."""
+
+    packages = read_toml(path).get("package", [])
+    if not isinstance(packages, list) or not packages:
+        raise CheckError(f"{path}: missing non-empty [[package]] list")
+    names: set[str] = set()
+    for entry in packages:
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("name"), str)
+            or not entry["name"].strip()
+        ):
+            raise CheckError(f"{path}: [[package]] entry missing non-empty name")
+        names.add(entry["name"])
+    return frozenset(names)
+
+
 def mapped(records: tuple[ExceptionRecord, ...], tool: str) -> frozenset[str]:
     """Return advisory IDs mapped to a tool."""
 
@@ -222,10 +250,15 @@ def validate_records(
     deny_ignores: frozenset[str],
     deny_skips: frozenset[str],
     today: date,
+    *,
+    as_of: date | None = None,
+    lockfile_crates: frozenset[str] | None = None,
 ) -> None:
     """Validate ownership, expiry, parity, and scoped PDF classification."""
 
     errors: list[str] = []
+    if as_of is not None and as_of > today:
+        errors.append(f"[metadata].as_of ({as_of.isoformat()}) cannot be in the future")
     if deny_skips:
         errors.append(f"cargo-deny bans skip/skip-tree entries are not allowed: {show(deny_skips)}")
     for record in records:
@@ -236,6 +269,16 @@ def validate_records(
                 f"{record.advisory}: expiry {record.expires.isoformat()} is more than "
                 f"{MAX_HORIZON_DAYS} days ahead; renewals need fresh review"
             )
+        if as_of is not None:
+            if record.expires < as_of:
+                errors.append(
+                    f"{record.advisory}: expired on {record.expires.isoformat()} before [metadata].as_of ({as_of.isoformat()})"
+                )
+            if record.expires > as_of + timedelta(days=MAX_HORIZON_DAYS):
+                errors.append(
+                    f"{record.advisory}: expiry {record.expires.isoformat()} is more than "
+                    f"{MAX_HORIZON_DAYS} days ahead of [metadata].as_of ({as_of.isoformat()})"
+                )
         if not record.owner.strip():
             errors.append(f"{record.advisory}: missing owner")
         if AUDIT_WARNING in record.tools and AUDIT_IGNORE in record.tools:
@@ -255,9 +298,9 @@ def validate_records(
             f"deny-only={show(deny_ignores - deny_mapped)}"
         )
     pdf_records = [record for record in records if record.advisory == PDF_ADVISORY]
-    if len(pdf_records) != 1:
-        errors.append(f"{PDF_ADVISORY}: exactly one governed PDF record is required")
-    else:
+    if len(pdf_records) > 1:
+        errors.append(f"{PDF_ADVISORY}: at most one governed PDF record is allowed")
+    elif len(pdf_records) == 1:
         pdf = pdf_records[0]
         if AUDIT_IGNORE in pdf.tools or DENY_IGNORE in pdf.tools:
             errors.append(f"{PDF_ADVISORY}: must not be globally ignored")
@@ -265,6 +308,17 @@ def validate_records(
             errors.append(f"{PDF_ADVISORY}: must be classified as cargo-audit allowed warning")
         if not pdf.feature_gated or pdf.default_graph or "pdf" not in pdf.feature.lower():
             errors.append(f"{PDF_ADVISORY}: must be pdf feature-gated and absent from default graph")
+    elif lockfile_crates is not None and "ttf-parser" in lockfile_crates:
+        errors.append(
+            f"{PDF_ADVISORY}: ttf-parser is present in Cargo.lock without a governed PDF record"
+        )
+    paste_records = [record for record in records if record.advisory == PASTE_ADVISORY]
+    if len(paste_records) > 1:
+        errors.append(f"{PASTE_ADVISORY}: at most one governed paste record is allowed")
+    elif len(paste_records) == 0 and lockfile_crates is not None and "paste" in lockfile_crates:
+        errors.append(
+            f"{PASTE_ADVISORY}: paste is present in Cargo.lock without a governed record"
+        )
     if errors:
         raise CheckError("\n".join(errors))
 
@@ -290,6 +344,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--audit-config", default=Path(".cargo/audit.toml"), type=Path)
     parser.add_argument("--deny-config", default=Path("deny.toml"), type=Path)
+    parser.add_argument("--lockfile", default=Path("Cargo.lock"), type=Path)
     parser.add_argument("--self-test-expired", action="store_true")
     parser.add_argument("--self-test-missing-owner", action="store_true")
     return parser.parse_args()
@@ -312,6 +367,8 @@ def main() -> int:
                 advisory_ignores(args.deny_config),
                 cargo_deny_ban_skips(args.deny_config),
                 date.today(),
+                as_of=parse_as_of(args.config),
+                lockfile_crates=locked_crates(args.lockfile),
             )
             print(f"security exception check: PASS ({len(records)} governed records)")
     except CheckError as exc:

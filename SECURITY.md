@@ -2,9 +2,20 @@
 
 ## Supported Versions
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 0.1.x   | :white_check_mark: |
+Security fixes land on `main` and ship in the next release. Only the latest
+released minor version receives them; older versions should upgrade.
+
+| Version | Supported |
+| ------- | --------- |
+| Latest release (see [Releases](https://github.com/aiconnai/engram/releases)) | :white_check_mark: |
+| Older releases | :x: |
+
+Release status and channel verification are tracked in [CHANGELOG.md](CHANGELOG.md),
+[docs/releases/v0.24.0-readiness.md](docs/releases/v0.24.0-readiness.md), and
+[docs/releases/channel-matrix.toml](docs/releases/channel-matrix.toml): `v0.24.0`
+is the latest published GitHub Release (at commit `f4be2c40`); `GHSA-8xxr-p5q8-c7cg`
+and `GHSA-6q7w-w273-gq6p` are published, while external package registries (`crates.io`,
+PyPI, npm, Homebrew) remain on prior versions pending a separate publication decision.
 
 ## Reporting a Vulnerability
 
@@ -14,7 +25,7 @@ We take security vulnerabilities seriously. If you discover a security issue, pl
 
 **DO NOT** open a public GitHub issue for security vulnerabilities.
 
-Instead, please report security issues via GitHub's private vulnerability reporting:
+Instead, please report security issues via GitHub's private vulnerability reporting (enabled for this repository):
 
 1. Go to the [Security tab](https://github.com/aiconnai/engram/security)
 2. Click "Report a vulnerability"

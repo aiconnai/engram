@@ -332,13 +332,18 @@ async fn rejected_enqueue_and_accepted_but_unreported_transfer_are_distinct() {
         .await
         .unwrap();
     timeout(DEADLINE, gate.arrived.notified()).await.unwrap();
-    worker.stop().await.unwrap();
+    // Poll once to enqueue Stop while the first push is held at the gate.
+    // Stop cannot acknowledge until the worker has completed the push.
+    let stop = worker.stop();
+    tokio::pin!(stop);
+    assert!(futures::poll!(&mut stop).is_pending());
     let queued_after_stop = worker
         .sync_tracked(SyncDirection::Pull, false)
         .await
         .unwrap();
     let queued_id = queued_after_stop.id();
     gate.resume.notify_one();
+    timeout(DEADLINE, stop).await.unwrap().unwrap();
 
     let completion = timeout(DEADLINE, first.wait()).await.unwrap().unwrap();
     assert!(completion.transfer.is_ok());
@@ -352,8 +357,8 @@ async fn rejected_enqueue_and_accepted_but_unreported_transfer_are_distinct() {
         .is_err());
     assert_eq!(
         store.put_attempts(),
-        2,
-        "explicit push + pre-existing final push at Stop"
+        1,
+        "Stop must not re-upload an already completed push"
     );
     assert!(get_sync_outcome(&conn.lock(), queued_id).unwrap().is_none());
     let rows = conn
@@ -364,6 +369,6 @@ async fn rejected_enqueue_and_accepted_but_unreported_transfer_are_distinct() {
         .unwrap();
     assert_eq!(
         rows, 1,
-        "the final untracked push must not write ticket outcomes"
+        "the dropped request must not write a ticket outcome"
     );
 }

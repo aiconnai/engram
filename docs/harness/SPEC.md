@@ -59,6 +59,34 @@ publicação, envio de avisos, deleções ou settings. Os limites históricos ac
 à frente WT5 original; este follow-up inclui os testes, o fix de scoping e os defeitos confirmados do gerador
 de metadados de SDK ali delimitados.
 
+## Follow-up autorizado — 2026-11-01, P0 export Markdown
+
+Owner autorizou seguir no P0 independente após o plano v3. Correção local sobre main revalidada,
+testes RED/GREEN, paths/permissões/expiração/integridade/atomicidade e catálogo/reference, com
+verificação no candidato. [Log](progress/2026-11-01-markdown-export-safety.md),
+[canvas](canvas/2026-11-01-markdown-export-safety.md). Tag 0.24.0 aguarda resultado; sem autorização
+de push/PR/merge/tag/publicação, configs reais, RFC0004a ou programa inteiro de evolução.
+
+Follow-up da revisão: corrigir compatibilidade das tags e custo de sincronização na branch export,
+revalidar em Linux/macOS e registrar RISK-0011 para import em candidato separado. Sem ampliar para
+projeção Git. [Log retomável](progress/2026-11-01-markdown-portability-followup.md).
+
+RISK-0011: branch local separada `fix/markdown-import-safety`, baseada no export `9bca4efa`.
+Leitura ancorada limitada, modo conforme raiz e autorização/classificação/aplicação transacionais;
+fixtures temporárias com principals reais antes da correção. [Canvas](canvas/2026-11-01-markdown-import-safety.md)
+e [log](progress/2026-11-01-markdown-import-safety.md). Mesmos limites operacionais do P0.
+
+## Follow-up autorizado — release closeout, 2026-11-07
+
+Owner pediu executar a sequência revisada após a avaliação de07/11: candidato isolado baseado
+no fix SDK2c7544db sobre main7ca7a9b8, reconciliação documental/risco e evidência local para
+decisão final. [Plano](plans/2026-11-07-release-closeout.md),
+[canvas](canvas/2026-11-07-release-closeout.md). Inclui o defeito CDPATH reproduzido no verificador,
+seus testes e a documentação útil do passo6. Sem Rust/API/schema/versões ou novos gates.
+H1 humano continua necessário antes de upstream; merge/tag/publicação/notices/settings/cleanup
+mantêm decisão própria. A [evolução v4](plans/2026-11-07-engram-evolution-plan-v4.md) atualiza
+base/dependências; não aceita RFC0004a nem inicia experimentos ou execução operacional.
+
 ## Tarefa anterior: Turso/libSQL sunset v0.24.0
 
 - **Status**: implementação concluída e commitada em `08cb17a4` (2026-10-23); sensores completos PASS
@@ -214,3 +242,222 @@ O plano `docs/harness/plans/2026-06-05-engram-harness-improvement-execution-plan
 ---
 
 **Nota**: Este SPEC é mutável durante a sprint. Atualizações de escopo vão para o log de progresso e (quando relevante) para um novo version do SPEC com nota de data. Invariants do harness não mudam sem ADR + gates anteriores.
+
+## Follow-up local — candidato integrado Markdown, 2026-11-01
+
+Combinar remediação646636f6 com import1faa5c6f em worktree/branch nova; reter79889460 e hardening,
+validar CLI/SDKs/MCP review default, omitir entradas ocultas do vault, rodar gates no candidato.
+[Log](progress/2026-11-01-markdown-release-integration.md), [canvas](canvas/2026-11-01-markdown-release-integration.md).
+Sem publicar, alterar branch principal ou renovar mandato remoto da branch anterior.
+
+## Follow-up autorizado — Markdown architecture (2026-11-02)
+
+Owner approved local deepening of Markdown export/import together, preserving
+public behavior and extracting only shared auth policy. Separate worktree based
+on 60ed4eec; [plan](plans/2026-11-02-markdown-portability-core.md) and
+[evidence](progress/2026-11-02-markdown-portability-core.md). No remote authority added.
+
+## Release execution follow-up — missing artifact signer, 2026-11-07
+
+Owner requested publication after PR265 merge. Preflight on85502ad8 found the Core
+workflow calls a helper removed in3128d444. Bounded local restoration, real bundle
+regressions in the existing packaging suite, cleanup/strict envelope checks, docs
+and verification are authorized necessary remediation. [Canvas](canvas/2026-11-07-release-attestation-helper.md).
+No Rust/API/schema/versions or governance implementation changes. Tag/upload waits
+for a fixed reviewed candidate and protected-publication configuration.
+
+## Follow-up local — RUSTSEC-2026-0459 (2026-11-10)
+
+Delegated by the read-only main review of 2026-11-09 (`85502ad8`): update `rusqlite` so both
+lockfiles carry `libsqlite3-sys >= 0.39.0`. Scope: `Cargo.toml`, `Cargo.lock`, `fuzz/Cargo.lock`
+and mechanical compile/test fallout; no schema, MCP, SDK, other dependency or advisory exception.
+[Log](progress/2026-10-26-remediation.md#rustsec-2026-0459-rusqlite-update--2026-11-10).
+Local commits only: push, PR, merge, tag, publication and GitHub settings await the owner.
+
+## Follow-up autorizado — remediação pré-v0.24.0 (Opção A + fechamento PR #277, 2026-11-12 / 2026-11-13)
+
+Após os merges autorizados pelo owner dos PRs `#266`–`#276` em `main` até `37ef480a` (`#266` helper de
+assinatura, `#267` `rusqlite` `0.41.1`, `#268` A-1..A-4, `#270` B-1/B-2, `#274` `vitest` `5.1.0` /
+`@types/node` `22`, `#275` `SECURITY.md`/`CLAUDE.md`, `#276` `CHANGELOG.md`) e habilitação de
+controles GitHub (private vulnerability reporting, secret scanning + push protection, Dependabot e
+rascunhos privados `GHSA-8xxr-p5q8-c7cg` / `GHSA-6q7w-w273-gq6p`), a revisão de prontidão
+`85502ad8..37ef480a` identificou 13 achados e guardas pendentes pré-tag. O owner escolheu a **Opção A**
+(`Node >= 22.12`, worktree isolado sobre `origin/main` `37ef480a`, abertura do PR `#277`) e, após a
+publicação de 4 advisories RustSec em 2026-11-13, autorizou explicitamente (`A1` + `A2`, chat):
+- **Escopo autorizado**: corrigir os 13 achados de `85502ad8..37ef480a`, o bloqueio de overwrite
+  cross-workspace no import Markdown (`GHSA-6q7w-w273-gq6p`), `A-5`/`A-6`/`A-7`/`Q-A`, compressão em
+  `ID_SCOPED_TOOLS`, `decay` single-ID, modo `read_only` nos hooks, `refs/remotes/origin/main`
+  canônico em `verify-release-tag.sh`/`sdk-release.yml`, paridade SDKs Python/TypeScript, atualização do
+  `Cargo.lock` para `rustix 1.1.6` (`RUSTSEC-2026-0486`), `quinn-proto 0.11.19` (`RUSTSEC-2026-0523`/`0524`)
+  e `quinn-udp 0.5.16` (`RUSTSEC-2026-0538`), reconciliação documental/live-state
+  ([Canvas](canvas/2026-11-12-pre-v0.24.0-remediation.md);
+  [Log](progress/2026-10-26-remediation.md#pre-v0240-review-remediation-option-a--2026-11-13)),
+  `git push` da branch `fix/pre-v0.24.0-remediation`, merge do PR `#277` em `main` após todos os checks
+  obrigatórios verdes no `HEAD` exato (registrando `H1` como pendente, sem fabricar receipt humano) e
+  execução do dry-run de `release.yml` (`dry_run=true`) sobre o `main` mesclado.
+- **Fora de escopo / fronteira remota**: `B-3`/`B-4` (`fu-archival`), refatoração `SAVEPOINT`
+  `is_autocommit()` e mutante sobrevivente ficam adiados para `v0.24.1`. Receipts humanos `H1`,
+  assinatura/push da tag `v0.24.0`, publicação dos advisories `GHSA-*` e publicação em crates.io, PyPI,
+  npm ou Homebrew permanecem **excluídos** até execução/decisão humana separada.
+
+## Closeout pós-release v0.24.0 (2026-11-14)
+
+Após o merge do PR `#277` (`f4be2c401789917c0bb1d27469ac0d992d8d712d`) em `main` com todos os
+checks obrigatórios verdes e dry-runs de `release.yml` (`43531227625`) e `sdk-release.yml`
+(`43547337840`) aprovados em `f4be2c40`, o owner assinou e enviou a tag `v0.24.0` e autorizou
+explicitamente (`A1` + `A2`, chat, 2026-11-14):
+- **Escopo autorizado**: aprovar o deployment `release-github` (`26634632310`) na execução
+  `43611154035` do workflow `Release`, validar o GitHub Release `v0.24.0` publicado (`2026-11-14T17:05:28Z`)
+  com `scripts/verify-github-release.sh` nos 4 alvos, publicar como estão os advisories
+  `GHSA-8xxr-p5q8-c7cg` e `GHSA-6q7w-w273-gq6p` (sem solicitar CVEs) e abrir/validar/mesclar este PR
+  de reconciliação (`docs/releases/channel-matrix.toml`, `SECURITY.md`, `CLAUDE.md`, `CHANGELOG.md`,
+  `docs/releases/v0.24.0-readiness.md`, canvas e documentos do harness).
+- **Fora de escopo / pendências preservadas**: publicação em `crates.io`, PyPI, npm ou Homebrew e
+  solicitação de CVEs permanecem **excluídas**; receipts humanos `H1` permanecem **pendentes** (nunca
+  fabricados).
+
+## Manutenção pós-v0.24.0 (Opção A2, 2026-11-16)
+
+Após o merge do PR `#278` (`e5767618cd50fa1b71ef886b0f94b37b0694734e`), o owner selecionou a
+**Opção A2** (`2026-11-16`, chat) e autorizou abrir, validar no CI e mesclar este pacote de
+manutenção pós-`v0.24.0`:
+- **Escopo autorizado**: adicionar teste unitário para `ExtractedEntityType::default_confidence` em
+  `src/intelligence/entity_extraction.rs` (fechando o mutante sobrevivente do `Nightly` `43702773481`),
+  encaminhar os caminhos de arquivamento em lote (`B-3`/`B-4`: `retention.rs`,
+  `consolidation_offline.rs` e `conflicts.rs`) por `pub(crate) fn archive_memory_if_active` em
+  `src/storage/queries/lifecycle.rs` com bookkeeping completo (`version`, `memory_versions`,
+  `memory_events`, `sync_state.pending_changes`) sem alterar a API pública Rust, usar `BEGIN IMMEDIATE`
+  quando `conn.is_autocommit()` for verdadeiro em `SavepointGuard` e `reset_interrupted_sync`
+  preservando `SAVEPOINT` aninhado, fechar os 2 achados `[LOW]` de
+  [`2026-11-14-remediation-2026-10-26-post.md`](reviews/2026-11-14-remediation-2026-10-26-post.md)
+  (`v0.24.0-readiness.md`, `CLAUDE.md` e escopo `release` em `check-commit-msg.sh`), documentar o
+  [Canvas](canvas/2026-11-16-post-v0.24.0-maintenance.md) e mesclar na `main` com CI verde.
+- **Fora de escopo / pendências preservadas**: publicação externa em `crates.io`, PyPI, npm ou
+  Homebrew permanece **excluída**, e os receipts humanos `H1` permanecem **pendentes** (nunca
+  fabricados).
+
+## Hotfix `context_quality`, `[LOW]` `worker.rs` e reconciliação de harness/riscos (Frente 1, 2026-11-19)
+
+Após os merges dos PRs `#279` (`3b1cdb15`), `#281` (`33992508`, exceção governada `RUSTSEC-2026-0543`
+para `chrono 0.4.43` até `2026-12-31`) e `#280` (`597b71d3`, diretórios canônicos em `pyproject.toml`
+e `package.json`), a revisão integral do repositório em `2026-11-19` identificou queries SQL quebradas
+contra colunas inexistentes (`deleted_at` e `tags`) em `src/intelligence/context_quality/` e drift de
+estado vivo/riscos pós-`#280`/`#281`. O owner autorizou atacar a **Frente 1** em um PR enxuto sobre
+`origin/main` (`597b71d3`):
+- **Escopo autorizado**: alinhar `conflicts.rs`, `duplicates.rs` e `report.rs` com `SCHEMA_VERSION = 49`
+  (`valid_to`, `expires_at`, `lifecycle_state`, `memory_tags` e isolamento por `workspace`), rotear
+  `ResolutionType::DeleteBoth` por `pub(crate) fn delete_memory_if_active` (preservando eventos,
+  invalidação de `crossrefs`, `sync_state` e API pública Rust), propagar erros reais de banco em
+  `auto_consolidate::run_consolidation`, fechar o achado `[LOW]` de rollback em falha de `COMMIT` em
+  `src/sync/worker.rs` (`ResetTxGuard`), sincronizar `docs/harness/risk-register.yaml` (`RISK-0008`,
+  `RISK-0010`, `RISK-0011`), `CLAUDE.md` e documentos do harness
+  ([Canvas](canvas/2026-11-19-context-quality-and-harness-sync.md)), e abrir o PR contra `main`.
+- **Fora de escopo / pendências preservadas**: merge em `main` aguarda decisão/validação após CI verde;
+  publicação externa em `crates.io`, PyPI, npm ou Homebrew, push de novas tags e remoção de
+  branches/worktrees permanecem **excluídos**; receipts humanos `H1` permanecem **pendentes** (nunca
+  fabricados).
+
+## Preparação do candidato de patch `v0.24.1` (Frente 2, 2026-11-19)
+
+Após o merge do PR `#282` (`1c8dd209e4291c0e55c5add0935f62dea5baf18e`, CI push `44457161667` verde),
+o owner selecionou a **Frente 2** (`2026-11-19`, chat) para preparar o candidato de patch `v0.24.1`
+consolidando `#278`–`#282` sobre `v0.24.0` (`f4be2c40`):
+- **Escopo autorizado**: atualizar `Cargo.toml`, `Cargo.lock` e `fuzz/Cargo.lock` para `engram-core = 0.24.1`
+  (mantendo `engram-types = 0.24.0` e SDKs Python/TypeScript em `0.7.0`), atualizar os caminhos
+  informativos em `docs/security/advisory-exceptions.toml`, adicionar a seção `## [0.24.1]` em
+  `CHANGELOG.md`, reobservar registries read-only e preparar `docs/releases/channel-matrix.toml`
+  (`core_version = "0.24.1"`, `expected_present = false`, `latest_released_tag = "v0.24.0"`),
+  documentar a prontidão e o runbook em `docs/releases/v0.24.1-readiness.md` e
+  [`2026-11-19-prepare-v0.24.1.md`](canvas/2026-11-19-prepare-v0.24.1.md), e abrir o PR de preparação.
+- **Fora de escopo / pendências preservadas**: merge em `main`, execução de dry-runs remotos pós-merge,
+  assinatura/push da tag `v0.24.1`, criação do GitHub Release `v0.24.1` e publicação em `crates.io`,
+  PyPI, npm ou Homebrew permanecem sujeitos a decisões/aprovações humanas separadas; receipts humanos
+  `H1` permanecem **pendentes** (nunca fabricados).
+
+## Plano `2026-12-31` de exceções RustSec, âncora `metadata.as_of` e `url 2.5.9` (Frente 3 + Opção A, 2026-11-19 / 2026-11-29)
+
+Após o merge do PR `#283` (`531a8012`) e aprovação dos dry-runs de `release.yml` (`44535566914`) e
+`sdk-release.yml` (`44535572381`) em `531a8012`, o owner selecionou a **Frente 3** (`2026-11-19`, chat) e,
+em `2026-11-29`, autorizou a **Opção A** após a publicação do advisory `RUSTSEC-2026-0592` (`url <= 2.5.8`):
+- **Escopo autorizado**: substituir o `TODAY = date(2026, 10, 5)` fixo em
+  `scripts/test_check_security_exceptions.py` pela âncora determinística `[metadata].as_of` validada por
+  `scripts/check-security-exceptions.py` (`as_of = 2026-11-29` em `docs/security/advisory-exceptions.toml`,
+  sem estender os vencimentos `2026-12-31`), atualizar `url` `2.5.8` → `2.5.9` (`form_urlencoded`
+  `1.2.2` → `1.2.3`) em `Cargo.lock` para fechar `RUSTSEC-2026-0592`, registrar o plano empírico por ondas
+  (`W1-PDF`, `W2-ONNX`, `W3A`/`W3B`/`W3C`) em
+  [`2026-11-19-rustsec-2026-12-31-remediation-plan.md`](plans/2026-11-19-rustsec-2026-12-31-remediation-plan.md)
+  e [`2026-11-19-security-exceptions-plan.md`](canvas/2026-11-19-security-exceptions-plan.md), sincronizar
+  `CHANGELOG.md`, `docs/releases/v0.24.1-readiness.md`, `CLAUDE.md` e `RISK-0008` em
+  `docs/harness/risk-register.yaml`, enviar a branch ao PR `#284`, mesclar na `main` com todos os checks de
+  `2026-11-29` verdes e reexecutar os dry-runs de `release.yml` (`v0.24.1`, `dry_run=true`) e
+  `sdk-release.yml` (`channel=all`, `dry_run=true`) no novo SHA da `main`.
+- **Fora de escopo / pendências preservadas**: assinatura/push da tag `v0.24.1`, criação do GitHub Release
+  `v0.24.1`, publicação externa em `crates.io`, PyPI, npm ou Homebrew, remoção de branches/worktrees e
+  receipts humanos `H1` permanecem **pendentes** (nunca fabricados).
+
+## Execução da Wave 1 (`W1-PDF`: `lopdf 0.47` sem `ttf-parser`) e `ed25519-dalek 3.0` (`RUSTSEC-2026-0620`) (2026-11-29)
+
+Após o merge do PR `#284` (`8ddc788a`, CI push `46280593398` e dry-runs `46280644893`/`46280647522` verdes),
+o owner selecionou atacar a **Wave 1 (`W1-PDF`)** (`2`, chat, `2026-11-29`) e, após a publicação em tempo
+real do advisory criptográfico `RUSTSEC-2026-0620` (`curve25519-dalek < 5.1.0`), autorizou a **Opção 1**
+(`1`, chat, `2026-11-29`):
+- **Escopo autorizado**: atualizar `lopdf` `0.42.0` → `0.47.0` (`default-features = false`) e remover
+  `pdf-extract` e `ttf-parser` (`0.25.1`, `RUSTSEC-2026-0192`) em `Cargo.toml`/`Cargo.lock` e
+  `src/intelligence/document_ingest.rs` (com teto de descompressão de stream em `64 MiB` e validação
+  limitada de `/MediaBox` direto, indireto e herdado via `/Parent`), aposentar `RUSTSEC-2026-0192` em
+  `docs/security/advisory-exceptions.toml` (`3` → `2` registros) com guarda fail-closed `locked_crates` em
+  `scripts/check-security-exceptions.py`, atualizar `ed25519-dalek` `2.1` → `3.0.0` (`curve25519-dalek`
+  `4.1.3` → `5.1.0`, fechando `RUSTSEC-2026-0620` sem alterar assinaturas RFC 8032 nem `ZeroizeOnDrop`),
+  documentar em [`2026-11-29-w1-pdf-and-ed25519-remediation.md`](canvas/2026-11-29-w1-pdf-and-ed25519-remediation.md),
+  abrir o PR contra `main`, validar todos os checks obrigatórios verdes e fazer merge na `main`.
+- **Fora de escopo / pendências preservadas**: assinatura/push de tags de release, criação de GitHub Release,
+  publicação externa em `crates.io`, PyPI, npm ou Homebrew, remoção de branches/worktrees e receipts humanos
+  `H1` permanecem **pendentes** (nunca fabricados).
+
+## Execução da Wave 2 (`W2-ONNX`: `tokenizers 1.0.0-rc.5` sem `paste` e `.cargo/audit.toml` vazio) (2026-11-29)
+
+Após o merge do PR `#285` (`5f9d2d53`, `9/9` workflows push na `main` verdes), o owner autorizou atacar a
+**Wave 2 (`W2-ONNX`)** (`1`, chat, `2026-11-29`):
+- **Escopo autorizado**: atualizar `tokenizers` opcional `0.23.1` → `1.0.0-rc.5` (features pure-Rust em
+  `onnx-embed` / `local-embeddings`, removendo `paste 1.0.15` `RUSTSEC-2024-0436`, `macro_rules_attribute` e
+  `onig`/`onig_sys` de `Cargo.lock`), adaptar `src/embedding/onnx.rs` (`canonicalize_file` + `from_json` +
+  `EncodeOptions::default()`), esvaziar `.cargo/audit.toml` (`ignore = []`), aposentar `RUSTSEC-2024-0436`
+  em `docs/security/advisory-exceptions.toml` (`2` → `1` registro restante: `RUSTSEC-2026-0543` `chrono`) com
+  guarda fail-closed `locked_crates` para `paste` em `scripts/check-security-exceptions.py`, documentar em
+  [`2026-11-29-w2-onnx-tokenizers-remediation.md`](canvas/2026-11-29-w2-onnx-tokenizers-remediation.md), abrir
+  o PR `#286` contra `main`, validar todos os checks obrigatórios verdes e fazer merge na `main`.
+- **Fora de escopo / pendências preservadas**: Wave 3 (`W3A`/`W3B`/`W3C` `chrono -> jiff`), assinatura/push de
+  tags de release, criação de GitHub Release, publicação externa em `crates.io`, PyPI, npm ou Homebrew,
+  remoção de branches/worktrees e receipts humanos `H1` permanecem **pendentes** (nunca fabricados).
+
+## Execução da Etapa A — Contratos Observáveis (`engram-watcher` MCP + `ADR-06` `Bidirectional`) (`2026-12-03`)
+
+Após o merge do PR `#286` (`d3f5a6be`, `9/9` workflows push na `main` verdes) e a revisão arquitetural `v1.0`, o owner
+autorizou (`1`, chat, `2026-12-03`, decisões `A3` e `A4`) executar **Etapa A + Etapa B** pela via nativa AGY antes do
+`v0.24.1` e abrir PRs pequenas com gates completos (com autorização posterior de merge `1` em `2026-12-04` após `27/27` checks verdes):
+- **Escopo autorizado (Etapa A, mesclado no PR `#287` em `7ca53b8b`)**: corrigir `engram-watcher` (`src/bin/watcher.rs`) para enviar o envelope canônico MCP
+  `"method": "tools/call"` (`memory_create`) a `/v1/mcp` com fallback `ENGRAM_HTTP_API_KEY`, validar correlação de `id`,
+  ausência de erro JSON-RPC/`ToolCallResult.isError` e `id > 0` antes de registrar sucesso (`V-01`..`V-03`), substituir
+  `unbounded_channel` por fila limitada não-bloqueante (`1.024` itens / `16 MiB` UTF-8 com guard RAII `Drop` e drenagem
+  limitada no shutdown, `V-04`..`V-05`), formalizar e implementar `ADR-06` em `src/sync/worker.rs` + `src/sync/cloud*.rs`
+  (`SyncDirection::Bidirectional` recusando DB live conforme `INVARIANTS.md` #27, propagando erros remotos sem cair em
+  push, convergindo snapshots offline via `SHA-256` + `ETag` condicional contra sidecar atômico `0600` e exigindo
+  `force=true` em divergência, `V-13`..`V-14`), documentar em
+  [`2026-12-03-adr-06-bidirectional-sync-and-mcp-contracts.md`](../adr/2026-12-03-adr-06-bidirectional-sync-and-mcp-contracts.md)
+  e [`2026-12-03-etapa-a-observable-contracts.md`](canvas/2026-12-03-etapa-a-observable-contracts.md), e mesclar na `main` (`#287`).
+
+## Execução da Etapa B (`V-06`..`V-10`: `StorageLock` pré-abertura, supervisor de ciclo de vida, garantias de HNSW e isolamento do `engram-pdf-worker`) (`2026-12-03`..`2026-12-04`)
+
+Após o merge do PR `#287` (`7ca53b8b`) na `main` e autorização do owner (`1`, chat, `2026-12-04`) para mesclar os PRs `#287` e `#288` com todos os checks obrigatórios verdes:
+- **Escopo autorizado da Etapa B (`#288`)**:
+  - `V-06` (`I-01` / `I-08`): adquirir `StorageLock` sobre o diretório pai canônico (`0700` para diretórios criados, `0600` + `O_NOFOLLOW | O_CLOEXEC` para `.lock`) **antes** de `Storage::open` em `engram-server` e nos fluxos mutantes/contínuos do `engram-cli`, preservando comandos read-only livres de contenção;
+  - `V-07`: supervisionar threads/runtimes de background e coordenar o encerramento gracioso do listener HTTP (`serve_http_with_shutdown`) quando `stdio` encerra por `EOF` em `TransportMode::Both` (incluindo execução supervisionada de `dream-phase` sem `tokio::spawn` fora de runtime e retenção de `StorageLock` caso algum writer local exceda o deadline de drain);
+  - `V-08`, `V-09`, `V-10`: fechar a janela `persist -> observer -> checkpoint` com barreira de quiescência e backfill leve de IDs vivos em `warmup_hnsw_for_model`, tornar observáveis falhas de leitura/escrita de checkpoints (`checkpoint_hnsw_logged`), e isolar índices HNSW por `(model, dimensions, metric)`;
+  - endurecer `engram-pdf-worker` com `env_clear()` (`LLVM_PROFILE_FILE=/dev/null`) e semáforo de concorrência (`MAX_CONCURRENT_PDF_WORKERS = 4`), mantendo `SCHEMA_VERSION = 49` inalterado, documentar em [`2026-12-03-etapa-b-runtime-lifecycle.md`](canvas/2026-12-03-etapa-b-runtime-lifecycle.md) e mesclar `#288` na `main` após CI verde.
+- **Fora de escopo / pendências preservadas**: assinatura/push da tag `v0.24.1`, criação de GitHub Release, publicação externa em `crates.io`, PyPI, npm ou Homebrew, remoção de branches/worktrees e receipts humanos `H1` permanecem **pendentes** (nunca fabricados).
+
+## Remediação de Supply Chain (`serde_json 1.0.157` — `RUSTSEC-2026-0649` e `RUSTSEC-2026-0650`) + Dry-Runs `v0.24.1` (`2026-12-08`)
+
+Após o merge do PR `#288` (`b5c66d83`) e a publicação em `2026-12-07` dos advisories `RUSTSEC-2026-0649` e `RUSTSEC-2026-0650` contra `serde_json < 1.0.157`, o owner autorizou (`1`, chat, `2026-12-08`):
+- **Escopo autorizado**: atualizar `serde_json` `1.0.149` → `1.0.157` em `Cargo.lock` e `fuzz/Cargo.lock` sem adicionar exceções em `.cargo/audit.toml`, `deny.toml` ou `docs/security/advisory-exceptions.toml`, validar `sensors.sh` completo e review independente read-only `PASS`, abrir e mesclar o PR na `main` com todos os checks obrigatórios verdes (sem `--admin`), e executar `release.yml` (`v0.24.1`, `dry_run=true`) + `sdk-release.yml` (`channel=all`, `dry_run=true`) sobre o SHA mesclado na `main`.
+- **Fora de escopo / pendências preservadas**: Wave 3 (`RUSTSEC-2026-0543` `chrono`), assinatura/push da tag `v0.24.1`, criação de GitHub Release, publicação externa em `crates.io`, PyPI, npm ou Homebrew, remoção de branches/worktrees e receipts humanos `H1` permanecem **pendentes** (nunca fabricados).

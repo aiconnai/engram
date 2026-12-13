@@ -11,10 +11,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
-// reqwest is available when the `multimodal` or `cloud` feature is active
-#[cfg(any(feature = "multimodal", feature = "cloud"))]
-use reqwest;
-
 use crate::error::{EngramError, Result};
 
 /// Configuration for image storage
@@ -741,7 +737,7 @@ pub fn download_from_cloud(file_url: &str) -> crate::error::Result<Vec<u8>> {
                 ))
             })?;
             return rt.block_on(async {
-                let client = reqwest::Client::new();
+                let client = crate::http_client::loopback_safe_client();
                 let response = client.get(&url).send().await.map_err(|e| {
                     crate::error::EngramError::Storage(format!(
                         "Failed to download '{}': {}",

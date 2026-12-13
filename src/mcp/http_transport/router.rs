@@ -14,12 +14,12 @@ use axum::{
     Json, Router,
 };
 use serde_json::json;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 use super::super::protocol::McpHandler;
 use super::events::handle_events;
 use super::mcp_handler::handle_mcp;
-use super::metrics::RequestCounted;
+use super::metrics::{McpOutcome, RequestCounted};
 use super::rate_limit::{
     RateLimiterConfig, RateLimiterState, RATE_LIMIT_MAX_BUCKETS, RATE_LIMIT_STALE_AFTER_SECS,
 };
@@ -77,45 +77,33 @@ async fn handle_health(State(state): State<AppState>) -> impl IntoResponse {
 
 /// Return `true` if `origin` is permitted according to `ENGRAM_CORS_ORIGINS`.
 ///
-/// - Unset → only `http://localhost` and `http://127.0.0.1` prefixes allowed.
-/// - `*`   → all origins allowed (opt-in).
-/// - Comma-separated list → exact match required.
+/// - Unset or blank → loopback `http`/`https` origins (`localhost`, `127.0.0.1`, `[::1]`, any port).
+/// - `*`   → all non-empty origins allowed (opt-in).
+/// - Comma-separated list → exact match required (empty entries ignored).
 #[allow(dead_code)]
 pub(crate) fn cors_origin_allowed(origin: &str) -> bool {
-    match env::var("ENGRAM_CORS_ORIGINS") {
-        Err(_) => origin.starts_with("http://localhost") || origin.starts_with("http://127.0.0.1"),
-        Ok(val) if val.trim() == "*" => true,
-        Ok(val) => val.split(',').any(|s| s.trim() == origin),
-    }
+    HttpSecurityConfig::from_cors_env_str(env::var("ENGRAM_CORS_ORIGINS").ok().as_deref())
+        .origin_allowed(origin)
 }
 
-/// Build a `CorsLayer` honouring `ENGRAM_CORS_ORIGINS`.
-fn build_cors_layer() -> CorsLayer {
-    match env::var("ENGRAM_CORS_ORIGINS") {
-        Ok(val) if val.trim() == "*" => CorsLayer::new()
+/// Build a `CorsLayer` honouring `security`'s CORS origin policy so preflight
+/// `Access-Control-Allow-Origin` and keyless `Origin` validation stay identical.
+fn build_cors_layer(security: &HttpSecurityConfig) -> CorsLayer {
+    if security.allows_any_cors_origin() {
+        CorsLayer::new()
             .allow_origin(Any)
             .allow_methods(Any)
-            .allow_headers(Any),
-        Ok(val) => {
-            let origins: Vec<HeaderValue> = val
-                .split(',')
-                .filter_map(|s| s.trim().parse::<HeaderValue>().ok())
-                .collect();
-            CorsLayer::new()
-                .allow_origin(origins)
-                .allow_methods(Any)
-                .allow_headers(Any)
-        }
-        Err(_) => {
-            let origins: Vec<HeaderValue> = ["http://localhost", "http://127.0.0.1"]
-                .iter()
-                .filter_map(|s| s.parse::<HeaderValue>().ok())
-                .collect();
-            CorsLayer::new()
-                .allow_origin(origins)
-                .allow_methods(Any)
-                .allow_headers(Any)
-        }
+            .allow_headers(Any)
+    } else {
+        let cors_security = security.clone();
+        CorsLayer::new()
+            .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _req| {
+                origin
+                    .to_str()
+                    .is_ok_and(|value| cors_security.origin_allowed(value))
+            }))
+            .allow_methods(Any)
+            .allow_headers(Any)
     }
 }
 
@@ -170,7 +158,7 @@ pub(super) fn build_router(
         security,
     };
 
-    let cors = build_cors_layer();
+    let cors = build_cors_layer(&state.security);
 
     let mcp_routes = Router::new()
         .route("/mcp", post(handle_mcp))
@@ -184,6 +172,10 @@ pub(super) fn build_router(
         ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
+            enforce_keyless_browser_boundary,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
             enforce_request_timeout,
         ))
         // Outermost: every response, including rejections, carries x-request-id.
@@ -194,6 +186,10 @@ pub(super) fn build_router(
         .layer(middleware::from_fn_with_state(
             state.clone(),
             enforce_auth_sse,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            enforce_keyless_browser_boundary,
         ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -301,6 +297,64 @@ async fn enforce_auth_sse(
     .await
 }
 
+/// On a server without an API key, refuse requests whose `Host`/`Origin` do
+/// not name this machine (DNS rebinding and cross-site requests). A configured
+/// API key is the boundary instead, so keyed servers are left alone.
+async fn enforce_keyless_browser_boundary(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> axum::response::Response {
+    if state.api_key.is_some() {
+        return next.run(request).await;
+    }
+    let Some(reason) = state
+        .security
+        .keyless_request_denial(request.headers(), request.uri())
+    else {
+        return next.run(request).await;
+    };
+
+    let started = Instant::now();
+    let correlation = correlation_of(&request);
+    let path = request.uri().path();
+    let is_mcp = path == "/mcp" || path == "/v1/mcp";
+    let latency = started.elapsed();
+    if is_mcp {
+        if let Some(counted) = request.extensions().get::<RequestCounted>() {
+            counted.mark();
+        }
+        state
+            .metrics
+            .on_mcp_rejected_before_handler(McpOutcome::Forbidden, latency);
+    } else {
+        state.metrics.on_events_request(true, false);
+    }
+    OperationEvent::new(
+        if is_mcp { "http.mcp" } else { "http.events" },
+        correlation.as_str(),
+        "forbidden",
+        latency,
+    )
+    .http(None, None, StatusCode::FORBIDDEN.as_u16())
+    .failed(true)
+    .emit();
+
+    if is_mcp {
+        (
+            StatusCode::FORBIDDEN,
+            Json(super::super::protocol::McpResponse::error(
+                None,
+                -32003,
+                format!("Forbidden: {reason}"),
+            )),
+        )
+            .into_response()
+    } else {
+        StatusCode::FORBIDDEN.into_response()
+    }
+}
+
 async fn enforce_request_timeout(
     State(state): State<AppState>,
     mut request: Request,
@@ -359,6 +413,34 @@ pub async fn serve_http(
     http_rate_limit_burst: u64,
     http_rate_limit_key: Option<String>,
 ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    serve_http_with_shutdown(
+        handler,
+        addr,
+        api_key,
+        realtime,
+        http_rate_limit_rps,
+        http_rate_limit_burst,
+        http_rate_limit_key,
+        crate::mcp::shutdown_signal(),
+    )
+    .await
+}
+
+/// Start the axum HTTP server on `addr` with an explicit graceful-shutdown future.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_http_with_shutdown<F>(
+    handler: Arc<dyn McpHandler>,
+    addr: SocketAddr,
+    api_key: Option<String>,
+    realtime: Option<RealtimeManager>,
+    http_rate_limit_rps: u64,
+    http_rate_limit_burst: u64,
+    http_rate_limit_key: Option<String>,
+    shutdown: F,
+) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     let api_key = normalize_api_key(api_key);
     if !addr.ip().is_loopback() && api_key.is_none() {
         return Err(std::io::Error::new(
@@ -385,7 +467,7 @@ pub async fn serve_http(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(crate::mcp::shutdown_signal())
+    .with_graceful_shutdown(shutdown)
     .await?;
     Ok(())
 }

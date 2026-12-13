@@ -64,23 +64,23 @@ pub const TOOLS: &[ToolDef] = &[
         },
     ToolDef {
             name: "memory_lifecycle_update",
-            description: "Unified facade for memory lifecycle mutations: promote a memory or reinforce its policy, promote to permanent canonical tier, decay policy scores in the workspace identified by the supplied memory ID, set expiration TTL, or score policy components. Decay counts cover the entire workspace, with details for up to 500 candidates. Apply refuses workspaces with more than 1000 eligible memories without mutating them.",
+            description: "Unified facade for memory lifecycle mutations: promote a memory or reinforce its policy, promote to permanent canonical tier, decay policy scores for this memory only, set expiration TTL, or score policy components. Use memory_decay for workspace-wide decay.",
             schema: r#"{
                 "type": "object",
                 "properties": {
-                    "id": {"type": "integer", "description": "Target memory ID; for decay, identifies the workspace, not a single candidate"},
+                    "id": {"type": "integer", "description": "Target memory ID, including for single-memory decay"},
                     "action": {
                         "type": "string",
                         "enum": ["promote", "promote_permanent", "decay", "expire", "score", "explain", "transition", "restore"],
                         "default": "promote",
-                        "description": "Lifecycle action to perform: promote (reinforce policy), promote_permanent (promote to canonical permanent tier), decay (workspace policy scores, subject to the apply limit), expire (set TTL), score (evaluate policy), explain (audit score), transition (manual state transition), restore (restore to active)"
+                        "description": "Lifecycle action to perform: promote (reinforce policy), promote_permanent (promote to canonical permanent tier), decay (single memory only), expire (set TTL), score (evaluate policy), explain (audit score), transition (manual state transition), restore (restore to active)"
                     },
                     "canonical_tier": {"type": "boolean", "default": false, "description": "When action='promote' and canonical_tier=true, promotes to permanent canonical tier"},
                     "ttl_seconds": {"type": "integer", "description": "Time-to-live in seconds when action='expire'"},
                     "state": {"type": "string", "enum": ["active", "stale", "archived"], "description": "Target lifecycle state when action='transition'"},
                     "reason": {"type": "string", "description": "Audit reason or explanation for the transition or reconciliation"},
                     "persist": {"type": "boolean", "description": "Only for action='score'. Persist the evaluated policy; defaults to preview when neither flag is provided. If provided together, persist and dry_run must be opposites."},
-                    "workspace": {"type": "string", "description": "Workspace scope (used for workspace-scoped actions such as decay or restricted-principal authorization)"},
+                    "workspace": {"type": "string", "description": "Optional workspace constraint; must match the target memory for decay"},
                     "dry_run": {"type": "boolean", "description": "Only for action='decay' or action='score'. True previews without writing; false applies. Decay previews by default."}
                 },
                 "required": ["id"]

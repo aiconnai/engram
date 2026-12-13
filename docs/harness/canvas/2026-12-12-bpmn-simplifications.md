@@ -46,7 +46,7 @@ Scope: P02, P03, P06 e P07 do [mapa operacional](../../architecture/README.md), 
 |---|---|---|---|
 | Consumidor dependente de falsa criação | Eventos alterados | Documentar Skip sem emissão e Merge como atualização | Testes MCP de contrato e cache quente |
 | Divergência entre respostas de busca | Clientes incompatíveis | Não alterar seleção ou filtros | Teste local/global nos dois acertos |
-| Repetir transferência incerta | Sobrescrita | Reconciliar antes de repetir; manter Bidirectional negado | Testes cloud com e sem defaults; exigir log do perfil mínimo separado do Core |
+| Repetir transferência incerta | Sobrescrita | Reconciliar antes de repetir; recusar tickets bidirecionais e preservar a reconciliação offline de sync (ADR-06) | Testes cloud com e sem defaults; exigir log do perfil mínimo separado do Core |
 | Cobertura reduzida no Cargo | Falso sucesso | Seletores explícitos em uma chamada | Inventários de testes, falha do runner e gates completos |
 
 ## Decision

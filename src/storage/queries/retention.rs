@@ -426,28 +426,29 @@ fn retention_effects(
             if count > max_mem {
                 // Archive excess (oldest, lowest importance first)
                 let excess = count - max_mem;
-                let archive_sql = format!(
+                let select_sql = format!(
                     "SELECT id FROM memories
                      WHERE workspace = ? AND valid_to IS NULL
                        AND COALESCE(lifecycle_state, 'active') = 'active'{exclude_sql}
                      ORDER BY importance ASC, access_count ASC, created_at ASC
                      LIMIT ?"
                 );
-                let mut archive_params: Vec<rusqlite::types::Value> =
+                let mut select_params: Vec<rusqlite::types::Value> =
                     vec![policy.workspace.clone().into()];
-                archive_params.extend(exclude_vals.into_iter().map(Into::into));
-                archive_params.push(excess.into());
-                let archived = {
-                    let mut stmt = conn.prepare(&archive_sql)?;
+                select_params.extend(exclude_vals.into_iter().map(Into::into));
+                select_params.push(excess.into());
+                let victim_ids: Vec<i64> = {
+                    let mut stmt = conn.prepare(&select_sql)?;
                     let rows = stmt
-                        .query_map(rusqlite::params_from_iter(archive_params), |row| row.get(0))?;
-                    rows.collect::<rusqlite::Result<Vec<i64>>>()?
+                        .query_map(rusqlite::params_from_iter(select_params), |row| row.get(0))?;
+                    rows.collect::<std::result::Result<Vec<i64>, _>>()?
                 };
-                for id in archived {
-                    // Publish the same version and delta update as a normal
-                    // lifecycle transition, in the retention transaction.
-                    update_memory_lifecycle_state(conn, id, LifecycleState::Archived)?;
-                    effects.archived += 1;
+                // Normal update path (version, memory_versions, event, sync_state)
+                // instead of one raw bulk UPDATE.
+                for id in victim_ids {
+                    if archive_memory_if_active(conn, id, Some(&policy.workspace))? {
+                        effects.archived += 1;
+                    }
                 }
             }
         }
@@ -734,6 +735,63 @@ mod tests {
                 Ok(())
             })
             .expect("retention compression should be archived-only");
+    }
+
+    #[test]
+    fn apply_retention_max_memories_archival_uses_normal_update_bookkeeping() {
+        let storage = Storage::open_in_memory().expect("in-memory storage");
+        storage
+            .with_transaction(|conn| {
+                let mut ids = Vec::new();
+                for (content, importance) in [
+                    ("retention bookkeeping low importance", 0.1_f32),
+                    ("retention bookkeeping mid importance", 0.2),
+                    ("retention bookkeeping high importance", 0.9),
+                ] {
+                    ids.push(
+                        create_memory(
+                            conn,
+                            &CreateMemoryInput {
+                                content: content.to_string(),
+                                memory_type: MemoryType::Note,
+                                importance: Some(importance),
+                                workspace: Some("default".to_string()),
+                                tier: MemoryTier::Permanent,
+                                ..Default::default()
+                            },
+                        )?
+                        .id,
+                    );
+                }
+                set_retention_policy(conn, "default", None, Some(1), None, None, None, None, None)?;
+                let before: Vec<_> = ids
+                    .iter()
+                    .map(|id| update_footprint(conn, *id))
+                    .collect::<Result<_>>()?;
+
+                let affected = apply_retention_policies(conn)?;
+                assert_eq!(affected, 2);
+
+                let after: Vec<_> = ids
+                    .iter()
+                    .map(|id| update_footprint(conn, *id))
+                    .collect::<Result<_>>()?;
+                for index in 0..2 {
+                    assert_eq!(lifecycle_state(conn, ids[index])?, "archived");
+                    assert_eq!(after[index].0, before[index].0 + 1, "version bump");
+                    assert_eq!(after[index].1, before[index].1 + 1, "memory_versions row");
+                    assert_eq!(after[index].2, before[index].2 + 1, "change event");
+                }
+                assert_eq!(lifecycle_state(conn, ids[2])?, "active");
+                assert_eq!(after[2], {
+                    let mut untouched = before[2];
+                    untouched.3 = after[2].3;
+                    untouched
+                });
+                assert_eq!(after[2].3, before[2].3 + 2, "sync_state pending changes");
+                Ok(())
+            })
+            .expect("retention archival should leave normal update bookkeeping");
     }
 
     #[test]
@@ -1369,20 +1427,18 @@ mod tests {
             })
             .unwrap();
 
+        // Install the callback on a dedicated mutable connection (rusqlite
+        // 0.41). Keep Storage's shared connection and busy policy untouched.
+        let mut reader = Connection::open(&path).unwrap();
+        reader.busy_handler(Some(notice_busy)).unwrap();
         let writer = Connection::open(path).unwrap();
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-        storage
-            .with_connection(|conn| {
-                conn.busy_handler(Some(notice_busy))?;
-                assert!(preview_retention(conn).is_err());
-                // A deferred transaction would read the snapshot first, then
-                // return SQLITE_BUSY on upgrade without invoking this callback.
-                assert!(BUSY_HANDLER_CALLED.load(Ordering::Relaxed));
-                Ok(())
-            })
-            .unwrap();
+        assert!(preview_retention(&reader).is_err());
+        // A deferred transaction would read the snapshot first, then
+        // return SQLITE_BUSY on upgrade without invoking this callback.
+        assert!(BUSY_HANDLER_CALLED.load(Ordering::Relaxed));
         writer.execute_batch("ROLLBACK").unwrap();
-        let (_, preview) = storage.with_connection(preview_retention).unwrap();
+        let (_, preview) = preview_retention(&reader).unwrap();
         assert_eq!(preview.expired, 1);
     }
 

@@ -1,6 +1,7 @@
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -8,12 +9,86 @@ use serde::{Deserialize, Serialize};
 use super::document_ingest::DocumentSection;
 
 const WALL_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONCURRENT_PDF_WORKERS: usize = 4;
+
+struct PdfWorkerSemaphore {
+    active: Mutex<usize>,
+    cvar: Condvar,
+}
+
+impl PdfWorkerSemaphore {
+    const fn new() -> Self {
+        Self {
+            active: Mutex::new(0),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self, max_slots: usize, timeout: Duration) -> Option<PdfWorkerPermit<'_>> {
+        let deadline = Instant::now() + timeout;
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= max_slots {
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let wait = deadline.saturating_duration_since(now);
+            let (guard, timed_out) = self
+                .cvar
+                .wait_timeout(active, wait)
+                .unwrap_or_else(|e| e.into_inner());
+            active = guard;
+            if timed_out.timed_out() && *active >= max_slots {
+                return None;
+            }
+        }
+        *active += 1;
+        Some(PdfWorkerPermit { sem: self })
+    }
+}
+
+struct PdfWorkerPermit<'a> {
+    sem: &'a PdfWorkerSemaphore,
+}
+
+impl Drop for PdfWorkerPermit<'_> {
+    fn drop(&mut self) {
+        let mut active = self.sem.active.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        self.sem.cvar.notify_one();
+    }
+}
+
+fn worker_semaphore() -> &'static PdfWorkerSemaphore {
+    static SEM: OnceLock<PdfWorkerSemaphore> = OnceLock::new();
+    SEM.get_or_init(PdfWorkerSemaphore::new)
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WorkerResponse {
     pub sections: Vec<DocumentSection>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+pub(crate) fn build_worker_command(
+    worker: &Path,
+    max_pages: usize,
+    max_text_bytes: usize,
+) -> Command {
+    let mut command = Command::new(worker);
+    // Strip parent secrets (API keys, cloud credentials, tokens) before spawning
+    // the untrusted PDF parser subprocess. Preserve LLVM_PROFILE_FILE=/dev/null so
+    // coverage-instrumented binaries never hit SIGXFSZ under RLIMIT_FSIZE = 0.
+    command.env_clear();
+    command.env("LLVM_PROFILE_FILE", "/dev/null");
+    command.args([
+        "--max-pages",
+        &max_pages.to_string(),
+        "--max-text-bytes",
+        &max_text_bytes.to_string(),
+    ]);
+    command
 }
 
 pub(crate) fn extract(
@@ -27,13 +102,7 @@ pub(crate) fn extract(
                 .to_string(),
         )
     })?;
-    let mut command = Command::new(worker);
-    command.args([
-        "--max-pages",
-        &max_pages.to_string(),
-        "--max-text-bytes",
-        &max_text_bytes.to_string(),
-    ]);
+    let command = build_worker_command(&worker, max_pages, max_text_bytes);
     extract_with_command(
         command,
         input,
@@ -66,6 +135,17 @@ fn extract_with_command(
     fault: IoFault,
 ) -> crate::error::Result<Vec<DocumentSection>> {
     let started = Instant::now();
+    let _permit = worker_semaphore()
+        .acquire(MAX_CONCURRENT_PDF_WORKERS, timeout)
+        .ok_or_else(|| {
+            worker_error(format!(
+                "timed out waiting for concurrency slot after {} milliseconds",
+                timeout.as_millis()
+            ))
+        })?;
+    let remaining_timeout = timeout.saturating_sub(started.elapsed());
+    let started = Instant::now();
+    let timeout = remaining_timeout;
     let child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

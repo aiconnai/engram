@@ -207,7 +207,7 @@ Total tools: **301**
 | `memory_rebuild_crossrefs` | advanced | memory.admin | always | idempotentHint | none |
 | `memory_archive_old` | advanced | memory.lifecycle | always | mutating (no MCP hints) | none |
 | `memory_from_trace` | advanced | feature.langfuse | langfuse | mutating (no MCP hints) | `trace_id` |
-| `memory_export_markdown` | advanced | memory.admin | always | readOnlyHint | `workspace` |
+| `memory_export_markdown` | advanced | memory.admin | always | mutating (no MCP hints) | `workspace` |
 | `memory_import_markdown` | advanced | memory.admin | always | mutating (no MCP hints) | `input_dir` |
 | `memory_block_create` | standard | memory.block | always | mutating (no MCP hints) | `name` |
 | `memory_block_get` | standard | memory.block | always | readOnlyHint | `name` |
@@ -2549,7 +2549,7 @@ Compute deterministic memory policy scores for a memory. When persist=true, upse
 
 ### `memory_lifecycle_update`
 
-Unified facade for memory lifecycle mutations: promote a memory or reinforce its policy, promote to permanent canonical tier, decay policy scores in the workspace identified by the supplied memory ID, set expiration TTL, or score policy components. Decay counts cover the entire workspace, with details for up to 500 candidates. Apply refuses workspaces with more than 1000 eligible memories without mutating them.
+Unified facade for memory lifecycle mutations: promote a memory or reinforce its policy, promote to permanent canonical tier, decay policy scores for this memory only, set expiration TTL, or score policy components. Use memory_decay for workspace-wide decay.
 
 - Tier: `essential`
 - Group: `memory.lifecycle`
@@ -2559,14 +2559,14 @@ Unified facade for memory lifecycle mutations: promote a memory or reinforce its
 
 | Input | Type | Required | Summary |
 |-------|------|----------|---------|
-| `id` | `integer` | yes | Target memory ID; for decay, identifies the workspace, not a single candidate |
-| `action` | `string` | no | Lifecycle action to perform: promote (reinforce policy), promote_permanent (promote to canonical permanent tier), decay (workspace policy scores, subject to the apply limit), expire (set TTL), score (evaluate policy), explain (audit score), transition (manual state transition), restore (restore to active) Default: `promote`. Allowed: `promote`, `promote_permanent`, `decay`, `expire`, `score`, `explain`, `transition`, `restore`. |
+| `id` | `integer` | yes | Target memory ID, including for single-memory decay |
+| `action` | `string` | no | Lifecycle action to perform: promote (reinforce policy), promote_permanent (promote to canonical permanent tier), decay (single memory only), expire (set TTL), score (evaluate policy), explain (audit score), transition (manual state transition), restore (restore to active) Default: `promote`. Allowed: `promote`, `promote_permanent`, `decay`, `expire`, `score`, `explain`, `transition`, `restore`. |
 | `canonical_tier` | `boolean` | no | When action='promote' and canonical_tier=true, promotes to permanent canonical tier Default: `false`. |
 | `ttl_seconds` | `integer` | no | Time-to-live in seconds when action='expire' |
 | `state` | `string` | no | Target lifecycle state when action='transition' Allowed: `active`, `stale`, `archived`. |
 | `reason` | `string` | no | Audit reason or explanation for the transition or reconciliation |
 | `persist` | `boolean` | no | Only for action='score'. Persist the evaluated policy; defaults to preview when neither flag is provided. If provided together, persist and dry_run must be opposites. |
-| `workspace` | `string` | no | Workspace scope (used for workspace-scoped actions such as decay or restricted-principal authorization) |
+| `workspace` | `string` | no | Optional workspace constraint; must match the target memory for decay |
 | `dry_run` | `boolean` | no | Only for action='decay' or action='score'. True previews without writing; false applies. Decay previews by default. |
 
 ### `memory_promote`
@@ -3536,12 +3536,12 @@ Create a memory from a specific Langfuse trace ID.
 
 ### `memory_export_markdown`
 
-Export a workspace as human-readable Markdown files with YAML frontmatter and wiki-style [[links]]. Creates one .md file per memory, organized by type in subdirectories, with an index.md overview.
+Write unexpired workspace memories as Markdown files with YAML frontmatter and directional [[links]]. Requires scoped_write within ENGRAM_EXPORT_BASE_DIR, otherwise maintenance. Output directories must be owned by the server user, not group/world writable and have no extended/default ACLs. Safe filesystem writes require Linux/macOS.
 
 - Tier: `advanced`
 - Group: `memory.admin`
 - Required feature: `always`
-- Annotations: readOnlyHint
+- Annotations: mutating (no MCP hints)
 - Required inputs: `workspace`
 
 | Input | Type | Required | Summary |
@@ -3553,7 +3553,7 @@ Export a workspace as human-readable Markdown files with YAML frontmatter and wi
 
 ### `memory_import_markdown`
 
-Import memories from Markdown files with engram_ frontmatter (RFC 0004). Review mode by default (confirm: false) — returns a staged list without writing. Detects drift via content_hash and version conflicts via engram_version. Ignores non-engram_ frontmatter keys (Obsidian-safe).
+Import bounded Markdown files with engram_ frontmatter on Linux/macOS. Requires scoped_write within ENGRAM_EXPORT_BASE_DIR, otherwise maintenance, including review mode. Input directories must be server-owned, not group/world writable and have no ACLs; links and SQLite artifacts are refused. Authorizes existing IDs by their persisted workspace. Review is default; confirm uses one database transaction. Pre-commit failures roll back; commit/completion failures report an unknown outcome requiring reconciliation. Detects drift/version conflicts and ignores non-engram_ keys (Obsidian-safe). Skips hidden entries beneath the input root. Missing IDs are rejected for workspace-restricted principals; unrestricted local owners treat them as new.
 
 - Tier: `advanced`
 - Group: `memory.admin`
@@ -3703,7 +3703,7 @@ Pack a set of memories into a token budget for LLM context, returning compressed
 
 ### `memory_embedding_migrate`
 
-Re-embed all memories using the active embedding model; use dry_run to count affected memories without writing.
+Count the memories a re-embedding migration would touch (dry_run=true). Re-embedding itself is not implemented yet: without dry_run the call returns an error and changes nothing; use memory_rebuild_embeddings to queue re-embedding with the active model.
 
 - Tier: `advanced`
 - Group: `memory.admin`
@@ -3714,7 +3714,7 @@ Re-embed all memories using the active embedding model; use dry_run to count aff
 | Input | Type | Required | Summary |
 |-------|------|----------|---------|
 | `dry_run` | `boolean` | no | If true, count memories to migrate without re-embedding them (default: false). |
-| `target_model` | `string` | no | Target embedding model name to record in embedding_model column. Defaults to the active embedder's model name. |
+| `target_model` | `string` | no | Target embedding model name, echoed in the response. Nothing is recorded until re-embedding is implemented. Defaults to the active embedder's model name. |
 
 ### `memory_embedding_providers`
 
@@ -4175,7 +4175,7 @@ Enable, disable, configure, or inspect the automatic consolidation scheduler. Us
 
 ### `memory_consolidate_batch`
 
-Run one auto-consolidation pass over a workspace: detect duplicates, conflicts, and archive-eligible memories. Defaults to dry-run; returns a structured report of actions taken (or that would be taken).
+Run one report-only auto-consolidation pass over a workspace: detect duplicates, conflicts, and archive-eligible memories and return the proposed actions. Nothing is merged, resolved or archived yet; dry_run=false is accepted but the report is still a dry run (applied=false).
 
 - Tier: `advanced`
 - Group: `memory.lifecycle`
@@ -4186,7 +4186,7 @@ Run one auto-consolidation pass over a workspace: detect duplicates, conflicts, 
 | Input | Type | Required | Summary |
 |-------|------|----------|---------|
 | `workspace` | `string` | no | Default: `default`. |
-| `dry_run` | `boolean` | no | Default: `true`. |
+| `dry_run` | `boolean` | no | Accepted for compatibility; consolidation is report-only, so false still applies nothing (applied=false). Default: `true`. |
 | `policy` | `object` | no | No description. |
 
 ### `memory_consolidation_history`
@@ -4288,7 +4288,7 @@ Replay one memory as it existed at a given RFC3339 timestamp and optionally retu
 
 ### `memory_search_by_image`
 
-Search memories using an image as the query. Uses multimodal embeddings (CLIP-style) or falls back to describing the image via vision model and searching by description. Returns semantically similar memories — text or media — ranked by relevance.
+Search memories using an image as the query. Uses multimodal embeddings (CLIP-style) or falls back to describing the image via vision model and searching by description. Returns semantically similar memories — text or media — ranked by relevance. The image is read from a server path: with ENGRAM_MEDIA_BASE_DIR set the path is confined to that directory (read_only suffices); without it the call requires maintenance mode.
 
 - Tier: `advanced`
 - Group: `feature.multimodal`
@@ -4298,7 +4298,7 @@ Search memories using an image as the query. Uses multimodal embeddings (CLIP-st
 
 | Input | Type | Required | Summary |
 |-------|------|----------|---------|
-| `image_path` | `string` | yes | Path to the local image file to use as the search query |
+| `image_path` | `string` | yes | Path to the local image file to use as the search query (must be inside ENGRAM_MEDIA_BASE_DIR when set) |
 | `limit` | `integer` | no | Maximum number of results to return Default: `10`. |
 | `min_score` | `number` | no | Minimum similarity score (0.0-1.0) Minimum: `0`. Maximum: `1`. |
 | `workspace` | `string` | no | Restrict search to a specific workspace |
@@ -4538,7 +4538,7 @@ Generate or export a topological visualization of the memory palace in interacti
 | `workspace` | `string` | no | Target workspace (Palace). Defaults to 'default'. |
 | `wing` | `string` | no | Optional wing filter to isolate a specific palace wing. |
 | `format` | `string` | no | Visualization export format ('html', 'ascii', 'svg', 'mermaid', 'json'). Defaults to 'html'. Default: `html`. Allowed: `html`, `ascii`, `svg`, `mermaid`, `json`. |
-| `output_path` | `string` | no | Optional local file path to save the rendered output. |
+| `output_path` | `string` | no | Optional server file path to save the rendered output. Saving is a filesystem write: it requires scoped_write within ENGRAM_EXPORT_BASE_DIR, otherwise maintenance. |
 
 ### `memory_compress_aaak`
 
