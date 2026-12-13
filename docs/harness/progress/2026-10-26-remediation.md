@@ -970,3 +970,7 @@ continua dependendo das atestações do operador.
 A suíte completa em dc96b7b1 revelou que o schema mínimo de teste do agent
 loop não modelava a coluna version usada na revalidação. Alinhar a fixture
 ao default da migração e repetir o gate sem alterar as asserções.
+
+Em e73e1b11 o teste de integração do sync detectou que uma instância com
+HNSW desabilitado ainda pode ter nós antigos. Preservar a remoção desses IDs
+sem iniciar a indexação quando desabilitada. Repetir o Core completo.

@@ -192,6 +192,9 @@ pub(super) fn refresh_garden_vectors(ctx: &HandlerContext, ids: &[i64]) {
             ctx.embedder.model_name(),
             ids,
         );
+    } else {
+        // Disabled means no new publications, not that the graph is empty.
+        super::memory_crud::drop_from_vector_index(ctx, ids);
     }
 }
 
