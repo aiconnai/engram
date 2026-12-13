@@ -312,19 +312,22 @@ if [ -n "$LAST_COMMIT" ] && [ "$STRUCTURAL" -eq 1 ]; then
     WARNINGS+=("WARN Last commit $LAST_COMMIT is not reachable from HEAD $HEAD_SHORT (squash or rebase merges rewrite SHAs; a diverged history also lands here); refresh Last commit")
   fi
 elif [ -n "$LAST_COMMIT" ]; then
-  if [ "$LAST_COMMIT" = "$HEAD_FULL" ] || [ "$LAST_COMMIT" = "$HEAD_SHORT" ]; then
+  # Compare identities, not clone-specific core.abbrev output. Restrict
+  # resolution to unique object prefixes (never a ref or a revision expression).
+  resolved=""
+  if [[ "$LAST_COMMIT" =~ ^[0-9a-f]{7,40}$ ]]; then
+    resolved="$(git rev-parse --disambiguate="$LAST_COMMIT")" || resolved=""
+  fi
+  if [ "$resolved" = "$HEAD_FULL" ] || { [ -n "$PARENT_FULL" ] && [ "$resolved" = "$PARENT_FULL" ]; }; then
     SNAPSHOT_COMMIT="$HEAD_FULL"
-  elif [ -n "$PARENT_FULL" ] \
-    && { [ "$LAST_COMMIT" = "$PARENT_FULL" ] || [ "$LAST_COMMIT" = "$PARENT_SHORT" ]; }; then
-    SNAPSHOT_COMMIT="$HEAD_FULL"
-  elif approved_live_state_baseline_commit "$LAST_COMMIT"; then
+  elif [ -n "$resolved" ] && [ "$resolved" = "$LAST_COMMIT" ] && approved_live_state_baseline_commit "$resolved"; then
     :
   else
     add_failure "stale Last commit: found $LAST_COMMIT, expected $HEAD_SHORT, first parent $PARENT_SHORT, or approved live-state baseline recorded in progress/canvas/review metadata"
   fi
 fi
 
-if [ -n "$LAST_COMMIT" ] && [ -n "$SNAPSHOT_COMMIT" ] && [ "$LAST_COMMIT" != "$HEAD_FULL" ] && [ "$LAST_COMMIT" != "$HEAD_SHORT" ] && [ "$LAST_COMMIT" != "$PARENT_FULL" ] && [ "$LAST_COMMIT" != "$PARENT_SHORT" ]; then
+if [ -n "$SNAPSHOT_COMMIT" ] && [ "$SNAPSHOT_COMMIT" != "$HEAD_FULL" ]; then
   require_progress_text "- **Approved execution baseline**: \`$LAST_COMMIT\`" "approved execution baseline row"
   require_progress_text "- **Approved live-state snapshot commit**: \`$SNAPSHOT_COMMIT\`" "approved live-state snapshot commit row"
 fi

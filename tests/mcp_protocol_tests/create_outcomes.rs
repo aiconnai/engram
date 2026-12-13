@@ -367,15 +367,55 @@ fn wait_for_first_writer(attempt: i32) -> bool {
 
 #[test]
 fn t02_semantic_merge_preserves_concurrent_writer_fields() {
-    semantic_merge_after_a_concurrent_writer_commits(false);
+    semantic_merge_after_a_concurrent_writer_commits(PeerChange::Metadata);
 }
 
 #[test]
 fn t02_semantic_merge_conflicts_if_the_concurrent_writer_changes_the_target() {
-    semantic_merge_after_a_concurrent_writer_commits(true);
+    semantic_merge_after_a_concurrent_writer_commits(PeerChange::Content);
 }
 
-fn semantic_merge_after_a_concurrent_writer_commits(changed_content: bool) {
+#[test]
+fn t02_semantic_merge_conflicts_on_model_swap_before_lock() {
+    semantic_merge_after_a_concurrent_writer_commits(PeerChange::Model);
+}
+
+#[test]
+fn t02_semantic_dedup_ignores_other_model_even_with_identical_vector() {
+    for mode in ["merge", "skip", "reject"] {
+        let handler = TestHandler::new();
+        let id = memory_id(&create_via_mcp(&handler, 2043, request(ORIGINAL)));
+        assert_eq!(
+            handler
+                .storage
+                .connection()
+                .execute(
+                    "UPDATE embeddings SET model='other-space' WHERE memory_id=?",
+                    [id]
+                )
+                .unwrap(),
+            1
+        );
+        let mut input = request(VARIANT);
+        input["dedup_mode"] = json!(mode);
+        input["dedup_threshold"] = json!(0.5);
+        input["tags"] = json!(["new"]);
+        let created = create_via_mcp(&handler, 2044, input);
+        assert_ne!(memory_id(&created), id, "{mode}: {created}");
+        assert_eq!(scalar_count(&handler, "SELECT COUNT(*) FROM memories"), 2);
+        assert_eq!(audit_events(&handler, "memory_updated"), 0);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PeerChange {
+    Metadata,
+    Content,
+    Model,
+}
+
+fn semantic_merge_after_a_concurrent_writer_commits(change: PeerChange) {
+    let changed_content = matches!(change, PeerChange::Content);
     use engram::storage::{queries::update_memory, Storage};
     use engram::types::{StorageConfig, UpdateMemoryInput};
 
@@ -406,7 +446,18 @@ fn semantic_merge_after_a_concurrent_writer_commits(changed_content: bool) {
                 "metadata": {"original": true, "writer-a": 1}
             }))
             .expect("valid writer A update");
-            update_memory(conn, id, &update)?;
+            if matches!(change, PeerChange::Model) {
+                // Change only the vector space: same bytes, dimensions, version and hash.
+                assert_eq!(
+                    conn.execute(
+                        "UPDATE embeddings SET model='other-space' WHERE memory_id=?",
+                        [id]
+                    )?,
+                    1
+                );
+            } else {
+                update_memory(conn, id, &update)?;
+            }
 
             let second = scope.spawn(move || {
                 WRITER_GATE.set(Some((blocked_tx, committed_rx)));
@@ -453,7 +504,13 @@ fn semantic_merge_after_a_concurrent_writer_commits(changed_content: bool) {
         json!({"id": id, "track_access": false}),
     );
     assert_eq!(scalar_count(&reopened, "SELECT COUNT(*) FROM memories"), 1);
-    if changed_content {
+    if matches!(change, PeerChange::Model) {
+        assert_eq!(result["error"]["code"], "conflict", "{result}");
+        assert_eq!(persisted["version"], 1);
+        assert_eq!(tags(&persisted), ["original"]);
+        assert_eq!(persisted["metadata"], json!({"original":true}));
+        assert_eq!(audit_events(&reopened, "memory_updated"), 0);
+    } else if changed_content {
         assert_eq!(
             result["error"]["code"], "conflict",
             "stale target: {result}"

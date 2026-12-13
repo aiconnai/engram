@@ -62,6 +62,19 @@ pub fn find_similar_by_embedding(
     workspace: Option<&str>,
     threshold: f32,
 ) -> Result<Option<(Memory, f32)>> {
+    find_similar_by_embedding_for_model(conn, query_embedding, scope, workspace, threshold, None)
+}
+
+/// Provider-backed callers supply their model. Only the legacy vector-only API
+/// lacks an identity. Selection and revalidation must use the same predicate.
+pub(crate) fn find_similar_by_embedding_for_model(
+    conn: &Connection,
+    query_embedding: &[f32],
+    scope: &MemoryScope,
+    workspace: Option<&str>,
+    threshold: f32,
+    model: Option<&str>,
+) -> Result<Option<(Memory, f32)>> {
     let now = Utc::now().to_rfc3339();
     let scope_type = scope.scope_type();
     let scope_id = scope.scope_id().map(|s| s.to_string());
@@ -93,9 +106,9 @@ pub fn find_similar_by_embedding(
     let mut best_match: Option<(Memory, f32)> = None;
 
     for memory in memories {
-        if let Some(embedding) = get_embedding(conn, memory.id)? {
+        if let Some(embedding) = matching_vector(conn, memory.id, model, query_embedding.len())? {
             let similarity = cosine_similarity(query_embedding, &embedding);
-            if similarity >= threshold {
+            if similarity.is_finite() && similarity >= threshold {
                 match &best_match {
                     None => best_match = Some((memory, similarity)),
                     Some((_, best_score)) if similarity > *best_score => {
@@ -116,12 +129,34 @@ pub fn find_similar_by_embedding(
     }
 }
 
+fn matching_vector(
+    conn: &Connection,
+    id: MemoryId,
+    model: Option<&str>,
+    dimensions: usize,
+) -> Result<Option<Vec<f32>>> {
+    let Some(model) = model else {
+        return get_embedding(conn, id);
+    };
+    let mut stmt = conn.prepare_cached(
+        "SELECT embedding FROM embeddings
+         WHERE memory_id=? AND model=? AND dimensions=? AND length(embedding)=4*dimensions",
+    )?;
+    let bytes: Option<Vec<u8>> = stmt
+        .query_row(params![id, model, dimensions], |row| row.get(0))
+        .optional()?;
+    Ok(bytes
+        .and_then(|bytes| crate::search::decode_embedding_blob(&bytes, dimensions))
+        .filter(|vector| !vector.is_empty() && vector.iter().all(|x| x.is_finite())))
+}
+
 /// Revalidate the selected semantic target under the caller's write lock.
 /// A concurrent metadata-only update may advance its version: if the original
 /// content and dedup criteria still match, merge from the current row and tags.
 pub(crate) fn reload_semantic_duplicate(
     conn: &Connection,
     candidate: &Memory,
+    model: &str,
     query_embedding: &[f32],
     threshold: f32,
 ) -> Result<Memory> {
@@ -157,9 +192,12 @@ pub(crate) fn reload_semantic_duplicate(
 
     // A rebuilt embedding may change the score without changing the version.
     // Only compare the one vector here; the provider and scan stay outside the lock.
-    if !get_embedding(conn, memory.id)?
-        .is_some_and(|embedding| cosine_similarity(query_embedding, &embedding) >= threshold)
-    {
+    if !matching_vector(conn, memory.id, Some(model), query_embedding.len())?.is_some_and(
+        |embedding| {
+            let score = cosine_similarity(query_embedding, &embedding);
+            score.is_finite() && score >= threshold
+        },
+    ) {
         return Err(stale_semantic_target());
     }
     memory.tags = load_tags(conn, memory.id)?;

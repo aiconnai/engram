@@ -185,7 +185,7 @@ fn vector_metric_str(metric: VectorMetric) -> &'static str {
     }
 }
 
-fn decode_embedding_blob(bytes: &[u8], expected_dim: usize) -> Option<Vec<f32>> {
+pub(crate) fn decode_embedding_blob(bytes: &[u8], expected_dim: usize) -> Option<Vec<f32>> {
     if bytes.len() != expected_dim.checked_mul(4)? {
         return None;
     }

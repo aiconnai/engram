@@ -263,9 +263,25 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
         || options.explain
         || (policy_rerank && policy_explain);
 
+    // Check each tier separately: a peer can commit while the query provider
+    // runs. Never call the provider under the SQLite lock. A failed freshness
+    // probe is a cache miss, not permission to serve an unverified result.
+    let cached = |embedding: Option<&[f32]>| {
+        ctx.storage
+            .with_connection(|conn| {
+                ctx.search_cache.observe_peer_commits(conn)?;
+                Ok(match embedding {
+                    None => ctx.search_cache.get_exact(query, &cache_filters),
+                    Some(emb) => ctx.search_cache.get_semantic(emb, &cache_filters),
+                })
+            })
+            .ok()
+            .flatten()
+    };
+
     // Tier 1 Fast Path: Exact query match without embedding overhead
     if !skip_cache {
-        if let Some(cached_results) = ctx.search_cache.get_exact(query, &cache_filters) {
+        if let Some(cached_results) = cached(None) {
             return format_cached_search_hits(&cached_results, global);
         }
     }
@@ -277,7 +293,7 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
     // Tier 2 Fast Path: Semantic similarity matching above adaptive threshold
     if !skip_cache {
         if let Some(emb) = embedding_ref {
-            if let Some(cached_results) = ctx.search_cache.get_semantic(emb, &cache_filters) {
+            if let Some(cached_results) = cached(Some(emb)) {
                 return format_cached_search_hits(&cached_results, global);
             }
         }

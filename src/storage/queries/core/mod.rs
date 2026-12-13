@@ -42,8 +42,8 @@ mod workspace;
 
 pub use compact::{list_memories_compact, CompactMemoryRow};
 pub use crossref::{create_crossref, delete_crossref, get_crossref, get_related};
-pub(crate) use dedup::reload_semantic_duplicate;
 pub use dedup::{find_by_content_hash, find_similar_by_embedding};
+pub(crate) use dedup::{find_similar_by_embedding_for_model, reload_semantic_duplicate};
 #[cfg(feature = "dream-phase")]
 pub use dream::insert_dream_run;
 pub use dream::{acquire_dream_lock, release_dream_lock};

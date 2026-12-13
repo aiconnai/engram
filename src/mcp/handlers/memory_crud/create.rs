@@ -157,6 +157,7 @@ fn create_memory_transaction(
                 let current = reload_semantic_duplicate(
                     conn,
                     &candidate.memory,
+                    &candidate.model,
                     &candidate.query_embedding,
                     candidate.threshold,
                 )?;
@@ -204,6 +205,7 @@ fn create_memory_transaction(
 }
 
 struct SemanticMatch {
+    model: String,
     memory: Memory,
     similarity: f32,
     query_embedding: Vec<f32>,
@@ -221,24 +223,34 @@ fn find_semantic_match(
         return Ok(None);
     };
     let workspace = normalize_create_workspace(input.workspace.as_deref())?;
+    let model = ctx.embedder.model_name().to_owned();
     let Ok(query_embedding) = ctx.embedder.embed(&input.content) else {
         // Preserve the exact-hash fallback if the provider is unavailable.
         return Ok(None);
     };
 
+    if query_embedding.is_empty()
+        || query_embedding.len() != ctx.embedder.dimensions()
+        || !query_embedding.iter().all(|x| x.is_finite())
+    {
+        return Ok(None);
+    }
+
     ctx.storage.with_connection(|conn| {
         // A deferred read snapshot makes row, embedding and tags consistent for
         // Skip/Reject without taking a write lock. Merge must still revalidate.
         let snapshot = conn.unchecked_transaction()?;
-        let candidate = find_similar_by_embedding(
+        let candidate = find_similar_by_embedding_for_model(
             &snapshot,
             &query_embedding,
             &input.scope,
             Some(&workspace),
             threshold,
+            Some(&model),
         )?;
         snapshot.commit()?;
         Ok(candidate.map(|(memory, similarity)| SemanticMatch {
+            model,
             memory,
             similarity,
             query_embedding,

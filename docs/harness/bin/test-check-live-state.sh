@@ -192,6 +192,13 @@ update_fixture_commit "$(git -C "$FIXTURE_REPO" rev-parse --short HEAD^)"
 SHORT_PARENT_OUTPUT="$(run_expect_success "abbreviated first parent passes" run_fixture_strict)"
 assert_contains "$SHORT_PARENT_OUTPUT" "PASS live state matches current repository facts" "abbreviated parent closes the task"
 
+# A different clone may use a different default abbreviation length.
+git -C "$FIXTURE_REPO" config core.abbrev 7
+update_fixture_commit "${FIXTURE_SNAPSHOT:0:8}"
+OTHER_CLONE="$(run_expect_success "eight-digit parent in seven-digit clone" run_fixture_strict)"
+assert_contains "$OTHER_CLONE" "PASS live state matches current repository facts" "parent identity is independent of core.abbrev"
+# A hexadecimal ref must not substitute for a missing object prefix.
+git -C "$FIXTURE_REPO" branch 1aa14e5 HEAD
 update_fixture_commit "1aa14e5"
 STALE_OUTPUT="$(run_expect_failure "stale HEAD fixture fails" run_fixture_strict)"
 assert_contains "$STALE_OUTPUT" "stale Last commit: found 1aa14e5" "stale fixture names stale SHA"

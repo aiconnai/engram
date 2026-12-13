@@ -1060,3 +1060,42 @@ fn deferred_skip_evicts_positive_cache_after_peer_invalidates_vector() {
         }
     }
 }
+
+#[test]
+fn peer_rewrite_invalidates_keyword_miss_with_or_without_deferred_skip() {
+    use crate::mcp::handlers::search::memory_search;
+    for skip in [true, false] {
+        let (_dir, embedder, ctx, peer) = peer_contexts();
+        let id = create(&ctx, "original unrelated record", json!({}))["id"]
+            .as_i64()
+            .unwrap();
+        let args = json!({"query":"peerfreshword","workspace":"default","strategy":"keyword","rerank":false});
+        assert_eq!(memory_search(&ctx, args.clone()), json!([]));
+        let hits = ctx.search_cache.stats().exact_hits;
+        assert_eq!(memory_search(&ctx, args.clone()), json!([]));
+        assert_eq!(ctx.search_cache.stats().exact_hits, hits + 1);
+        let current = "peerfreshword awaiting embedding";
+        assert_eq!(
+            memory_update(&peer, json!({"id":id,"content":current}))["id"],
+            id
+        );
+        if skip {
+            let calls = embedder.calls.load(Ordering::SeqCst);
+            assert_eq!(
+                create(
+                    &ctx,
+                    current,
+                    json!({"dedup_mode":"skip","defer_embedding":true})
+                )["id"],
+                id
+            );
+            assert_eq!(embedder.calls.load(Ordering::SeqCst), calls);
+        }
+        let hot = memory_search(&ctx, args.clone());
+        let mut cold = args;
+        cold["skip_cache"] = json!(true);
+        let fresh = memory_search(&ctx, cold);
+        assert_eq!(fresh[0]["memory"]["id"], id, "{fresh}");
+        assert_eq!(hot, fresh, "skip={skip}");
+    }
+}
