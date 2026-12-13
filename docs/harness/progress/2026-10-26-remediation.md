@@ -985,3 +985,14 @@ o servidor aceita o false explícito legado sem transformar preview em escrita.
 A sondagem de contrato usa flags opostas no score, sem mudar a baseline.
 Testes focados: 59 Rust, 217 Python e 105 TypeScript passaram. Validar o novo
 HEAD completo, com nova revisão e template H1; sem autorização de merge.
+
+### 2026-12-13 · PR #290 · integração 324eccef sobre fcc8d81d
+
+Documentar o escopo persistido na deduplicação, a falha parcial em lote e o
+checkpoint global. Testar permissões, precedência do agente e invalidação do
+plano de jardinagem por leitura rastreada. Reutilizar três instruções SQLite
+na exclusão, sem dividir transações nem alterar os eventos por ID. No ensaio
+local com 10 mil IDs (perfil ci, três execuções por variante), a mediana da
+retenção caiu de 513,4 para 238,7 ms; não é um limite de latência em produção.
+Revalidar Core, cloud simulada, sensores e CI no novo SHA. Dois pareceres
+independentes e novos templates H1; nenhuma autorização de merge.
