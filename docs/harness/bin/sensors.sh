@@ -110,10 +110,11 @@ get_ci_step_status() {
 
 resolve_ci_required_features() {
   local canonical
-  canonical="$(python3 -E -S -B "$BIN_DIR/sensors_provenance.py" "$REPO_ROOT" features)" || return 1
-  if [ -z "$canonical" ] || [ "${CI_REQUIRED_FEATURES:-$canonical}" != "$canonical" ]; then
+  if ! canonical="$(python3 -E -S -B "$BIN_DIR/sensors_provenance.py" "$REPO_ROOT" features)" \
+    || [ -z "$canonical" ] || [ "${CI_REQUIRED_FEATURES:-$canonical}" != "$canonical" ]; then
     echo "ERROR: CI_REQUIRED_FEATURES must match scripts/ci-required-features.env for full sensors" >&2
-    return 1
+    write_sensors_last "fail" "fail" "fail" "$MODE" "required feature policy"
+    exit 1
   fi
   CI_REQUIRED_FEATURES_VALUE="$canonical"
   CI_FEATURES_SOURCE="scripts/ci-required-features.env"
@@ -778,10 +779,7 @@ case "$MODE" in
     ;;
 esac
 
-if ! resolve_ci_required_features; then
-  write_sensors_last "fail" "fail" "fail" "$MODE" "required feature policy"
-  exit 1
-fi
+resolve_ci_required_features
 echo "==> [harness] CI features source: $CI_FEATURES_SOURCE; CI_REQUIRED_FEATURES=$CI_REQUIRED_FEATURES_VALUE"
 CI_REQUIRED_FEATURES_ENV="CI_REQUIRED_FEATURES=$CI_REQUIRED_FEATURES_VALUE"
 
