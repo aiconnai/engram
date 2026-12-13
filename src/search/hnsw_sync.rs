@@ -140,6 +140,31 @@ pub fn sync_hnsw_for_model(
     Ok(HnswSyncReport { removed, compacted })
 }
 
+/// A completed job changes semantic search even with HNSW disabled. Invalidate
+/// after graph publication, including misses that never contained this ID.
+pub fn publish_drained_embedding(
+    storage: &crate::storage::Storage,
+    hnsw: Option<&parking_lot::RwLock<HnswIndex<i64>>>,
+    cache: &super::SearchResultCache,
+    model: &str,
+    id: i64,
+) {
+    if let Some(index) = hnsw {
+        refresh_hnsw_ids_logged(storage, index, model, &[id]);
+    }
+    let workspace = storage.with_connection(|conn| {
+        Ok(
+            conn.query_row("SELECT workspace FROM memories WHERE id=?", [id], |row| {
+                row.get::<_, String>(0)
+            })?,
+        )
+    });
+    match workspace {
+        Ok(ws) => cache.invalidate_for_workspace(Some(&ws)),
+        Err(_) => cache.clear(),
+    };
+}
+
 /// Treat post-commit callbacks as notifications, not as authoritative vector
 /// bytes. A garden rewrite and a drain may commit in either order and deliver
 /// callbacks in the opposite order. Serialize the current SQLite snapshot and

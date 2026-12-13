@@ -287,8 +287,10 @@ export interface LifecycleUpdateOptions {
   ttlSeconds?: number;
   state?: "active" | "stale" | "archived";
   reason?: string;
+  /** Score only. Must be the opposite of dryRun if both are set. */
   persist?: boolean;
   workspace?: string;
+  /** Preview decay or score. Other actions omit false and reject true. */
   dryRun?: boolean;
 }
 

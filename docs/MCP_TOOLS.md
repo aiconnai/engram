@@ -2567,7 +2567,7 @@ Unified facade for memory lifecycle mutations: promote a memory or reinforce its
 | `reason` | `string` | no | Audit reason or explanation for the transition or reconciliation |
 | `persist` | `boolean` | no | Only for action='score'. Persist the evaluated policy; defaults to preview when neither flag is provided. If provided together, persist and dry_run must be opposites. |
 | `workspace` | `string` | no | Optional workspace constraint; must match the target memory for decay |
-| `dry_run` | `boolean` | no | Only for action='decay' or action='score'. True previews without writing; false applies. Decay previews by default. |
+| `dry_run` | `boolean` | no | For decay and score, true previews and false applies. Decay previews by default. Other actions accept false as omission and reject true. |
 
 ### `memory_promote`
 

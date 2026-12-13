@@ -974,3 +974,14 @@ ao default da migração e repetir o gate sem alterar as asserções.
 Em e73e1b11 o teste de integração do sync detectou que uma instância com
 HNSW desabilitado ainda pode ter nós antigos. Preservar a remoção desses IDs
 sem iniciar a indexação quando desabilitada. Repetir o Core completo.
+
+### 2026-12-13 · PR #290 · quarta rodada autorizada sobre 200e42c3
+
+Reproduzidas leitura com score antigo e ausência em cache após o drain.
+Usar HNSW para os IDs e recalcular a similaridade com o vetor lido junto
+com o conteúdo. Após publicação, invalidar o cache do workspace inclusive
+sem HNSW. SDKs omitem false onde não há preview e recusam flags incompatíveis;
+o servidor aceita o false explícito legado sem transformar preview em escrita.
+A sondagem de contrato usa flags opostas no score, sem mudar a baseline.
+Testes focados: 59 Rust, 217 Python e 105 TypeScript passaram. Validar o novo
+HEAD completo, com nova revisão e template H1; sem autorização de merge.

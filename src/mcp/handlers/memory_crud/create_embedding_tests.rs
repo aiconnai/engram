@@ -907,3 +907,40 @@ fn garden_late_observer_cannot_republish_superseded_content() {
         "obsolete vector resurrected"
     );
 }
+
+#[test]
+fn drain_publication_invalidates_cached_pending_misses() {
+    use crate::mcp::handlers::search::memory_search;
+    for enabled in [true, false] {
+        let ctx = make_ctx_with(Arc::new(SwitchableEmbedder::new()), enabled);
+        let text = "garden publication";
+        let id = create(&ctx, text, json!({"defer_embedding":true}))["id"]
+            .as_i64()
+            .unwrap();
+        let args = json!({"query":text,"workspace":"default","strategy":"semantic","rerank":false});
+        assert_eq!(memory_search(&ctx, args.clone()), json!([]));
+        let hits = ctx.search_cache.stats().exact_hits;
+        assert_eq!(memory_search(&ctx, args.clone()), json!([]));
+        assert_eq!(ctx.search_cache.stats().exact_hits, hits + 1);
+        crate::embedding::drain_pending_embeddings_observed(
+            &ctx.storage,
+            ctx.embedder.as_ref(),
+            10,
+            &|key, _| {
+                crate::search::hnsw_sync::publish_drained_embedding(
+                    &ctx.storage,
+                    enabled.then_some(ctx.hnsw_index.as_ref()),
+                    &ctx.search_cache,
+                    ctx.embedder.model_name(),
+                    key,
+                )
+            },
+        )
+        .unwrap();
+        let mut cold = args.clone();
+        cold["skip_cache"] = json!(true);
+        let fresh = memory_search(&ctx, cold);
+        assert_eq!(fresh[0]["memory"]["id"], id, "{fresh}");
+        assert_eq!(memory_search(&ctx, args), fresh, "hnsw={enabled}");
+    }
+}

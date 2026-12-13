@@ -213,6 +213,20 @@ export class AdminResource extends BaseResource {
     id: number,
     options?: LifecycleUpdateOptions
   ): Promise<unknown> {
+    const { action, dryRun, persist } = options ?? {};
+    if (dryRun !== undefined && typeof dryRun !== "boolean")
+      throw new TypeError("dryRun must be a boolean");
+    if (persist !== undefined && typeof persist !== "boolean")
+      throw new TypeError("persist must be a boolean");
+    const supportsPreview = action === "decay" || action === "score";
+    if (dryRun && !supportsPreview)
+      throw new TypeError("dryRun=true requires decay or score");
+    if (persist !== undefined) {
+      if (action !== "score") throw new TypeError("persist requires score");
+      if (persist === dryRun)
+        throw new TypeError("persist and dryRun must be opposites");
+    }
+
     const params: Record<string, unknown> = { id };
     if (options?.action !== undefined) params.action = options.action;
     if (options?.canonicalTier !== undefined)
@@ -222,11 +236,11 @@ export class AdminResource extends BaseResource {
     if (options?.state !== undefined) params.state = options.state;
     if (options?.reason !== undefined) params.reason = options.reason;
     if (options?.workspace !== undefined) params.workspace = options.workspace;
-    if (options?.dryRun !== undefined) params.dry_run = options.dryRun;
-    if (options?.persist !== undefined) {
-      params.persist = options.persist;
-    } else if (options?.action === "score" && options?.dryRun !== undefined) {
-      params.persist = !options.dryRun;
+    if (supportsPreview && dryRun !== undefined) params.dry_run = dryRun;
+    if (persist !== undefined) {
+      params.persist = persist;
+    } else if (action === "score" && dryRun !== undefined) {
+      params.persist = !dryRun;
     }
     return this.caller.mcpCall("memory_lifecycle_update", params);
   }

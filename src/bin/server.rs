@@ -1184,6 +1184,7 @@ fn main() -> Result<()> {
         let drain_storage = storage.clone();
         let drain_embedder = embedder.clone();
         let drain_hnsw = handler.hnsw_index.clone();
+        let drain_cache = handler.search_cache.clone();
         let sync_hnsw = handler.hnsw_index.clone();
         let drain_gate = Arc::clone(&hnsw_mutation_gate);
         let drain_model = handler.embedder.model_name().to_string();
@@ -1201,14 +1202,13 @@ fn main() -> Result<()> {
             // Drained embeddings are mirrored into the in-memory vector index
             // only after their transaction committed.
             let index_persisted = |memory_id: i64, _: &[f32]| {
-                if hnsw_enabled {
-                    engram::search::hnsw_sync::refresh_hnsw_ids_logged(
-                        &drain_storage,
-                        &drain_hnsw,
-                        &drain_model,
-                        &[memory_id],
-                    );
-                }
+                engram::search::hnsw_sync::publish_drained_embedding(
+                    &drain_storage,
+                    hnsw_enabled.then_some(drain_hnsw.as_ref()),
+                    &drain_cache,
+                    &drain_model,
+                    memory_id,
+                );
             };
 
             let mut cycles_since_hnsw_sync: u32 = 0;

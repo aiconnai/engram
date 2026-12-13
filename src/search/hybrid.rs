@@ -207,7 +207,13 @@ fn semantic_only_search_with_hnsw(
                         || candidate_k >= live
                         || candidate_k >= HNSW_MAX_CANDIDATES;
                     let hydrated = semantic_hydrate_hnsw_candidates(
-                        conn, candidates, limit, min_score, options, config,
+                        conn,
+                        candidates,
+                        (query_embedding, hnsw.config().metric),
+                        limit,
+                        min_score,
+                        options,
+                        config,
                     )?;
                     // Two consecutive rounds with zero eligible results mean the
                     // filters reject (almost) everything: stop instead of paying
@@ -238,6 +244,7 @@ fn semantic_only_search_with_hnsw(
 fn semantic_hydrate_hnsw_candidates(
     conn: &Connection,
     candidates: Vec<crate::search::hnsw::HnswCandidate<i64>>,
+    (query, metric): (&[f32], super::VectorMetric),
     limit: i64,
     min_score: f32,
     options: &SearchOptions,
@@ -245,11 +252,6 @@ fn semantic_hydrate_hnsw_candidates(
 ) -> Result<Vec<SearchResult>> {
     let now = Utc::now().to_rfc3339();
     let candidate_ids: Vec<i64> = candidates.iter().map(|c| c.id).collect();
-    let candidate_sim_map: HashMap<i64, f32> = candidates
-        .into_iter()
-        .map(|c| (c.id, c.similarity))
-        .collect();
-
     if candidate_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -260,7 +262,9 @@ fn semantic_hydrate_hnsw_candidates(
                 m.created_at, m.updated_at, m.last_accessed_at, m.owner_id,
                 m.visibility, m.version, m.has_embedding, m.metadata,
                 m.scope_type, m.scope_id, m.expires_at,
-                m.workspace, m.tier, m.lifecycle_state, m.summary_of_id
+                m.workspace, m.tier, m.lifecycle_state, m.summary_of_id,
+                (SELECT e.embedding FROM embeddings e WHERE e.memory_id=m.id
+                 AND length(e.embedding)=4*e.dimensions) AS current_vector
          FROM memories m
          WHERE m.id IN ({}) AND m.valid_to IS NULL AND m.has_embedding = 1
            AND (m.expires_at IS NULL OR m.expires_at > ?)",
@@ -357,22 +361,23 @@ fn semantic_hydrate_hnsw_candidates(
     let mut stmt = conn.prepare(&sql)?;
     let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
 
-    let memories: Vec<Memory> = stmt
-        .query_map(param_refs.as_slice(), memory_from_row)?
-        .filter_map(|r| r.ok())
-        .map(|mut m| {
-            m.tags = load_tags(conn, m.id).unwrap_or_default();
-            m
-        })
-        .collect();
-
-    let mut scored: Vec<(Memory, f32, f32)> = Vec::new();
-    for memory in memories {
-        if let Some(&similarity) = candidate_sim_map.get(&memory.id) {
-            if similarity >= min_score {
-                let boosted_score = apply_project_context_boost(&memory, similarity, config);
-                scored.push((memory, boosted_score, similarity));
-            }
+    // Graph callbacks can lag the SQLite commit. Use HNSW for candidate IDs
+    // only; score the vector from the same statement as the returned content.
+    let mut scored = Vec::new();
+    let mut rows = stmt.query(param_refs.as_slice())?;
+    while let Some(row) = rows.next()? {
+        let Some(bytes) = row.get::<_, Option<Vec<u8>>>("current_vector")? else {
+            continue;
+        };
+        let Some(vector) = super::decode_embedding_blob(&bytes, query.len()) else {
+            continue;
+        };
+        let similarity = metric.similarity(query, &vector);
+        if similarity.is_finite() && similarity >= min_score {
+            let mut memory = memory_from_row(row)?;
+            memory.tags = load_tags(conn, memory.id)?;
+            let boosted_score = apply_project_context_boost(&memory, similarity, config);
+            scored.push((memory, boosted_score, similarity));
         }
     }
 
@@ -802,8 +807,15 @@ mod tests {
                 let opts = SearchOptions::default();
                 let config = SearchConfig::default();
                 let linear = semantic_only_search(conn, &embedding, 1, 0.5, &opts, &config)?;
-                let hnsw =
-                    semantic_hydrate_hnsw_candidates(conn, candidates, 1, 0.5, &opts, &config)?;
+                let hnsw = semantic_hydrate_hnsw_candidates(
+                    conn,
+                    candidates,
+                    (&embedding, VectorMetric::Cosine),
+                    1,
+                    0.5,
+                    &opts,
+                    &config,
+                )?;
                 for hits in [linear, hnsw] {
                     assert_eq!(hits.len(), 1);
                     assert_eq!(hits[0].memory.id, summary.id);
@@ -817,6 +829,7 @@ mod tests {
                 assert!(semantic_hydrate_hnsw_candidates(
                     conn,
                     index.search(&embedding, 1, None),
+                    (&embedding, VectorMetric::Cosine),
                     1,
                     0.5,
                     &opts,
@@ -829,6 +842,72 @@ mod tests {
     }
 
     #[test]
+    fn hnsw_interposed_read_rejects_pre_rewrite_score() {
+        use super::*;
+        use crate::embedding::persist_computed_embedding;
+        use crate::search::{HnswConfig, HnswIndex, VectorMetric};
+        use crate::storage::queries::{create_memory, update_memory};
+        use crate::types::{CreateMemoryInput, UpdateMemoryInput};
+        let store = crate::storage::Storage::open_in_memory().unwrap();
+        let old = [1.0, 0.0];
+        let new = [0.0, 1.0];
+        let mut graph = HnswIndex::new(HnswConfig::new(2, VectorMetric::Cosine));
+        let id = store
+            .with_transaction(|conn| {
+                let m = create_memory(
+                    conn,
+                    &CreateMemoryInput {
+                        content: "before".into(),
+                        ..Default::default()
+                    },
+                )?;
+                assert!(persist_computed_embedding(
+                    conn, m.id, &m.content, &old, "default"
+                )?);
+                Ok(m.id)
+            })
+            .unwrap();
+        graph.insert(id, &old);
+        store
+            .with_transaction(|conn| {
+                update_memory(
+                    conn,
+                    id,
+                    &UpdateMemoryInput {
+                        content: Some("after".into()),
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap();
+        assert!(store
+            .with_transaction(|conn| persist_computed_embedding(conn, id, "after", &new, "default"))
+            .unwrap());
+        // Both commits precede both notifications. The graph still scores V1.
+        let cfg = SearchConfig {
+            hnsw_enabled: true,
+            ..Default::default()
+        };
+        let read = |q: &[f32]| {
+            store
+                .with_connection(|conn| {
+                    semantic_only_search_with_hnsw(
+                        conn,
+                        q,
+                        10,
+                        0.9,
+                        &SearchOptions::default(),
+                        &cfg,
+                        Some(&graph),
+                    )
+                })
+                .unwrap()
+        };
+        assert!(read(&old).is_empty(), "new content inherited the old score");
+        assert_eq!(read(&new)[0].memory.content, "after");
+    }
+
+    #[test]
     fn hnsw_search_widens_the_fetch_so_limit_is_honored_after_filtering() {
         use super::*;
         use crate::search::hnsw::{HnswConfig, HnswIndex};
@@ -838,14 +917,16 @@ mod tests {
 
         let storage = Storage::open_in_memory().expect("storage");
         let mut index = HnswIndex::new(HnswConfig::new(3, crate::search::VectorMetric::Cosine));
-        let make = |conn: &Connection, workspace: &str, name: &str| -> i64 {
+        let make = |conn: &Connection, workspace: &str, name: &str, vector: &[f32]| -> i64 {
             let input: CreateMemoryInput = serde_json::from_value(serde_json::json!({
                 "content": name, "memory_type": "note", "workspace": workspace
             }))
             .expect("input");
             let id = create_memory(conn, &input).expect("create").id;
-            conn.execute("UPDATE memories SET has_embedding=1 WHERE id=?", [id])
-                .unwrap();
+            assert!(crate::embedding::persist_computed_embedding(
+                conn, id, name, vector, "default"
+            )
+            .unwrap());
             id
         };
 
@@ -854,13 +935,18 @@ mod tests {
                 // 20 closer neighbours in another workspace crowd the initial fetch.
                 let mut others = Vec::new();
                 for i in 0..20 {
-                    let id = make(conn, "other", &format!("other {i}"));
+                    let id = make(
+                        conn,
+                        "other",
+                        &format!("other {i}"),
+                        &[1.0, 0.01 * (i as f32 + 1.0), 0.0],
+                    );
                     index.insert(id, &[1.0, 0.01 * (i as f32 + 1.0), 0.0]);
                     others.push(id);
                 }
-                let near = make(conn, "mine", "mine near");
+                let near = make(conn, "mine", "mine near", &[1.0, 0.005, 0.0]);
                 index.insert(near, &[1.0, 0.005, 0.0]);
-                let far = make(conn, "mine", "mine far");
+                let far = make(conn, "mine", "mine far", &[1.0, 0.5, 0.0]);
                 index.insert(far, &[1.0, 0.5, 0.0]);
                 Ok((vec![near, far], others))
             })

@@ -742,8 +742,10 @@ pub fn memory_lifecycle_update(ctx: &HandlerContext, params: Value) -> Value {
         Ok(value) => value,
         Err(message) => return json!({"error": message}),
     };
-    if dry_run.is_some() && !matches!(action, "decay" | "score") {
-        return json!({"error": "dry_run is only supported for decay and score"});
+    // Older clients explicitly sent false on ordinary mutations. Only
+    // reject actual preview requests where no preview is implemented.
+    if dry_run == Some(true) && !matches!(action, "decay" | "score") {
+        return json!({"error": "dry_run=true is only supported for decay and score"});
     }
     if persist.is_some() && action != "score" {
         return json!({"error": "persist is only supported for score"});
@@ -1701,12 +1703,25 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn lifecycle_transition_accepts_legacy_explicit_apply() {
+        let ctx = test_ctx();
+        let id =
+            seed_lifecycle_memory(&ctx, "legacy transition", 0.8, 0, 0, LifecycleState::Active);
+        let applied = memory_lifecycle_update(
+            &ctx,
+            json!({"id": id, "action": "transition", "state": "archived", "dry_run": false}),
+        );
+        assert_eq!(applied["updated"], true, "{applied}");
+        assert_eq!(lifecycle_state(&ctx, id), "archived");
+    }
+
+    #[test]
     fn test_memory_lifecycle_update_rejects_invalid_persistence_flags() {
         let ctx = test_ctx();
         let id = seed_lifecycle_memory(&ctx, "lifecycle flags", 0.8, 0, 0, LifecycleState::Active);
         for invalid in [
             json!({"id": id, "dry_run": true}),
-            json!({"id": id, "action": "transition", "state": "archived", "dry_run": false}),
+            json!({"id": id, "action": "transition", "state": "archived", "dry_run": true}),
             json!({"id": id, "action": "decay", "persist": true}),
             json!({"id": id, "action": "score", "persist": true, "dry_run": true}),
             json!({"id": id, "action": "score", "persist": false, "dry_run": false}),

@@ -81,7 +81,7 @@ pub const TOOLS: &[ToolDef] = &[
                     "reason": {"type": "string", "description": "Audit reason or explanation for the transition or reconciliation"},
                     "persist": {"type": "boolean", "description": "Only for action='score'. Persist the evaluated policy; defaults to preview when neither flag is provided. If provided together, persist and dry_run must be opposites."},
                     "workspace": {"type": "string", "description": "Optional workspace constraint; must match the target memory for decay"},
-                    "dry_run": {"type": "boolean", "description": "Only for action='decay' or action='score'. True previews without writing; false applies. Decay previews by default."}
+                    "dry_run": {"type": "boolean", "description": "For decay and score, true previews and false applies. Decay previews by default. Other actions accept false as omission and reject true."}
                 },
                 "required": ["id"]
             }"#,

@@ -280,8 +280,13 @@ class RealRepositoryTests(TestCase):
         registry = checker.load_registry()
         self.assertIn("memory_create", registry)
         self.assertIn("content", registry["memory_create"].required)
-        calls, _ = checker.python_calls()
+        calls, unchecked = checker.python_calls()
         self.assertTrue(any(c.tool == "memory_create" for c in calls))
+        self.assertFalse(any(u.startswith("lifecycle_update:") for u in unchecked))
+        self.assertTrue(any(
+            c.tool == "memory_lifecycle_update" and {"action", "persist", "dry_run"} <= c.keys
+            for c in calls
+        ))
 
     def test_checked_in_baseline_matches_current_drift(self) -> None:
         new, stale = checker.compare(checker.collect_drift(), checker.load_baseline())

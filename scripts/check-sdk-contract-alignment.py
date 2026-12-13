@@ -125,6 +125,10 @@ def _invoke_arguments(function: Any, include_optional: bool) -> dict[str, Any]:
         if parameter.default is not inspect.Parameter.empty and not include_optional:
             continue
         arguments[name] = _sample(hints.get(name, str))
+    # Exercise all optional keys with a valid combination. Generic bool
+    # samples are both True, which would request preview AND persistence.
+    if include_optional and function.__name__ == "lifecycle_update":
+        arguments.update(action="score", dry_run=True, persist=False)
     return arguments
 
 
