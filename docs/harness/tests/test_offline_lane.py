@@ -22,7 +22,7 @@ LANE = REPO_ROOT / "docs" / "harness" / "bin" / "run-offline-lane.sh"
 # Mirrors the exact floors of run-offline-lane.sh (the real suites' current counts).
 GOOD_COUNTS = {"unit": 76, "selftest": 18, "fixtures": 39, "live": 50, "gate": 39, "lane": 19,
                "sandbox": 54, "context": 50, "runner": 75, "merge": 50, "retention": 21,
-               "standing": 52, "provenance": 25}
+               "standing": 52, "provenance": 27}
 
 
 def unittest_source(n: int, skip: bool = False) -> str:

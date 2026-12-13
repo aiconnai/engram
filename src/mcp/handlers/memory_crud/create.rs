@@ -144,12 +144,52 @@ fn recover_dedup_embedding(ctx: &HandlerContext, memory: &Memory) -> bool {
     }
 }
 
+/// Never infer a target's grant from caller-supplied metadata. Keep the
+/// transport identity (or stdio agent) and check the authoritative column.
+fn authorize_duplicate(
+    conn: &rusqlite::Connection,
+    ctx: &HandlerContext,
+    agent: Option<&str>,
+    memory: &Memory,
+) -> Result<()> {
+    let principal = ctx.principal.as_ref();
+    if principal.is_some_and(|p| !p.allows_workspace(Some(&memory.workspace))) {
+        return Err(EngramError::Unauthorized(
+            "Duplicate target not authorized".into(),
+        ));
+    }
+    if agent.is_none() {
+        return Ok(());
+    }
+    let path: String = conn.query_row(
+        "SELECT scope_path FROM memories WHERE id=? AND workspace=? AND valid_to IS NULL",
+        params![memory.id, memory.workspace],
+        |row| row.get(0),
+    )?;
+    let target = json!({"agent_id":agent,"scope_path":path});
+    if path.trim().is_empty()
+        || crate::mcp::permission::check_scope_authorization(
+            conn,
+            "memory_create",
+            &target,
+            principal,
+        )
+        .is_some()
+    {
+        return Err(EngramError::Unauthorized(
+            "Duplicate target not authorized".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Persist the dedup decision and its local side effects together. No provider
 /// call or process-local state change is allowed under the write lock.
 fn create_memory_transaction(
     ctx: &HandlerContext,
     input: &CreateMemoryInput,
     semantic_merge: Option<&SemanticMatch>,
+    agent: Option<&str>,
 ) -> Result<CreateMemoryOutcome> {
     ctx.storage.with_transaction(|conn| {
         let outcome = match semantic_merge {
@@ -161,14 +201,12 @@ fn create_memory_transaction(
                     &candidate.query_embedding,
                     candidate.threshold,
                 )?;
-                if ctx.principal.as_ref().is_some_and(|principal| {
-                    !principal.allows_workspace(Some(current.workspace.as_str()))
-                }) {
-                    return Err(EngramError::NotFound(current.id));
-                }
+                authorize_duplicate(conn, ctx, agent, &current)?;
                 merge_existing_memory(conn, current, input)?
             }
-            None => create_memory_with_outcome(conn, input)?,
+            None => {
+                create_memory_guarded(conn, input, |m| authorize_duplicate(conn, ctx, agent, m))?
+            }
         };
         let (memory, event_type, params) = match &outcome {
             CreateMemoryOutcome::Created(memory) => {
@@ -214,6 +252,7 @@ struct SemanticMatch {
 
 fn find_semantic_match(
     ctx: &HandlerContext,
+    agent: Option<&str>,
     input: &CreateMemoryInput,
 ) -> Result<Option<SemanticMatch>> {
     let Some(threshold) = input
@@ -248,6 +287,9 @@ fn find_semantic_match(
             threshold,
             Some(&model),
         )?;
+        if let Some((memory, _)) = &candidate {
+            authorize_duplicate(&snapshot, ctx, agent, memory)?;
+        }
         snapshot.commit()?;
         Ok(candidate.map(|(memory, similarity)| SemanticMatch {
             model,
@@ -260,13 +302,16 @@ fn find_semantic_match(
 }
 
 pub fn memory_create(ctx: &HandlerContext, params: Value) -> Value {
+    let agent = crate::mcp::permission::extract_agent_id(&params, ctx.principal.as_ref())
+        .map(str::to_owned);
     let input: CreateMemoryInput = match serde_json::from_value(params) {
         Ok(i) => i,
         Err(e) => return ToolError::invalid_params(e.to_string()).into_value(),
     };
 
-    let semantic = match find_semantic_match(ctx, &input) {
+    let semantic = match find_semantic_match(ctx, agent.as_deref(), &input) {
         Ok(candidate) => candidate,
+        Err(e @ EngramError::Unauthorized(_)) => return ToolError::from(e).into_value(),
         Err(e) => return json!({"error": e.to_string()}),
     };
     let semantic_merge = match (input.dedup_mode, semantic.as_ref()) {
@@ -284,7 +329,7 @@ pub fn memory_create(ctx: &HandlerContext, params: Value) -> Value {
         _ => None,
     };
 
-    match create_memory_transaction(ctx, &input, semantic_merge) {
+    match create_memory_transaction(ctx, &input, semantic_merge, agent.as_deref()) {
         Ok(CreateMemoryOutcome::Created(memory)) => {
             // Committed: only now touch process-local derived state.
             ctx.fuzzy_engine.lock().add_to_vocabulary(&memory.content);
@@ -326,6 +371,7 @@ pub fn memory_create(ctx: &HandlerContext, params: Value) -> Value {
             }
             json!(memory)
         }
+        Err(e @ EngramError::Unauthorized(_)) => ToolError::from(e).into_value(),
         Err(EngramError::Conflict(message)) => ToolError::conflict(message).into_value(),
         Err(e) => json!({"error": e.to_string()}),
     }
@@ -833,7 +879,11 @@ pub fn memory_create_batch(ctx: &HandlerContext, params: Value) -> Value {
                 }
             };
 
-            match create_memory_with_outcome(conn, &input) {
+            let agent = crate::mcp::permission::extract_agent_id(&params, ctx.principal.as_ref())
+                .or_else(|| crate::mcp::permission::extract_agent_id(m, ctx.principal.as_ref()));
+            match create_memory_guarded(conn, &input, |target| {
+                authorize_duplicate(conn, ctx, agent, target)
+            }) {
                 Ok(outcome) => {
                     match &outcome {
                         CreateMemoryOutcome::Created(memory) => {

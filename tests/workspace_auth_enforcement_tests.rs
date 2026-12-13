@@ -1687,3 +1687,84 @@ fn test_lifecycle_and_policy_id_scoped_tools_prevent_foreign_idor() {
         "memory_decay must stay scoped to OWN_WS"
     );
 }
+
+#[test]
+fn persisted_sibling_scope_requires_its_own_grant_before_dedup() {
+    for semantic in [true, false] {
+        let mut ctx = test_ctx();
+        let original = "alpha beta gamma delta epsilon";
+        let target = dispatch(
+            &ctx,
+            "memory_create",
+            json!({
+                "content":original, "workspace":"team", "tags":["private"],
+                "metadata":{"scope_path":"global/org:a/restricted"}
+            }),
+        );
+        let id = target["id"].as_i64().unwrap();
+        ctx.storage
+            .with_connection(|conn| {
+                grant_scope_access(
+                    conn,
+                    "agent-a",
+                    "global/org:a/public",
+                    "write",
+                    Some("admin"),
+                )?;
+                grant_scope_access(conn, "agent-b", "global/org:a", "write", Some("admin"))?;
+                Ok(())
+            })
+            .unwrap();
+        ctx.principal = Some(create_principal(
+            "agent-a",
+            Some("team"),
+            PermissionSet::standard_user(),
+        ));
+        let mut input = json!({
+            "content":original, "workspace":"team", "tags":["injected"],
+            "metadata":{"scope_path":"global/org:a/public"}, "agent_id":"agent-b",
+            "dedup_mode":"merge"
+        });
+        if semantic {
+            input["content"] = json!("alpha beta gamma delta epsilon zeta");
+            input["dedup_threshold"] = json!(0.5);
+        }
+        for mode in ["merge", "skip", "reject"] {
+            input["dedup_mode"] = json!(mode);
+            let denied = dispatch(&ctx, "memory_create", input.clone());
+            assert_eq!(
+                denied["error"]["code"], "permission_denied",
+                "{mode}: {denied}"
+            );
+            assert!(denied.get("id").is_none());
+        }
+        input["dedup_mode"] = json!("merge");
+        if !semantic {
+            let batch = dispatch(
+                &ctx,
+                "memory_create_batch",
+                json!({"memories":[input.clone()]}),
+            );
+            assert_eq!(batch["total_failed"], 1, "{batch}");
+            assert_eq!(batch["total_created"], 0, "{batch}");
+            assert!(!batch.to_string().contains("private"), "{batch}");
+        }
+        assert_eq!(
+            ctx.storage
+                .connection()
+                .query_row("SELECT version FROM memories WHERE id=?", [id], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        ctx.principal = Some(create_principal(
+            "agent-b",
+            Some("team"),
+            PermissionSet::standard_user(),
+        ));
+        input["metadata"] = json!({"scope_path":"global/org:a/restricted"});
+        let merged = dispatch(&ctx, "memory_create", input);
+        assert_eq!(merged["id"], id, "{merged}");
+        assert_eq!(merged["version"], 2);
+    }
+}

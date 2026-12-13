@@ -18,7 +18,7 @@ from harness_git import GitError, git
 RECEIPT_PATH = "docs/harness/.sensors-last"
 RECEIPT_LIMIT = 4096
 REQUIRED_FIELDS = {
-    "status", "ci_status", "doctor_status", "mode", "timestamp", "duration_sec", "ci",
+    "status", "ci_status", "doctor_status", "mode", "timestamp", "duration_sec", "ci", "ci_features",
     "provenance_status", "head_before", "head_after", "worktree_sha256_before", "worktree_sha256_after",
 }
 EXCLUSION_FIELDS = {"excluded", "excluded_sensor", "excluded_known_issue", "excluded_reason"}
@@ -64,7 +64,17 @@ def read_receipt(root: Path) -> bytes:
     return result
 
 
-def receipt_identity(raw: bytes) -> tuple[str, str]:
+def canonical_features(root: Path) -> str:
+    policy = root / "scripts/ci-required-features.env"
+    if policy.is_symlink() or not policy.is_file():
+        raise ValueError("missing canonical CI_REQUIRED_FEATURES policy")
+    match = re.fullmatch(rb"CI_REQUIRED_FEATURES=([A-Za-z0-9_-]+(?:,[A-Za-z0-9_-]+)*)\n?", policy.read_bytes())
+    if not match:
+        raise ValueError("invalid canonical CI_REQUIRED_FEATURES policy")
+    return match[1].decode("ascii")
+
+
+def receipt_identity(raw: bytes, root: Path) -> tuple[str, str]:
     fields: dict[str, str] = {}
     if not raw.endswith(b"\n"):
         raise ValueError("receipt does not end with a complete line")
@@ -81,6 +91,8 @@ def receipt_identity(raw: bytes) -> tuple[str, str]:
         raise ValueError("receipt is incomplete, legacy, or has unexpected fields")
     if fields["mode"] != "full" or any(fields[key] != "pass" for key in ("status", "ci_status", "doctor_status")):
         raise ValueError("receipt is not a clean full pass")
+    if fields["ci_features"] != canonical_features(root):
+        raise ValueError("receipt does not match canonical CI_REQUIRED_FEATURES")
     if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", fields["timestamp"]):
         raise ValueError("receipt has an invalid UTC timestamp")
     try:
@@ -111,7 +123,7 @@ def verification_checks(root: Path) -> list[dict[str, str]]:
 
     try:
         raw = read_receipt(root)
-        expected = receipt_identity(raw)
+        expected = receipt_identity(raw, root)
     except OSError:
         return record("receipt", "fail", "latest sensor receipt is missing or unreadable")
     except ValueError as error:
@@ -163,6 +175,9 @@ if __name__ == "__main__":
     if sys.argv[2:] in (["verify-current"], ["verify-current", "--json"]):
         sys.exit(verify_current(Path(sys.argv[1]), json_mode=sys.argv[-1] == "--json"))
     try:
-        print(*snapshot(Path(sys.argv[1])))
+        if sys.argv[2:] == ["features"]:
+            print(canonical_features(Path(sys.argv[1])))
+        else:
+            print(*snapshot(Path(sys.argv[1])))
     except (GitError, OSError, ValueError) as error:
         sys.exit(f"ERROR: unable to capture sensors provenance: {error}")

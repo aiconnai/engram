@@ -109,22 +109,14 @@ get_ci_step_status() {
 }
 
 resolve_ci_required_features() {
-  if [ -n "${CI_REQUIRED_FEATURES:-}" ]; then
-    CI_REQUIRED_FEATURES_VALUE="$CI_REQUIRED_FEATURES"
-    CI_FEATURES_SOURCE="env"
-    return 0
+  local canonical
+  canonical="$(python3 -E -S -B "$BIN_DIR/sensors_provenance.py" "$REPO_ROOT" features)" || return 1
+  if [ -z "$canonical" ] || [ "${CI_REQUIRED_FEATURES:-$canonical}" != "$canonical" ]; then
+    echo "ERROR: CI_REQUIRED_FEATURES must match scripts/ci-required-features.env for full sensors" >&2
+    return 1
   fi
-  if [ -f scripts/ci-required-features.env ]; then
-    # shellcheck source=scripts/ci-required-features.env
-    source scripts/ci-required-features.env
-    if [ -n "${CI_REQUIRED_FEATURES:-}" ]; then
-      CI_REQUIRED_FEATURES_VALUE="$CI_REQUIRED_FEATURES"
-      CI_FEATURES_SOURCE="scripts/ci-required-features.env"
-      return 0
-    fi
-  fi
-  CI_REQUIRED_FEATURES_VALUE=""
-  CI_FEATURES_SOURCE="fallback-empty"
+  CI_REQUIRED_FEATURES_VALUE="$canonical"
+  CI_FEATURES_SOURCE="scripts/ci-required-features.env"
 }
 
 ci_step_status_json() {
@@ -360,7 +352,7 @@ append_sensors_log() {
     exclusion_json="{\"sensor\":\"$(json_escape "$EXCLUDE_SENSOR")\",\"known_issue\":\"$(json_escape "$KNOWN_ISSUE")\",\"reason\":\"$(json_escape "$EXCLUSION_REASON")\"}"
   fi
 
-  printf '{"schema_version":"sensors-log-v1","timestamp":"%s","tool":"sensors","mode":"%s","status":"%s","duration_sec":%s,"ci_status":"%s","doctor_status":"%s","ci_command":"%s","ci_steps":%s,"exclusion":%s,"provenance":%s,"artifacts":[{"path":"%s","kind":"sensors_last","format":"key_value"}]}\n' \
+  printf '{"schema_version":"sensors-log-v1","timestamp":"%s","tool":"sensors","mode":"%s","status":"%s","duration_sec":%s,"ci_status":"%s","doctor_status":"%s","ci_command":"%s","ci_features":"%s","ci_steps":%s,"exclusion":%s,"provenance":%s,"artifacts":[{"path":"%s","kind":"sensors_last","format":"key_value"}]}\n' \
     "$(json_escape "$timestamp")" \
     "$(json_escape "$mode")" \
     "$(json_escape "$status")" \
@@ -368,6 +360,7 @@ append_sensors_log() {
     "$(json_escape "$ci_status")" \
     "$(json_escape "$doctor_status")" \
     "$(json_escape "$ci_label")" \
+    "$CI_REQUIRED_FEATURES_VALUE" \
     "$(ci_step_status_json)" \
     "$exclusion_json" \
     "$provenance_json" \
@@ -407,6 +400,7 @@ write_sensors_last() {
     echo "ci_status=$ci_status"
     echo "doctor_status=$doctor_status"
     echo "mode=$mode"
+    echo "ci_features=$CI_REQUIRED_FEATURES_VALUE"
     echo "timestamp=$timestamp"
     echo "duration_sec=$duration_sec"
     echo "provenance_status=$provenance_status"
@@ -784,18 +778,12 @@ case "$MODE" in
     ;;
 esac
 
-resolve_ci_required_features
-
-echo "==> [harness] CI features source: ${CI_FEATURES_SOURCE}; CI_REQUIRED_FEATURES=${CI_REQUIRED_FEATURES_VALUE:-<empty>}"
-
-CI_REQUIRED_FEATURES_ENV=""
-if [ -n "$CI_REQUIRED_FEATURES_VALUE" ]; then
-  CI_REQUIRED_FEATURES_ENV="CI_REQUIRED_FEATURES=$CI_REQUIRED_FEATURES_VALUE"
+if ! resolve_ci_required_features; then
+  write_sensors_last "fail" "fail" "fail" "$MODE" "required feature policy"
+  exit 1
 fi
-
-if [ -z "$CI_REQUIRED_FEATURES_VALUE" ]; then
-  echo "WARN: CI_REQUIRED_FEATURES not available; using cargo defaults"
-fi
+echo "==> [harness] CI features source: $CI_FEATURES_SOURCE; CI_REQUIRED_FEATURES=$CI_REQUIRED_FEATURES_VALUE"
+CI_REQUIRED_FEATURES_ENV="CI_REQUIRED_FEATURES=$CI_REQUIRED_FEATURES_VALUE"
 
 echo "==> [harness] running granular CI steps"
 CI_OUTPUT="$(mktemp)"

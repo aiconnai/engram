@@ -56,8 +56,7 @@ pub use identity::search_by_identity;
 pub use list::list_memories;
 pub use memory_create::create_memory;
 pub(crate) use memory_create::{
-    create_memory_with_outcome, merge_existing_memory, normalize_create_workspace,
-    CreateMemoryOutcome,
+    create_memory_guarded, merge_existing_memory, normalize_create_workspace, CreateMemoryOutcome,
 };
 pub use memory_delete::delete_memory;
 pub(crate) use memory_delete::delete_memory_if_active;

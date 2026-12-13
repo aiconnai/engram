@@ -68,7 +68,7 @@ esac
 
 # Tripwire floors (current counts: unittest 76, self-test 18, fixtures 39, live-state 50,
 # review-gate 39 tests, lane contract 19, sandbox adapter 54, context budget 50, runner 75,
-# merge gate 50, retention 21, standing checks 52, sensor provenance 25; every floor is the exact count so a silently
+# merge gate 50, retention 21, standing checks 52, sensor provenance 27; every floor is the exact count so a silently
 # shadowed or dropped test trips the lane; docs/harness/tests/test_offline_lane.py mirrors them).
 FLOOR_VALIDATOR_UNIT=76
 FLOOR_VALIDATOR_SELF=18
@@ -82,7 +82,7 @@ FLOOR_RUNNER_UNIT=75
 FLOOR_MERGE_GATE=50
 FLOOR_RETENTION=21
 FLOOR_STANDING_CHECKS=52
-FLOOR_SENSORS_PROVENANCE=25
+FLOOR_SENSORS_PROVENANCE=27
 
 LANE_TMP="$(mktemp -d)"
 trap 'rm -rf "$LANE_TMP"' EXIT

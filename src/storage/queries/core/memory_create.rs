@@ -34,6 +34,16 @@ pub(crate) fn create_memory_with_outcome(
     conn: &Connection,
     input: &CreateMemoryInput,
 ) -> Result<CreateMemoryOutcome> {
+    create_memory_guarded(conn, input, |_| Ok(()))
+}
+
+/// Check the persisted duplicate before returning its contents or ID, or
+/// changing it. The caller holds the same transaction through the decision.
+pub(crate) fn create_memory_guarded(
+    conn: &Connection,
+    input: &CreateMemoryInput,
+    authorize: impl FnOnce(&Memory) -> Result<()>,
+) -> Result<CreateMemoryOutcome> {
     let now = Utc::now();
     let now_str = now.to_rfc3339();
     let metadata_json = serde_json::to_string(&input.metadata)?;
@@ -51,6 +61,7 @@ pub(crate) fn create_memory_with_outcome(
         if let Some(existing) =
             find_by_content_hash(conn, &content_hash, &input.scope, Some(&workspace))?
         {
+            authorize(&existing)?;
             match input.dedup_mode {
                 DedupMode::Reject => {
                     return Err(EngramError::Duplicate {

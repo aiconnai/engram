@@ -528,10 +528,11 @@ impl MemoryGardener {
 fn publish_garden_delta(
     conn: &Connection,
     actions: &[GardenAction],
-    mut updated: BTreeSet<i64>,
+    mut summaries: BTreeSet<i64>,
     archived: &BTreeSet<i64>,
 ) -> Result<()> {
     let mut removed = BTreeSet::new();
+    let mut updated = BTreeSet::new();
     for action in actions {
         match action {
             GardenAction::Prune { memory_id, .. } => {
@@ -539,17 +540,25 @@ fn publish_garden_delta(
             }
             GardenAction::Merge { source_ids, .. } => {
                 if let [survivor, deleted] = source_ids.as_slice() {
-                    updated.remove(survivor); // Already versioned, even if also a summary.
+                    summaries.remove(survivor); // Already versioned, even if also a summary.
                     removed.insert(*deleted);
                 }
             }
             GardenAction::Compress { memory_id } => {
-                updated.remove(memory_id);
+                summaries.remove(memory_id);
             }
             GardenAction::Retag { memory_id, .. } => {
                 updated.insert(*memory_id);
             }
             GardenAction::Archive { .. } => {} // Already published by the canonical transition.
+        }
+    }
+    // A subscriber to the summary's workspace may never receive the source
+    // deletion. Version surviving references exactly once in this transaction.
+    for id in summaries {
+        if !removed.contains(&id) && !archived.contains(&id) {
+            crate::storage::queries::publish_detached_summary(conn, id)?;
+            updated.remove(&id);
         }
     }
     updated.retain(|id| !removed.contains(id) && !archived.contains(id));
@@ -1192,6 +1201,50 @@ mod tests {
         assert_eq!(page.updated.len(), 1);
         assert_eq!(page.updated[0].id, summary);
         assert_eq!(page.updated[0].summary_of_id, None);
+
+        // A replica subscribed only to the summary workspace cannot rely on
+        // deleting the source locally to execute ON DELETE SET NULL.
+        let replica = Connection::open_in_memory().unwrap();
+        replica
+            .execute_batch(
+                "CREATE TABLE summaries(id INTEGER PRIMARY KEY, version INTEGER, source INTEGER);",
+            )
+            .unwrap();
+        replica
+            .execute(
+                "INSERT INTO summaries VALUES (?, 1, ?)",
+                rusqlite::params![summary, parent],
+            )
+            .unwrap();
+        let row = &page.updated[0];
+        assert_eq!(row.workspace, "other");
+        for expected in [1, 0] {
+            assert_eq!(
+                replica
+                    .execute(
+                        "UPDATE summaries SET version=?1,source=?2 WHERE id=?3 AND version < ?1",
+                        rusqlite::params![row.version, row.summary_of_id, row.id]
+                    )
+                    .unwrap(),
+                expected
+            );
+        }
+        let applied: (i64, Option<i64>) = replica
+            .query_row("SELECT version,source FROM summaries", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(applied, (2, None));
+        assert_eq!(
+            crate::storage::queries::get_memory_versions(&conn, summary)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(get_sync_delta(&conn, page.to_version)
+            .unwrap()
+            .updated
+            .is_empty());
     }
 
     #[test]

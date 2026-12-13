@@ -33,6 +33,13 @@ pub fn update_memory_lifecycle_state(
     write_transition(conn, id, Some(lifecycle_state), None, None)
 }
 
+/// SQLite has already cleared summary_of_id via ON DELETE SET NULL.
+/// Persist that change as a normal version without altering lifecycle or vector.
+pub(crate) fn publish_detached_summary(conn: &Connection, id: i64) -> Result<()> {
+    write_transition(conn, id, None, None, None)?;
+    Ok(())
+}
+
 /// A garden pass may compress and archive the same row. Both effects
 /// must share a version, history entry and sync event, even for expired rows.
 pub(crate) fn apply_garden_change(
@@ -73,7 +80,7 @@ fn write_transition(
         )?
     } else {
         conn.execute(
-            "UPDATE memories SET lifecycle_state = ?1, updated_at = ?2, version = version + 1
+            "UPDATE memories SET lifecycle_state = COALESCE(?1, lifecycle_state), updated_at = ?2, version = version + 1
              WHERE id = ?3 AND valid_to IS NULL",
             params![&lifecycle_state_value, &now, id],
         )?
@@ -108,6 +115,9 @@ fn write_transition(
     )?;
 
     let mut fields = Vec::new();
+    if content.is_none() && lifecycle_state_value.is_none() {
+        fields.push("summary_of_id");
+    }
     let mut event = serde_json::json!({});
     if content.is_some() {
         fields.push("content");

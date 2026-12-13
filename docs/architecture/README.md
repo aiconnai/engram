@@ -253,7 +253,7 @@ python3 scripts/test_check_bpmn.py
 python3 scripts/check_bpmn.py
 ```
 
-São os mesmos comandos adicionados a `make ci` e ao job de documentação. Sem rede, checam
+Esses validadores rodam apenas no `make ci` local, não no job remoto `Documentation`. Sem rede, checam
 inventário, IDs, fluxo, alcançabilidade, destinos padrão selecionados, erros de borda,
 mensagens e associação em M00, cobertura gráfica e referências aos símbolos. Não executam
 os testes da matriz, não validam a aparência nem provam equivalência semântica com Rust.

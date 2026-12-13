@@ -16,6 +16,14 @@ class BpmnChecks(unittest.TestCase):
     def element(self, key):
         return self.root.find(f".//*[@id='{key}']")
 
+    def test_documented_bpmn_checks_match_local_ci(self):
+        guide = (ARCH / "README.md").read_text(encoding="utf-8")
+        local = (ARCH.parent.parent / "scripts/ci.sh").read_text(encoding="utf-8")
+        for script in ("test_check_bpmn.py", "check_bpmn.py"):
+            self.assertIn(f"python3 scripts/{script}", guide)
+            self.assertIn(f'python3 "$SCRIPT_DIR/{script}"', local)
+        self.assertIn("apenas no `make ci` local", guide)
+
     def test_invalid_default(self):
         self.element("P01_allow").set("default", "P01_f0")
         with self.assertRaisesRegex(ValueError, "default"):

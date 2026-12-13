@@ -79,6 +79,8 @@ FIXTURE_REPO="$TMP_DIR/baseline-repo"
 write_fixture_receipt() {
   local repo="$1"
   local head digest
+  mkdir -p "$repo/scripts"
+  printf 'CI_REQUIRED_FEATURES=watcher,pdf\n' >"$repo/scripts/ci-required-features.env"
   read -r head digest < <(python3 -E -S -B "$repo/docs/harness/bin/sensors_provenance.py" "$repo")
   cat >"$repo/docs/harness/.sensors-last" <<EOF
 status=pass
@@ -92,6 +94,7 @@ head_before=$head
 worktree_sha256_before=$digest
 head_after=$head
 worktree_sha256_after=$digest
+ci_features=watcher,pdf
 ci=synthetic fixture only
 EOF
 }

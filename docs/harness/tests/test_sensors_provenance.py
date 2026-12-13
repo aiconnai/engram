@@ -39,6 +39,8 @@ class SensorProvenance(unittest.TestCase):
         )
         scripts = self.root / "scripts"
         scripts.mkdir()
+        self.env.pop("CI_REQUIRED_FEATURES", None)
+        (scripts / "ci-required-features.env").write_text("CI_REQUIRED_FEATURES=watcher,pdf\n")
         ref_check = scripts / "generate-mcp-reference.sh"
         ref_check.write_text("#!/bin/bash\nexit 0\n")
         ref_check.chmod(0o755)
@@ -143,6 +145,27 @@ class SensorProvenance(unittest.TestCase):
         self.assertEqual(payload["status"], status, payload)
         self.assertIn((check_id, status), {(item["id"], item["status"]) for item in payload["checks"]})
         return payload
+
+    def test_full_rejects_reduced_feature_override_and_supersedes_pass(self):
+        self.full_receipt()
+        self.env["CI_REQUIRED_FEATURES"] = "watcher"
+        result = self.cli()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("CI_REQUIRED_FEATURES", result.stdout + result.stderr)
+        self.assert_verification("fail", "sensors_last:receipt")
+
+    def test_full_binds_canonical_features_and_rejects_missing_or_forged_value(self):
+        receipt = self.full_receipt()
+        original = receipt.read_text()
+        field = "ci_features=watcher,pdf\n"
+        self.assertIn(field, original)
+        for value in ("", "ci_features=watcher\n", "ci_features=watcher,pdf,other\n"):
+            receipt.write_text(original.replace(field, value))
+            self.assert_verification("fail", "sensors_last:receipt")
+        receipt.write_text(original)
+        (self.root / "scripts/ci-required-features.env").unlink()
+        self.assertNotEqual(self.cli().returncode, 0)
+        self.assert_verification("fail", "sensors_last:receipt")
 
     def prepare_live_state(self) -> Path:
         review = "docs/harness/reviews/2026-01-01-fixture-post.md"
