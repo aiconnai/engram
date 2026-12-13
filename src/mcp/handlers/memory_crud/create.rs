@@ -71,15 +71,14 @@ fn embed_after_commit(ctx: &HandlerContext, memory: &Memory) {
     }
 }
 
-/// Restore this process's opt-in index for an exact deferred dedup result.
+/// Return whether the local search cache needs invalidation after deferred dedup.
 /// A different SQLite open may have already embedded the memory, or replaced
 /// its vector, without updating this graph. Never queue or compute an embedding.
 fn recover_dedup_embedding(ctx: &HandlerContext, memory: &Memory) -> bool {
-    if !ctx.search_config.hnsw_enabled
-        || ctx
-            .principal
-            .as_ref()
-            .is_some_and(|principal| !principal.allows_workspace(Some(memory.workspace.as_str())))
+    if ctx
+        .principal
+        .as_ref()
+        .is_some_and(|principal| !principal.allows_workspace(Some(memory.workspace.as_str())))
     {
         return false;
     }
@@ -107,6 +106,12 @@ fn recover_dedup_embedding(ctx: &HandlerContext, memory: &Memory) -> bool {
             ],
             |row| row.get(0),
         )?;
+        // A peer can complete the job without notifying our linear search
+        // cache. No graph delta exists to signal that a cached miss is stale.
+        if !ctx.search_config.hnsw_enabled {
+            snapshot.commit()?;
+            return Ok(live);
+        }
         let embedding = if live {
             get_embedding(&snapshot, memory.id)?
         } else {

@@ -298,13 +298,13 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
 
     ctx.storage
         .with_connection(|conn| {
-            let mut results = crate::search::hybrid_search_with_hnsw(
+            let mut results = crate::search::hybrid_search_for_model(
                 conn,
                 query,
                 embedding_ref,
                 &retrieval_options,
                 &search_config,
-                Some(&*ctx.hnsw_index.read()),
+                Some(&*ctx.hnsw_index.read()), Some(ctx.embedder.model_name()),
             )?;
 
             let compute_policy_info =
@@ -1045,13 +1045,14 @@ pub fn memory_search_compact(ctx: &HandlerContext, params: Value) -> Value {
 
     ctx.storage
         .with_connection(|conn| {
-            let results = crate::search::hybrid_search_with_hnsw(
+            let results = crate::search::hybrid_search_for_model(
                 conn,
                 query,
                 embedding_ref,
                 &options,
                 &search_config,
                 Some(&*ctx.hnsw_index.read()),
+                Some(ctx.embedder.model_name()),
             )?;
 
             let compact: Vec<Value> = results

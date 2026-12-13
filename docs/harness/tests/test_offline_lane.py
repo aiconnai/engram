@@ -22,7 +22,7 @@ LANE = REPO_ROOT / "docs" / "harness" / "bin" / "run-offline-lane.sh"
 # Mirrors the exact floors of run-offline-lane.sh (the real suites' current counts).
 GOOD_COUNTS = {"unit": 76, "selftest": 18, "fixtures": 39, "live": 46, "gate": 39, "lane": 19,
                "sandbox": 54, "context": 50, "runner": 75, "merge": 50, "retention": 21,
-               "standing": 52, "provenance": 19}
+               "standing": 52, "provenance": 25}
 
 
 def unittest_source(n: int, skip: bool = False) -> str:
@@ -169,6 +169,11 @@ class OfflineLaneContract(unittest.TestCase):
                  "merge": "merge_gate", "retention": "retention", "standing": "standing_checks",
                  "provenance": "sensors_provenance"}
         self.assertEqual(sorted(names), sorted(GOOD_COUNTS))
+        loader = unittest.TestLoader()
+        actual = loader.discover(str(LANE.parent.parent / "tests"),
+                                 pattern="test_sensors_provenance.py")
+        self.assertFalse(loader.errors)
+        self.assertEqual(GOOD_COUNTS["provenance"], actual.countTestCases())
         for key, component in names.items():
             with self.subTest(component):
                 self.write_stubs(**{key: GOOD_COUNTS[key] - 1})

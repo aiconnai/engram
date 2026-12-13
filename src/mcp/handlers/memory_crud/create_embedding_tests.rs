@@ -944,3 +944,61 @@ fn drain_publication_invalidates_cached_pending_misses() {
         assert_eq!(memory_search(&ctx, args), fresh, "hnsw={enabled}");
     }
 }
+
+#[test]
+fn peer_model_replacement_is_excluded_from_graph_and_exact_fallback() {
+    use crate::mcp::handlers::search::memory_search;
+    let (_dir, _, mut ctx, peer) = peer_contexts();
+    let text = "model boundary regression";
+    let id = create(&ctx, text, json!({}))["id"].as_i64().unwrap();
+    let args = json!({"query":text,"workspace":"default","strategy":"semantic","rerank":false,"skip_cache":true});
+    assert_eq!(memory_search(&ctx, args.clone())[0]["memory"]["id"], id);
+    assert!(ctx.hnsw_index.read().contains(&id));
+    peer.storage
+        .with_connection(|conn| {
+            assert_eq!(
+                conn.execute(
+                    "UPDATE embeddings SET model='peer-model' WHERE memory_id=?",
+                    [id]
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+    for enabled in [true, false] {
+        ctx.search_config.hnsw_enabled = enabled;
+        assert_eq!(
+            memory_search(&ctx, args.clone()),
+            json!([]),
+            "hnsw={enabled}"
+        );
+    }
+}
+
+#[test]
+fn peer_completion_invalidates_linear_miss_on_deferred_skip() {
+    use crate::mcp::handlers::search::memory_search;
+    let (_dir, embedder, mut ctx, peer) = peer_contexts();
+    ctx.search_config.hnsw_enabled = false;
+    let text = "linear peer completion";
+    let opts = json!({"dedup_mode":"skip","defer_embedding":true});
+    let id = create(&ctx, text, opts.clone())["id"].as_i64().unwrap();
+    let args = json!({"query":text,"workspace":"default","strategy":"semantic","rerank":false});
+    assert_eq!(memory_search(&ctx, args.clone()), json!([]));
+    let hits = ctx.search_cache.stats().exact_hits;
+    assert_eq!(create(&ctx, text, opts.clone())["id"], id);
+    assert_eq!(memory_search(&ctx, args.clone()), json!([]));
+    assert_eq!(ctx.search_cache.stats().exact_hits, hits + 1);
+    drain_pending_embeddings(&peer.storage, peer.embedder.as_ref(), 10).unwrap();
+    let calls = embedder.calls.load(Ordering::SeqCst);
+    assert_eq!(create(&ctx, text, opts)["id"], id);
+    assert_eq!(embedder.calls.load(Ordering::SeqCst), calls);
+    assert!(!ctx.hnsw_index.read().contains(&id));
+    let hot = memory_search(&ctx, args.clone());
+    let mut cold = args;
+    cold["skip_cache"] = json!(true);
+    let fresh = memory_search(&ctx, cold);
+    assert_eq!(fresh[0]["memory"]["id"], id);
+    assert_eq!(hot, fresh);
+}

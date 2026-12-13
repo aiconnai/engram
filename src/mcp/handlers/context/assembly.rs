@@ -265,13 +265,14 @@ pub fn memory_build_context(ctx: &HandlerContext, params: Value) -> Value {
     let embedding_ref = query_embedding.as_deref();
 
     let search_result = ctx.storage.with_connection(|conn| {
-        crate::search::hybrid_search_with_hnsw(
+        crate::search::hybrid_search_for_model(
             conn,
             &query,
             embedding_ref,
             &search_opts,
             &ctx.search_config,
             Some(&*ctx.hnsw_index.read()),
+            Some(ctx.embedder.model_name()),
         )
     });
 
@@ -494,13 +495,14 @@ pub fn memory_get_injection_prompt(ctx: &HandlerContext, params: Value) -> Value
     let embedding_ref = query_embedding.as_deref();
 
     let search_result = ctx.storage.with_connection(|conn| {
-        crate::search::hybrid_search_with_hnsw(
+        crate::search::hybrid_search_for_model(
             conn,
             &query,
             embedding_ref,
             &search_opts,
             &ctx.search_config,
             Some(&*ctx.hnsw_index.read()),
+            Some(ctx.embedder.model_name()),
         )
     });
 
@@ -636,13 +638,14 @@ pub fn memory_prepare_context(ctx: &HandlerContext, params: Value) -> Value {
     let embedding_ref = query_embedding.as_deref();
 
     let search_result = ctx.storage.with_connection(|conn| {
-        crate::search::hybrid_search_with_hnsw(
+        crate::search::hybrid_search_for_model(
             conn,
             &query,
             embedding_ref,
             &search_opts,
             &ctx.search_config,
             Some(&*ctx.hnsw_index.read()),
+            Some(ctx.embedder.model_name()),
         )
     });
 
