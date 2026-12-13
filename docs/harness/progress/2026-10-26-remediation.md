@@ -956,3 +956,13 @@ Publicar uma só versão por ID, com histórico e nova fila de embedding;
 invalidar o índice somente após commit. Preservar o savepoint aninhado e
 reservar a escrita no modo avulso. Revalidar o diff completo contra main;
 o parecer anterior e seu template não autorizam o novo candidato.
+
+### 2026-12-13 · PR #290 · terceira rodada autorizada sobre 0e2538fb
+
+Após os dois FAILs, o operador autorizou esta rodada sem merge. Reproduzidas
+as duas ordens de notificação HNSW, a perda de undo após limpeza de eventos
+e a disputa de escrita mesmo sem trabalho. Reler o vetor elegível sob o lock
+do storage; vincular undo à versão arquivada; planejar sem reservar o writer
+e rejeitar planos obsoletos antes de aplicar. Quatro falhas antes, 62 testes
+focados verdes depois. Revalidar gates e revisão integral no novo SHA; H1
+continua dependendo das atestações do operador.

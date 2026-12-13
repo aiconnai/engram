@@ -1200,9 +1200,14 @@ fn main() -> Result<()> {
             let hygiene = engram::embedding::EmbeddingQueueHygieneConfig::default();
             // Drained embeddings are mirrored into the in-memory vector index
             // only after their transaction committed.
-            let index_persisted = move |memory_id: i64, embedding: &[f32]| {
+            let index_persisted = |memory_id: i64, _: &[f32]| {
                 if hnsw_enabled {
-                    drain_hnsw.write().insert(memory_id, embedding)
+                    engram::search::hnsw_sync::refresh_hnsw_ids_logged(
+                        &drain_storage,
+                        &drain_hnsw,
+                        &drain_model,
+                        &[memory_id],
+                    );
                 }
             };
 

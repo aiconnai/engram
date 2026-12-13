@@ -262,7 +262,7 @@ fn semantic_hydrate_hnsw_candidates(
                 m.scope_type, m.scope_id, m.expires_at,
                 m.workspace, m.tier, m.lifecycle_state, m.summary_of_id
          FROM memories m
-         WHERE m.id IN ({}) AND m.valid_to IS NULL
+         WHERE m.id IN ({}) AND m.valid_to IS NULL AND m.has_embedding = 1
            AND (m.expires_at IS NULL OR m.expires_at > ?)",
         placeholders.join(", ")
     );
@@ -809,6 +809,20 @@ mod tests {
                     assert_eq!(hits[0].memory.id, summary.id);
                     assert_eq!(hits[0].memory.summary_of_id, Some(source.id));
                 }
+                // Between the garden commit and index refresh, reject old candidates.
+                conn.execute(
+                    "UPDATE memories SET has_embedding=0 WHERE id=?",
+                    [summary.id],
+                )?;
+                assert!(semantic_hydrate_hnsw_candidates(
+                    conn,
+                    index.search(&embedding, 1, None),
+                    1,
+                    0.5,
+                    &opts,
+                    &config
+                )?
+                .is_empty());
                 Ok(())
             })
             .unwrap();
@@ -829,7 +843,10 @@ mod tests {
                 "content": name, "memory_type": "note", "workspace": workspace
             }))
             .expect("input");
-            create_memory(conn, &input).expect("create").id
+            let id = create_memory(conn, &input).expect("create").id;
+            conn.execute("UPDATE memories SET has_embedding=1 WHERE id=?", [id])
+                .unwrap();
+            id
         };
 
         let (mine, ids) = storage

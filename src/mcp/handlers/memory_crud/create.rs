@@ -15,9 +15,14 @@ use crate::types::*;
 /// Mirror a persisted embedding into the in-memory vector index. HNSW is
 /// opt-in (`SearchConfig::hnsw_enabled`): when disabled, semantic search uses
 /// the exact SQLite scan and the index must not be built, so this is a no-op.
-fn index_embedding(ctx: &HandlerContext, memory_id: i64, embedding: &[f32]) {
+pub(super) fn index_embedding(ctx: &HandlerContext, memory_id: i64) {
     if ctx.search_config.hnsw_enabled {
-        ctx.hnsw_index.write().insert(memory_id, embedding);
+        crate::search::hnsw_sync::refresh_hnsw_ids_logged(
+            &ctx.storage,
+            &ctx.hnsw_index,
+            ctx.embedder.model_name(),
+            &[memory_id],
+        );
     }
 }
 
@@ -52,7 +57,7 @@ fn embed_after_commit(ctx: &HandlerContext, memory: &Memory) {
     match ctx.storage.with_transaction(|conn| {
         persist_computed_embedding(conn, memory.id, &memory.content, &embedding, model)
     }) {
-        Ok(true) => index_embedding(ctx, memory.id, &embedding),
+        Ok(true) => index_embedding(ctx, memory.id),
         Ok(false) => tracing::warn!(
             memory_id = memory.id,
             "Immediate embedding not persisted (memory changed or job already settled); \

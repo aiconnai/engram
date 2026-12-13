@@ -184,6 +184,17 @@ pub fn memory_suggest_acquisitions(ctx: &HandlerContext, params: Value) -> Value
 
 // ── memory_garden ─────────────────────────────────────────────────────────────
 
+pub(super) fn refresh_garden_vectors(ctx: &HandlerContext, ids: &[i64]) {
+    if ctx.search_config.hnsw_enabled {
+        crate::search::hnsw_sync::refresh_hnsw_ids_logged(
+            &ctx.storage,
+            &ctx.hnsw_index,
+            ctx.embedder.model_name(),
+            ids,
+        );
+    }
+}
+
 /// Run full garden maintenance on a workspace.
 pub fn memory_garden(ctx: &HandlerContext, params: Value) -> Value {
     use crate::intelligence::gardening::{GardenAction, GardenConfig, MemoryGardener};
@@ -199,11 +210,7 @@ pub fn memory_garden(ctx: &HandlerContext, params: Value) -> Value {
         ..GardenConfig::default()
     };
 
-    let garden_result = ctx.storage.with_transaction(|conn| {
-        let gardener = MemoryGardener::new(config);
-        let report = gardener.garden(conn, workspace)?;
-        Ok(report)
-    });
+    let garden_result = MemoryGardener::new(config).garden_in_storage(&ctx.storage, workspace);
 
     match garden_result {
         Ok(report) => {
@@ -225,7 +232,7 @@ pub fn memory_garden(ctx: &HandlerContext, params: Value) -> Value {
                 }
             }
             if !stale_ids.is_empty() {
-                super::memory_crud::drop_from_vector_index(ctx, &stale_ids);
+                refresh_garden_vectors(ctx, &stale_ids);
             }
             if deleted {
                 // ON DELETE SET NULL also changes summaries outside the garden's
@@ -320,11 +327,10 @@ pub fn memory_garden_preview(ctx: &HandlerContext, params: Value) -> Value {
         ..GardenConfig::default()
     };
 
-    ctx.storage
-        .with_connection(|conn| {
-            let gardener = MemoryGardener::new(config);
-            let report = gardener.garden(conn, workspace)?;
-            Ok(json!({
+    MemoryGardener::new(config)
+        .garden_in_storage(&ctx.storage, workspace)
+        .map(|report| {
+            json!({
                 "workspace": workspace,
                 "dry_run": true,
                 "memories_would_prune": report.memories_pruned,
@@ -333,7 +339,7 @@ pub fn memory_garden_preview(ctx: &HandlerContext, params: Value) -> Value {
                 "memories_would_compress": report.memories_compressed,
                 "tokens_would_free": report.tokens_freed,
                 "actions": report.actions,
-            }))
+            })
         })
         .unwrap_or_else(|e| json!({"error": e.to_string()}))
 }

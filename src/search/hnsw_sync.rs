@@ -140,6 +140,51 @@ pub fn sync_hnsw_for_model(
     Ok(HnswSyncReport { removed, compacted })
 }
 
+/// Treat post-commit callbacks as notifications, not as authoritative vector
+/// bytes. A garden rewrite and a drain may commit in either order and deliver
+/// callbacks in the opposite order. Serialize the current SQLite snapshot and
+/// publication under the same Storage lock (storage -> index).
+pub fn refresh_hnsw_ids_logged(
+    storage: &crate::storage::Storage,
+    hnsw: &parking_lot::RwLock<HnswIndex<i64>>,
+    model: &str,
+    ids: &[i64],
+) {
+    let result = storage.with_connection(|conn| {
+        let snapshot = conn.unchecked_transaction()?;
+        let now = Utc::now().to_rfc3339();
+        let mut index = hnsw.write();
+        let dim = index.config().dim;
+        let mut eligible = snapshot.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM memories m JOIN embeddings e ON e.memory_id=m.id
+             WHERE m.id=?1 AND m.valid_to IS NULL AND m.has_embedding=1
+             AND (m.expires_at IS NULL OR m.expires_at > ?2)
+             AND e.model=?3 AND e.dimensions=?4)",
+        )?;
+        for &id in ids {
+            let live: bool =
+                eligible.query_row(rusqlite::params![id, now, model, dim], |row| row.get(0))?;
+            if live {
+                if let Some(vector) = crate::embedding::get_embedding(&snapshot, id)? {
+                    if vector.iter().all(|v| v.is_finite()) {
+                        index.insert_if_changed(id, &vector);
+                        continue;
+                    }
+                }
+            }
+            index.remove(&id);
+        }
+        index.compact_if_needed(
+            HNSW_COMPACT_MIN_TOMBSTONES,
+            HNSW_COMPACT_MAX_TOMBSTONE_RATIO,
+        );
+        Ok(())
+    });
+    if let Err(e) = result {
+        tracing::warn!(error = %crate::observability::redact::redacted(&e), "HNSW refresh failed");
+    }
+}
+
 /// Background-task entry point: sync the shared index under the storage lock
 /// (lock order storage -> index) and log the outcome. Errors are logged, never
 /// propagated, so a failing sync cannot stop the calling maintenance loop.

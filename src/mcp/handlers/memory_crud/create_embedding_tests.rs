@@ -861,3 +861,49 @@ fn garden_evicts_merged_and_compressed_vectors_after_commit() {
     assert_eq!(report["memories_compressed"], 1, "{report}");
     assert!(ids.iter().all(|id| !ctx.hnsw_index.read().contains(id)));
 }
+
+#[test]
+fn garden_late_eviction_keeps_the_completed_drain_vector() {
+    use crate::mcp::handlers::autonomous::{memory_garden, refresh_garden_vectors};
+    let ctx = make_ctx(Arc::new(SwitchableEmbedder::new()));
+    let id = create(
+        &ctx,
+        &"garden clipping ".repeat(400),
+        json!({"importance":0.9}),
+    )["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(memory_garden(&ctx, json!({}))["memories_compressed"], 1);
+    // The drain commits and publishes before a delayed garden notification.
+    crate::embedding::drain_pending_embeddings_observed(
+        &ctx.storage,
+        ctx.embedder.as_ref(),
+        10,
+        &|key, _| super::create::index_embedding(&ctx, key),
+    )
+    .unwrap();
+    assert!(ctx.hnsw_index.read().contains(&id));
+    refresh_garden_vectors(&ctx, &[id]);
+    assert!(
+        ctx.hnsw_index.read().contains(&id),
+        "late eviction removed new vector"
+    );
+}
+
+#[test]
+fn garden_late_observer_cannot_republish_superseded_content() {
+    use crate::mcp::handlers::autonomous::memory_garden;
+    let ctx = make_ctx(Arc::new(SwitchableEmbedder::new()));
+    let text = "garden clipping ".repeat(400);
+    let id = create(&ctx, &text, json!({"importance":0.9}))["id"]
+        .as_i64()
+        .unwrap();
+    assert!(ctx.hnsw_index.read().contains(&id));
+    assert_eq!(memory_garden(&ctx, json!({}))["memories_compressed"], 1);
+    // Delivery of the pre-garden callback after the new pending job exists.
+    super::create::index_embedding(&ctx, id);
+    assert!(
+        !ctx.hnsw_index.read().contains(&id),
+        "obsolete vector resurrected"
+    );
+}

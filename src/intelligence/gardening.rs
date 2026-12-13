@@ -28,7 +28,7 @@
 //! - `garden_undo` only restores archived memories (pruning is irreversible).
 //! - All timestamps are RFC3339 UTC strings.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use chrono::{SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -141,8 +141,9 @@ pub const CREATE_GARDEN_LOG_TABLE: &str = r#"
 // =============================================================================
 
 /// A lightweight row fetched from the `memories` table for scoring.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct MemoryRow {
+    version: i64,
     id: i64,
     content: String,
     memory_type: String,
@@ -157,6 +158,59 @@ struct MemoryRow {
 // =============================================================================
 // MemoryGardener
 // =============================================================================
+
+struct GardenPlan {
+    report: GardenReport,
+    archived: BTreeSet<i64>,
+    compressed: BTreeMap<i64, String>,
+}
+
+impl GardenPlan {
+    // Called under an IMMEDIATE transaction (or a caller-owned transaction).
+    // Never apply a decision to a different workspace snapshot.
+    fn apply(&self, conn: &Connection, workspace: &str, snapshot: &[MemoryRow]) -> Result<()> {
+        if fetch_memories(conn, workspace)? != snapshot {
+            return Err(crate::error::EngramError::Conflict(
+                "Garden workspace changed during planning; retry with a fresh snapshot".into(),
+            ));
+        }
+        let mut summaries = BTreeSet::new();
+        for action in &self.report.actions {
+            match action {
+                GardenAction::Prune { memory_id, .. } => {
+                    hard_delete_with_dependent_summaries(conn, *memory_id, &mut summaries)?;
+                }
+                GardenAction::Merge {
+                    source_ids,
+                    result_content,
+                } => {
+                    let [survivor, deleted] = source_ids.as_slice() else {
+                        return Err(crate::error::EngramError::InvalidInput(
+                            "Expected a pair of garden sources".into(),
+                        ));
+                    };
+                    apply_garden_change(conn, *survivor, Some(result_content), None)?;
+                    hard_delete_with_dependent_summaries(conn, *deleted, &mut summaries)?;
+                }
+                // Archive and compression share one version per ID.
+                _ => {}
+            }
+        }
+        for (&id, content) in &self.compressed {
+            let archive = self
+                .archived
+                .contains(&id)
+                .then_some(self.report.created_at.as_str());
+            apply_garden_change(conn, id, Some(content), archive)?;
+        }
+        for id in &self.archived {
+            if !self.compressed.contains_key(id) {
+                apply_garden_change(conn, *id, None, Some(&self.report.created_at))?;
+            }
+        }
+        publish_garden_delta(conn, &self.report.actions, summaries, &self.archived)
+    }
+}
 
 /// Engine for automatic memory garden maintenance.
 pub struct MemoryGardener {
@@ -184,25 +238,35 @@ impl MemoryGardener {
     /// passes. If `config.dry_run` is true the database is not modified but a
     /// full report is still returned.
     pub fn garden(&self, conn: &Connection, workspace: &str) -> Result<GardenReport> {
-        // MCP already runs in a transaction; CLI and direct callers also
-        // need one commit for the effects and their delta. Reserve the writer
-        // before reading so WAL snapshot upgrades cannot bypass the busy handler.
-        if !self.config.dry_run && conn.is_autocommit() {
-            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            let report = self.run_garden(&tx, workspace)?;
-            tx.commit()?;
-            Ok(report)
-        } else {
-            self.run_garden(conn, workspace)
+        let rows = fetch_memories(conn, workspace)?;
+        let plan = self.plan(&rows);
+        if !self.config.dry_run && !plan.report.actions.is_empty() {
+            if conn.is_autocommit() {
+                let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+                plan.apply(&tx, workspace, &rows)?;
+                tx.commit()?;
+            } else {
+                plan.apply(conn, workspace, &rows)?;
+            }
         }
+        Ok(plan.report)
     }
 
-    fn run_garden(&self, conn: &Connection, workspace: &str) -> Result<GardenReport> {
-        let memories = fetch_memories(conn, workspace)?;
-        if memories.is_empty() {
-            return Ok(empty_report());
+    /// Release the shared connection as well as the WAL writer while scoring.
+    pub(crate) fn garden_in_storage(
+        &self,
+        storage: &crate::storage::Storage,
+        workspace: &str,
+    ) -> Result<GardenReport> {
+        let rows = storage.with_connection(|conn| fetch_memories(conn, workspace))?;
+        let plan = self.plan(&rows);
+        if !self.config.dry_run && !plan.report.actions.is_empty() {
+            storage.with_transaction(|conn| plan.apply(conn, workspace, &rows))?;
         }
+        Ok(plan.report)
+    }
 
+    fn plan(&self, memories: &[MemoryRow]) -> GardenPlan {
         let now = Utc::now();
         let now_str = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let report_created_at = now.to_rfc3339_opts(SecondsFormat::Nanos, true);
@@ -211,38 +275,24 @@ impl MemoryGardener {
         let mut pruned_ids: HashSet<i64> = HashSet::new();
         let mut merged_ids: HashSet<i64> = HashSet::new();
         let mut archived_ids = BTreeSet::new();
-        let mut changed_summaries = BTreeSet::new();
-        let mut compressed_ids: HashSet<i64> = HashSet::new();
+        let mut compressed = BTreeMap::new();
         let mut tokens_freed: usize = 0;
 
         // ------------------------------------------------------------------
-        // 1. Score every memory
+        // 1–2. Score every memory and prune below the threshold
         // ------------------------------------------------------------------
-        let scores: Vec<(i64, f32)> = memories
-            .iter()
-            .map(|m| (m.id, compute_garden_score(m, &now_str)))
-            .collect();
-
-        // ------------------------------------------------------------------
-        // 2. Prune — score < prune_threshold
-        // ------------------------------------------------------------------
-        for (id, score) in &scores {
-            if *score < self.config.prune_threshold {
-                // Find the memory to record content length
-                if let Some(m) = memories.iter().find(|m| m.id == *id) {
-                    tokens_freed += m.content.len();
-                }
+        for memory in memories {
+            let score = compute_garden_score(memory, &now_str);
+            if score < self.config.prune_threshold {
+                tokens_freed += memory.content.len();
                 actions.push(GardenAction::Prune {
-                    memory_id: *id,
+                    memory_id: memory.id,
                     reason: format!(
                         "garden_score {:.3} < prune_threshold {:.3}",
                         score, self.config.prune_threshold
                     ),
                 });
-                if !self.config.dry_run {
-                    hard_delete_with_dependent_summaries(conn, *id, &mut changed_summaries)?;
-                }
-                pruned_ids.insert(*id);
+                pruned_ids.insert(memory.id);
             }
         }
 
@@ -254,39 +304,27 @@ impl MemoryGardener {
             .filter(|m| !pruned_ids.contains(&m.id))
             .collect();
 
+        let tokens: Vec<_> = remaining.iter().map(|m| tokenize(&m.content)).collect();
         // Compute pairwise Jaccard; mark each id as merged at most once
-        let mut already_merged: HashSet<i64> = HashSet::new();
         for i in 0..remaining.len() {
-            if already_merged.contains(&remaining[i].id) {
+            if merged_ids.contains(&remaining[i].id) {
                 continue;
             }
             for j in (i + 1)..remaining.len() {
-                if already_merged.contains(&remaining[j].id) {
+                if merged_ids.contains(&remaining[j].id) {
                     continue;
                 }
-                let sim = jaccard_similarity(&remaining[i].content, &remaining[j].content);
+                let sim = token_similarity(&tokens[i], &tokens[j]);
                 if sim >= self.config.merge_threshold {
                     let combined = merge_content(&remaining[i].content, &remaining[j].content);
                     let source_ids = vec![remaining[i].id, remaining[j].id];
 
                     actions.push(GardenAction::Merge {
-                        source_ids: source_ids.clone(),
-                        result_content: combined.clone(),
+                        source_ids,
+                        result_content: combined,
                     });
 
-                    if !self.config.dry_run {
-                        apply_garden_change(conn, remaining[i].id, Some(&combined), None)?;
-                        // Delete the second memory
-                        hard_delete_with_dependent_summaries(
-                            conn,
-                            remaining[j].id,
-                            &mut changed_summaries,
-                        )?;
-                    }
-
                     tokens_freed += remaining[j].content.len();
-                    already_merged.insert(remaining[i].id);
-                    already_merged.insert(remaining[j].id);
                     merged_ids.insert(remaining[i].id);
                     merged_ids.insert(remaining[j].id);
                     break; // each source memory participates in at most one merge
@@ -301,7 +339,7 @@ impl MemoryGardener {
             .format("%Y-%m-%dT%H:%M:%SZ")
             .to_string();
 
-        for m in &memories {
+        for m in memories {
             if pruned_ids.contains(&m.id) || merged_ids.contains(&m.id) {
                 continue;
             }
@@ -320,7 +358,7 @@ impl MemoryGardener {
         // ------------------------------------------------------------------
         const MAX_CONTENT: usize = 4096;
         const SUFFIX: &str = " [compressed]";
-        for m in &memories {
+        for m in memories {
             if pruned_ids.contains(&m.id) || merged_ids.contains(&m.id) {
                 continue;
             }
@@ -335,25 +373,8 @@ impl MemoryGardener {
                 let freed = m.content.len().saturating_sub(truncated.len());
                 tokens_freed += freed;
                 actions.push(GardenAction::Compress { memory_id: m.id });
-                if !self.config.dry_run {
-                    let archive = archived_ids
-                        .contains(&m.id)
-                        .then_some(report_created_at.as_str());
-                    apply_garden_change(conn, m.id, Some(&truncated), archive)?;
-                }
-                compressed_ids.insert(m.id);
+                compressed.insert(m.id, truncated);
             }
-        }
-
-        if !self.config.dry_run {
-            // The canonical transition versions the final row, including any
-            // compression or dependent-summary change from this run.
-            for id in &archived_ids {
-                if !compressed_ids.contains(id) {
-                    apply_garden_change(conn, *id, None, Some(&report_created_at))?;
-                }
-            }
-            publish_garden_delta(conn, &actions, changed_summaries, &archived_ids)?;
         }
 
         let report = GardenReport {
@@ -362,12 +383,16 @@ impl MemoryGardener {
             memories_pruned: pruned_ids.len(),
             memories_merged: merged_ids.len() / 2, // pairs
             memories_archived: archived_ids.len(),
-            memories_compressed: compressed_ids.len(),
+            memories_compressed: compressed.len(),
             tokens_freed,
             created_at: report_created_at,
         };
 
-        Ok(report)
+        GardenPlan {
+            report,
+            archived: archived_ids,
+            compressed,
+        }
     }
 
     /// Preview what garden maintenance would do — identical to `garden` with
@@ -568,6 +593,25 @@ fn garden_archive_to_restore(
     workspace: &str,
     report_created_at: &str,
 ) -> Result<Option<LifecycleState>> {
+    let durable: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(v.change_summary, '$.garden_archive.from')
+           FROM memories m JOIN memory_versions v ON v.memory_id=m.id AND v.version=m.version
+          WHERE m.id=?1 AND m.workspace=?2 AND m.valid_to IS NULL
+            AND m.lifecycle_state='archived' AND v.created_at=m.updated_at
+            AND CASE WHEN json_valid(v.change_summary) THEN
+                json_extract(v.change_summary, '$.garden_archive.report_created_at')=?3
+                AND json_extract(v.change_summary, '$.garden_archive.from') IN ('active','stale')
+            ELSE 0 END",
+            params![id, workspace, report_created_at],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(state) = durable {
+        return Ok(state.parse().ok());
+    }
+    // Reports from before version-bound provenance can still use their
+    // original event. Never guess the old state if that proof is missing.
     let previous: Option<String> = conn
         .query_row(
             "SELECT json_extract(event.data, '$.lifecycle_state.from')
@@ -598,20 +642,6 @@ impl Default for MemoryGardener {
 // =============================================================================
 // Private helpers
 // =============================================================================
-
-/// Return an empty report (used when workspace is empty).
-fn empty_report() -> GardenReport {
-    GardenReport {
-        id: 0,
-        actions: Vec::new(),
-        memories_pruned: 0,
-        memories_merged: 0,
-        memories_archived: 0,
-        memories_compressed: 0,
-        tokens_freed: 0,
-        created_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-    }
-}
 
 /// Compute the garden score for a memory row.
 ///
@@ -647,10 +677,7 @@ fn parse_ts(s: &str) -> i64 {
 }
 
 /// Compute word-level Jaccard similarity between two texts.
-fn jaccard_similarity(a: &str, b: &str) -> f32 {
-    let tokens_a: HashSet<String> = tokenize(a);
-    let tokens_b: HashSet<String> = tokenize(b);
-
+fn token_similarity(tokens_a: &HashSet<String>, tokens_b: &HashSet<String>) -> f32 {
     if tokens_a.is_empty() && tokens_b.is_empty() {
         return 1.0;
     }
@@ -658,8 +685,8 @@ fn jaccard_similarity(a: &str, b: &str) -> f32 {
         return 0.0;
     }
 
-    let intersection = tokens_a.intersection(&tokens_b).count();
-    let union = tokens_a.union(&tokens_b).count();
+    let intersection = tokens_a.intersection(tokens_b).count();
+    let union = tokens_a.len() + tokens_b.len() - intersection;
 
     intersection as f32 / union as f32
 }
@@ -699,7 +726,7 @@ fn merge_content(a: &str, b: &str) -> String {
 fn fetch_memories(conn: &Connection, workspace: &str) -> Result<Vec<MemoryRow>> {
     let mut stmt = conn.prepare(
         "SELECT id, content, memory_type, importance, updated_at, last_accessed_at, created_at,
-                COALESCE(lifecycle_state, 'active')
+                COALESCE(lifecycle_state, 'active'), version
          FROM memories
          WHERE workspace = ?1 AND valid_to IS NULL
          ORDER BY id ASC",
@@ -708,6 +735,7 @@ fn fetch_memories(conn: &Connection, workspace: &str) -> Result<Vec<MemoryRow>> 
     let rows = stmt
         .query_map(params![workspace], |row| {
             Ok(MemoryRow {
+                version: row.get(8)?,
                 id: row.get(0)?,
                 content: row.get(1)?,
                 memory_type: row
@@ -821,6 +849,102 @@ mod tests {
         if undo {
             assert_eq!(run().unwrap(), 0);
         }
+    }
+
+    #[test]
+    fn garden_undo_survives_sync_event_retention() {
+        for explicit_clear in [false, true] {
+            let conn = setup_conn();
+            let id = create_sync_fixture(&conn, "archive remains undoable", 0.9);
+            conn.execute("UPDATE memories SET updated_at='2010-01-01T00:00:00Z', lifecycle_state='stale' WHERE id=?", [id]).unwrap();
+            let gardener = gardener_with(0.0, 0.99, 30);
+            let report = gardener.garden(&conn, "default").unwrap();
+            let rid = gardener.save_report(&conn, "default", &report).unwrap();
+            if explicit_clear {
+                crate::storage::queries::clear_events(&conn, Some(i64::MAX), None, None).unwrap();
+            } else {
+                conn.execute(
+                    "UPDATE memory_events SET created_at='2000-01-01T00:00:00Z'",
+                    [],
+                )
+                .unwrap();
+                crate::storage::queries::cleanup_sync_data(&conn, 30).unwrap();
+            }
+            assert_eq!(
+                conn.query_row("SELECT COUNT(*) FROM memory_events", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(gardener.garden_undo(&conn, rid).unwrap(), 1);
+            assert_eq!(
+                conn.query_row(
+                    "SELECT lifecycle_state FROM memories WHERE id=?",
+                    [id],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+                "stale"
+            );
+            assert_eq!(gardener.garden_undo(&conn, rid).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn garden_rejects_stale_plan_after_concurrent_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("garden.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+        crate::storage::migrations::run_migrations(&conn).unwrap();
+        let id = create_sync_fixture(&conn, "prune me", 0.0);
+        let rows = fetch_memories(&conn, "default").unwrap();
+        let plan = MemoryGardener::with_defaults().plan(&rows);
+        assert_eq!(plan.report.memories_pruned, 1);
+        let peer = Connection::open(&path).unwrap();
+        update_memory(
+            &peer,
+            id,
+            &UpdateMemoryInput {
+                content: Some("new content".into()),
+                importance: Some(0.99),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate).unwrap();
+        assert!(matches!(
+            plan.apply(&tx, "default", &rows),
+            Err(crate::error::EngramError::Conflict(_))
+        ));
+        tx.rollback().unwrap();
+        assert_eq!(
+            crate::storage::queries::get_memory_readonly(&conn, id)
+                .unwrap()
+                .content,
+            "new content"
+        );
+        let delta = crate::storage::queries::get_sync_delta(&conn, 2).unwrap();
+        assert!(delta.deleted.is_empty());
+    }
+
+    #[test]
+    fn garden_noop_plans_without_reserving_the_wal_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("garden.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+        crate::storage::migrations::run_migrations(&conn).unwrap();
+        for text in ["sunny noon", "quiet evening"] {
+            create_sync_fixture(&conn, text, 0.9);
+        }
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let report = MemoryGardener::with_defaults()
+            .garden(&conn, "default")
+            .unwrap();
+        assert!(report.actions.is_empty());
     }
 
     #[test]
@@ -1465,6 +1589,7 @@ mod tests {
 
         // Fresh, high-importance memory → score close to 1.0
         let high = MemoryRow {
+            version: 1,
             id: 1,
             content: "x".to_string(),
             memory_type: "note".to_string(),
@@ -1482,6 +1607,7 @@ mod tests {
 
         // Very old, very low importance → score close to 0
         let low = MemoryRow {
+            version: 1,
             id: 2,
             content: "x".to_string(),
             memory_type: "note".to_string(),
@@ -1503,6 +1629,7 @@ mod tests {
     // -------------------------------------------------------------------------
     #[test]
     fn test_jaccard_similarity() {
+        let jaccard_similarity = |a: &str, b: &str| token_similarity(&tokenize(a), &tokenize(b));
         // Identical
         assert!(
             (jaccard_similarity("hello world foo", "hello world foo") - 1.0).abs() < f32::EPSILON

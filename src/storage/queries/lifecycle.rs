@@ -88,16 +88,22 @@ fn write_transition(
     }
     let tags_json = serde_json::to_string(&current.tags)?;
     let metadata_json = serde_json::to_string(&current.metadata)?;
+    // The sync feed is prunable. Bind undo provenance to the exact durable
+    // version instead, without changing the public garden report format.
+    let summary = garden_report_created_at.map(|report| serde_json::json!({
+        "garden_archive": { "report_created_at": report, "from": current.lifecycle_state.to_string() }
+    }).to_string());
     conn.execute(
-        "INSERT INTO memory_versions (memory_id, version, content, tags, metadata, created_at)
-         VALUES (?, (SELECT version FROM memories WHERE id = ?), ?, ?, ?, ?)",
+        "INSERT INTO memory_versions (memory_id, version, content, tags, metadata, created_at, change_summary)
+         VALUES (?, (SELECT version FROM memories WHERE id = ?), ?, ?, ?, ?, ?)",
         params![
             id,
             id,
             content.unwrap_or(&current.content),
             tags_json,
             metadata_json,
-            &now
+            &now,
+            summary
         ],
     )?;
 
