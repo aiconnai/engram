@@ -454,6 +454,7 @@ mod tests {
                 updated_at        TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
                 last_accessed_at  TEXT,
                 valid_to          TEXT,
+                version           INTEGER NOT NULL DEFAULT 1,
                 lifecycle_state   TEXT    NOT NULL DEFAULT 'active',
                 created_at        TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
             );

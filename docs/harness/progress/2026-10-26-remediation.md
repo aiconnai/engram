@@ -966,3 +966,7 @@ do storage; vincular undo à versão arquivada; planejar sem reservar o writer
 e rejeitar planos obsoletos antes de aplicar. Quatro falhas antes, 62 testes
 focados verdes depois. Revalidar gates e revisão integral no novo SHA; H1
 continua dependendo das atestações do operador.
+
+A suíte completa em dc96b7b1 revelou que o schema mínimo de teste do agent
+loop não modelava a coluna version usada na revalidação. Alinhar a fixture
+ao default da migração e repetir o gate sem alterar as asserções.
