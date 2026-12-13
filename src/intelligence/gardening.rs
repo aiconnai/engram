@@ -1312,6 +1312,49 @@ mod tests {
         assert!(delta.deleted.is_empty());
     }
 
+    #[test]
+    fn garden_rolls_back_data_and_sync_state_if_a_tombstone_insert_is_ignored() {
+        use crate::storage::queries::{get_memory_readonly, get_sync_delta};
+
+        let conn = setup_conn();
+        let id = create_sync_fixture(&conn, "pruned only with a durable tombstone", 0.0);
+        let sync_state = |conn: &Connection| -> (i64, i64, i64) {
+            conn.query_row(
+                "SELECT version, pending_changes, (SELECT COUNT(*) FROM memory_events)
+                 FROM sync_state WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        let before = sync_state(&conn);
+        // A trigger can skip the row without an error; last_insert_rowid() is then stale.
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER ignore_garden_tombstone BEFORE INSERT ON memory_events
+             WHEN json_extract(NEW.data, '$.action') = 'garden_delete' BEGIN
+               SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+
+        let error = MemoryGardener::with_defaults()
+            .garden(&conn, "default")
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("event was not recorded"), "{message}");
+        assert!(conn.is_autocommit());
+        assert_eq!(get_memory_readonly(&conn, id).unwrap().id, id);
+        assert_eq!(sync_state(&conn), before);
+        assert!(get_sync_delta(&conn, 1).unwrap().deleted.is_empty());
+
+        conn.execute_batch("DROP TRIGGER ignore_garden_tombstone")
+            .unwrap();
+        let report = MemoryGardener::with_defaults()
+            .garden(&conn, "default")
+            .unwrap();
+        assert_eq!(report.memories_pruned, 1);
+        assert_eq!(get_sync_delta(&conn, 1).unwrap().deleted, [id]);
+    }
+
     /// Insert a memory row with explicit field values.
     fn insert_memory(
         conn: &Connection,

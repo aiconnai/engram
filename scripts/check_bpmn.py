@@ -14,11 +14,19 @@ D = "{http://www.omg.org/spec/BPMN/20100524/DI}"
 WAYPOINT = "{http://www.omg.org/spec/DD/20100524/DI}waypoint"
 BOUNDS = "{http://www.omg.org/spec/DD/20100524/DC}Bounds"
 NODES = {B + kind for kind in ("startEvent", "endEvent", "task", "exclusiveGateway", "boundaryEvent")}
-DENIALS = {"P01_auth", "P01_scopeok", "P01_policyok", "P01_allow", "P05_gap", "P06_dir",
-           "P08_valid", "P08_match", "P08_stable", "M00_pick"}
+DENIALS = {"P01_auth", "P01_scopeok", "P01_policyok", "P01_allow", "P02_semantic_grant",
+           "P02_hash_grant", "P05_gap", "P06_dir", "P08_valid", "P08_match", "P08_stable",
+           "M00_pick"}
+# A stored duplicate's grant gate must precede every step that exposes its ID
+# or content, or merges into it, on both the semantic and the exact path.
+GRANT_GATES = {
+    "P02_semantic_grant": {"P02_reject_act", "P02_skip_act", "P02_merge_act"},
+    "P02_hash_grant": {"P02_conflict_act", "P02_reuse_act", "P02_update_act"},
+}
 CRITICAL_TRACES = {
     "P01_identity", "P01_policy", "P01_resource", "P01_allow",
-    "P02_semantic", "P02_reject", "P02_skip", "P02_merge", "P02_hash",
+    "P02_semantic", "P02_semantic_grant", "P02_reject", "P02_skip", "P02_merge", "P02_hash",
+    "P02_hash_grant",
     "P02_conflict", "P02_reuse", "P02_update", "P02_commit", "P02_post", "P02_recover",
     "P03_scope", "P04_expire", "P04_simulate", "P05_gap", "P05_cursor", "P06_dir",
     "P06_transfer", "P07_baseline", "P08_match",
@@ -92,6 +100,12 @@ def check_process(process):
     require(starts and ends and reachable(starts, edges) == nodes.keys()
             and reachable(ends, [(b, a) for a, b in edges]) == nodes.keys(),
             f"{key}: disconnected node or unreachable end")
+    for gate, exposed in GRANT_GATES.items():
+        if gate.startswith(key + "_"):
+            require(gate in nodes and exposed <= set(nodes), f"{gate}: guard missing")
+            bypass = reachable(starts, [(a, b) for a, b in edges if gate not in (a, b)])
+            denied = reachable({gate + "_act"}, edges)
+            require(not exposed & (bypass | denied), f"{gate}: target exposed without a grant")
     return set(nodes), set(flows)
 
 

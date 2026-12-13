@@ -399,24 +399,46 @@ fn collect_requested_scopes<'a>(value: &'a Value, scopes: &mut Vec<&'a str>) {
     }
 }
 
+/// Sentinel user IDs of `UserId::system()` and `UserId::anonymous()`. They
+/// name a transport, never an agent that can hold scope grants.
+const RESERVED_AGENT_IDS: [&str; 2] = ["system", "anonymous"];
+
+/// Identity whose scope grants authorize a call.
+///
+/// A stored token is bound to its own verified user ID and never falls back to
+/// a caller-supplied `agent_id`. A blank, padded or reserved stored-token ID
+/// yields `None`, which must fail closed (see [`requires_agent_identity`]).
+/// Only local transports (stdio, anonymous loopback) and the admin process
+/// bearer name their agent in the request.
 pub fn extract_agent_id<'a>(
     params: &'a Value,
     principal: Option<&'a TransportPrincipal>,
 ) -> Option<&'a str> {
-    // Always prefer the verified transport principal identity to prevent spoofing
-    if let Some(p) = principal {
-        let user_str = p.auth_context().user_id.as_str();
-        if !user_str.is_empty() && user_str != "system" && user_str != "anonymous" {
-            return Some(user_str);
+    match principal {
+        Some(TransportPrincipal::StoredToken(context)) => {
+            let user_id = context.user_id.as_str();
+            let usable = !user_id.trim().is_empty()
+                && user_id.trim() == user_id
+                && !RESERVED_AGENT_IDS.contains(&user_id);
+            usable.then_some(user_id)
         }
+        Some(TransportPrincipal::ProcessBearer(_) | TransportPrincipal::AnonymousLoopback(_))
+        | None => params
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty()),
     }
-    // Fallback to params only when no authenticated principal (e.g., stdio transport)
-    if let Some(id) = params.get("agent_id").and_then(|v| v.as_str()) {
-        if !id.trim().is_empty() {
-            return Some(id);
-        }
-    }
-    None
+}
+
+/// Whether a call without an agent identity must be denied instead of being
+/// treated as unscoped: true only for a non-admin stored token, whose identity
+/// cannot be replaced by a supplied `agent_id`. Local callers keep their
+/// owner semantics and administrators bypass scope grants.
+pub fn requires_agent_identity(principal: &TransportPrincipal) -> bool {
+    matches!(
+        principal,
+        TransportPrincipal::StoredToken(context) if !context.permissions.is_admin()
+    )
 }
 
 pub fn required_scope_permission(tool_name: &str) -> &'static str {
@@ -437,13 +459,16 @@ pub fn check_scope_authorization(
     principal: Option<&TransportPrincipal>,
 ) -> Option<Value> {
     let check = ScopeGrantCheck::for_call(tool_name, params, principal)?;
-    scope_lookup_denial(tool_name, check.verify(conn))
+    check
+        .identity_denial()
+        .or_else(|| scope_lookup_denial(tool_name, check.verify(conn)))
 }
 
 struct ScopeGrantCheck<'a> {
     tool_name: &'a str,
     principal: Option<&'a TransportPrincipal>,
-    agent_id: &'a str,
+    /// `None` only for a non-admin stored token without a usable identity.
+    agent_id: Option<&'a str>,
     scopes: Vec<&'a str>,
     required_permission: &'static str,
 }
@@ -462,9 +487,14 @@ impl<'a> ScopeGrantCheck<'a> {
             return None;
         }
 
-        let agent_id = extract_agent_id(params, principal)?;
         let scopes = extract_requested_scopes(params);
         if scopes.is_empty() {
+            return None;
+        }
+        let agent_id = extract_agent_id(params, principal);
+        // Without an agent a local call stays unscoped; a stored token must
+        // prove its own identity and is refused by `identity_denial`.
+        if agent_id.is_none() && !principal.is_some_and(requires_agent_identity) {
             return None;
         }
         // A read grant is not enough for sync_state's optional mutation.
@@ -484,43 +514,59 @@ impl<'a> ScopeGrantCheck<'a> {
         })
     }
 
+    /// A stored token without its own identity holds no grant, so it is
+    /// refused before grant storage is consulted; the supplied `agent_id` is
+    /// neither used nor echoed.
+    fn identity_denial(&self) -> Option<Value> {
+        if self.agent_id.is_some() {
+            return None;
+        }
+        record_permission_denied(PermissionDeniedReason::ScopeGrantMissing);
+        let required_perm = self.required_permission;
+        Some(self.denial(json!({
+            "scope": self.scopes.first().copied().unwrap_or_default(),
+            "required_permission": required_perm,
+            "reason": format!("Stored token has no agent identity with '{required_perm}' scope grants")
+        })))
+    }
+
     fn verify(self, conn: &rusqlite::Connection) -> crate::error::Result<Option<Value>> {
-        let Self {
-            tool_name,
-            principal,
-            agent_id,
-            scopes,
-            required_permission: required_perm,
-        } = self;
-        for scope in scopes {
+        let Some(agent_id) = self.agent_id else {
+            return Ok(self.identity_denial());
+        };
+        let required_perm = self.required_permission;
+        for scope in &self.scopes {
             if !crate::storage::scope_grants::check_scope_access(
                 conn,
                 agent_id,
                 scope,
                 required_perm,
             )? {
-                let current_mode = principal
-                    .map(|p| principal_permission_mode(&p.auth_context().permissions).as_str())
-                    .unwrap_or("unauthorized_scope");
                 record_permission_denied(PermissionDeniedReason::ScopeGrantMissing);
-                return Ok(Some(
-                    crate::mcp::error::ToolError::permission_denied(
-                        tool_name,
-                        current_mode,
-                        required_perm,
-                    )
-                    .with_details(json!({
-                        "agent_id": agent_id,
-                        "scope": scope,
-                        "required_permission": required_perm,
-                        "reason": format!("Agent '{agent_id}' does not have '{required_perm}' access to scope '{scope}'")
-                    }))
-                    .into_value(),
-                ));
+                return Ok(Some(self.denial(json!({
+                    "agent_id": agent_id,
+                    "scope": scope,
+                    "required_permission": required_perm,
+                    "reason": format!("Agent '{agent_id}' does not have '{required_perm}' access to scope '{scope}'")
+                }))));
             }
         }
 
         Ok(None)
+    }
+
+    fn denial(&self, details: Value) -> Value {
+        let current_mode = self
+            .principal
+            .map(|p| principal_permission_mode(&p.auth_context().permissions).as_str())
+            .unwrap_or("unauthorized_scope");
+        crate::mcp::error::ToolError::permission_denied(
+            self.tool_name,
+            current_mode,
+            self.required_permission,
+        )
+        .with_details(details)
+        .into_value()
     }
 }
 
@@ -600,7 +646,9 @@ fn check_dispatch_authorization_with<'a>(
 ) -> Option<Value> {
     check_static_authorization(tool_name, params, principal).or_else(|| {
         let check = ScopeGrantCheck::for_call(tool_name, params, principal)?;
-        scope_lookup_denial(tool_name, read_grants(check))
+        check
+            .identity_denial()
+            .or_else(|| scope_lookup_denial(tool_name, read_grants(check)))
     })
 }
 
@@ -1414,5 +1462,51 @@ mod tests {
 
         let result_none = extract_agent_id(&params, None);
         assert_eq!(result_none, Some("spoofed_agent"));
+    }
+
+    #[test]
+    fn stored_token_without_agent_identity_never_borrows_a_supplied_agent_grant() {
+        use crate::storage::scope_grants::grant_scope_access;
+        let storage = crate::storage::Storage::open_in_memory().unwrap();
+        storage
+            .with_connection(|conn| grant_scope_access(conn, "agent-b", "global", "write", None))
+            .unwrap();
+        let token = |user: &str, permissions| {
+            TransportPrincipal::from_token_claims(TokenClaims {
+                user_id: UserId::from_string(user),
+                key_id: "key-fixture".to_string(),
+                permissions,
+                namespace: None,
+                issued_at: Utc::now(),
+                expires_at: None,
+            })
+            .unwrap()
+        };
+        let lookup = |params: &Value, principal: Option<&TransportPrincipal>| {
+            check_dispatch_authorization(&storage, "memory_list", params, principal)
+        };
+        let scoped = json!({"scope_path": "global/project:fixture"});
+        let spoofed = json!({"scope_path": "global/project:fixture", "agent_id": "agent-b"});
+        for user in ["system", "anonymous", "", " "] {
+            let reserved = token(user, PermissionSet::standard_user());
+            let identified = extract_agent_id(&spoofed, Some(&reserved));
+            assert_eq!(identified, None, "{user:?}");
+            for params in [&scoped, &spoofed] {
+                let denial = lookup(params, Some(&reserved)).expect("reserved identity");
+                assert_eq!(denial["error"]["code"], "permission_denied", "{user:?}");
+            }
+            let admin = token(user, PermissionSet::admin());
+            assert!(lookup(&spoofed, Some(&admin)).is_none(), "{user:?}");
+        }
+        // Local transports keep the supplied agent; a valid token keeps its own.
+        let anonymous = TransportPrincipal::anonymous_loopback();
+        let loopback = extract_agent_id(&spoofed, Some(&anonymous));
+        assert_eq!(loopback, Some("agent-b"));
+        assert_eq!(extract_agent_id(&spoofed, None), Some("agent-b"));
+        assert!(lookup(&spoofed, None).is_none());
+        assert!(lookup(&scoped, None).is_none());
+        let agent_a = token("agent-a", PermissionSet::standard_user());
+        assert_eq!(extract_agent_id(&spoofed, Some(&agent_a)), Some("agent-a"));
+        assert!(lookup(&spoofed, Some(&agent_a)).is_some());
     }
 }

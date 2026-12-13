@@ -80,6 +80,31 @@ class BpmnChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing AS-IS traces.*P02_recover"):
             check_matrix(reduced, nodes)
 
+    def test_stored_target_grant_precedes_exposure_on_both_dedup_paths(self):
+        nodes = check_xml(ET.parse(ARCH / "as-is/P02.bpmn").getroot(), "P02")
+        self.assertLessEqual({"P02_semantic_grant", "P02_hash_grant"}, nodes)
+        for gate, source, target in (("P02_semantic_grant", "P02_semantic", "P02_reject"),
+                                     ("P02_hash_grant", "P02_hash", "P02_conflict")):
+            for origin in (source, gate + "_act"):
+                with self.subTest(gate=gate, bypass_from=origin):
+                    # Bypass the gate or continue after its denial.
+                    root = ET.parse(ARCH / "as-is/P02.bpmn").getroot()
+                    process = root.find(B + "process")
+                    ET.SubElement(process, B + "sequenceFlow",
+                                  {"id": "P02_bypass", "sourceRef": origin, "targetRef": target})
+                    for node, side in ((origin, "outgoing"), (target, "incoming")):
+                        ET.SubElement(process.find(f"*[@id='{node}']"), B + side).text = "P02_bypass"
+                    with self.assertRaisesRegex(ValueError, f"{gate}: target exposed"):
+                        check_xml(root, "P02")
+            with self.subTest(gate=gate, case="default"):
+                root = ET.parse(ARCH / "as-is/P02.bpmn").getroot()
+                gateway = root.find(f".//*[@id='{gate}']")
+                allow = [x.text for x in gateway.findall(B + "outgoing")
+                         if x.text != gateway.get("default")]
+                gateway.set("default", allow[0])
+                with self.assertRaisesRegex(ValueError, f"{gate}: unsafe default"):
+                    check_xml(root, "P02")
+
     def test_changed_test_anchor(self):
         text = (ARCH / "rastreabilidade.md").read_text(encoding="utf-8")
         text = text.replace("malformed_body_is_not_logged_but_rejection_status_is_unchanged",

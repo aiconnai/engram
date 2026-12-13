@@ -298,3 +298,31 @@ fn sync_delta_replays_from_durable_checkpoint_after_replica_apply_failure() {
             && caught_up.deleted.is_empty()
     );
 }
+
+#[test]
+fn record_event_rejects_an_ignored_insert_instead_of_returning_a_stale_rowid() {
+    let source = Storage::open_in_memory().unwrap();
+    source
+        .with_transaction(|conn| Ok(create_note(conn, "event before the ignored insert")?.id))
+        .unwrap();
+    source
+        .with_connection(|conn| {
+            let data = serde_json::json!({"action": "probe"});
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER ignore_event BEFORE INSERT ON memory_events
+                 BEGIN SELECT RAISE(IGNORE); END;",
+            )?;
+            let ignored = record_event(conn, MemoryEventType::Synced, None, None, data.clone());
+            assert!(
+                matches!(&ignored, Err(EngramError::Storage(m)) if m.contains("not recorded")),
+                "{ignored:?}"
+            );
+            conn.execute_batch("DROP TRIGGER ignore_event")?;
+            let recorded = record_event(conn, MemoryEventType::Synced, None, None, data)?;
+            let head: i64 =
+                conn.query_row("SELECT MAX(id) FROM memory_events", [], |r| r.get(0))?;
+            assert_eq!(recorded, head);
+            Ok(())
+        })
+        .unwrap();
+}

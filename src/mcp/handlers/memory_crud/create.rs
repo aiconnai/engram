@@ -146,6 +146,7 @@ fn recover_dedup_embedding(ctx: &HandlerContext, memory: &Memory) -> bool {
 
 /// Never infer a target's grant from caller-supplied metadata. Keep the
 /// transport identity (or stdio agent) and check the authoritative column.
+/// Runs before the target's ID or content can be returned or merged.
 fn authorize_duplicate(
     conn: &rusqlite::Connection,
     ctx: &HandlerContext,
@@ -158,9 +159,16 @@ fn authorize_duplicate(
             "Duplicate target not authorized".into(),
         ));
     }
-    if agent.is_none() {
+    let Some(agent) = agent else {
+        // Stdio callers without an agent own their store and administrators
+        // bypass grants; a stored token without its own identity has none.
+        if principal.is_some_and(crate::mcp::permission::requires_agent_identity) {
+            return Err(EngramError::Unauthorized(
+                "Duplicate target not authorized".into(),
+            ));
+        }
         return Ok(());
-    }
+    };
     let path: String = conn.query_row(
         "SELECT scope_path FROM memories WHERE id=? AND workspace=? AND valid_to IS NULL",
         params![memory.id, memory.workspace],

@@ -75,7 +75,7 @@ pub fn record_event(
     let now = Utc::now();
     let data_json = serde_json::to_string(&data)?;
 
-    conn.execute(
+    let affected = conn.execute(
         "INSERT INTO memory_events (event_type, memory_id, agent_id, data, created_at)
          VALUES (?, ?, ?, ?, ?)",
         params![
@@ -86,6 +86,11 @@ pub fn record_event(
             now.to_rfc3339()
         ],
     )?;
+    // A trigger can skip the row without an error (RAISE(IGNORE)); the
+    // rowid would then be stale and the caller would publish a phantom event.
+    if affected != 1 {
+        return Err(EngramError::Storage("memory event was not recorded".into()));
+    }
 
     Ok(conn.last_insert_rowid())
 }
