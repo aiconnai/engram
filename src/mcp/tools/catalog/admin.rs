@@ -729,7 +729,7 @@ pub const TOOLS: &[ToolDef] = &[
         },
     ToolDef {
             name: "sync_state",
-            description: "Read or explicitly set an advisory checkpoint for an agent. Use your own agent ID unless authorized for global administration. A checkpoint does not prove that a replica applied a page.",
+            description: "Read or explicitly set a global agent checkpoint. Requires access to all workspaces, even for your own agent_id. Stored tokens must use their own ID unless authorized for system administration. update_version requires write permission, including a write grant for any named scope. A checkpoint is advisory: fetching sync_delta never advances it.",
             schema: r#"{
                 "type": "object",
                 "properties": {

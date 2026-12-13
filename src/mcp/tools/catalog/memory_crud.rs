@@ -7,7 +7,7 @@ use crate::mcp::tools::{ToolDef, ToolTier};
 pub const TOOLS: &[ToolDef] = &[
     ToolDef {
             name: "memory_create",
-            description: "Store an explicit durable memory with inspectable provenance. Use for stable preferences, decisions, insights, and project context when the fact is intentional and worth preserving.",
+            description: "Store a durable memory with inspectable provenance. Use for stable preferences, decisions and project context. With deduplication enabled, the agent needs write access to the match's stored scope_path (default global) or an ancestor. Denial returns permission_denied before exposing or merging the match. Stored tokens use their own identity, not a supplied agent_id. Local stdio without agent_id and administrators bypass scope grants.",
             schema: r#"{
                 "type": "object",
                 "properties": {
@@ -273,7 +273,7 @@ pub const TOOLS: &[ToolDef] = &[
         },
     ToolDef {
             name: "memory_create_batch",
-            description: "Create multiple memories in a single operation. More efficient than individual creates for bulk imports.",
+            description: "Create memories in one transaction. Workspace or requested-scope denial rejects the entire batch. Deduplication checks exact hashes only. Insufficient write access to a duplicate's stored scope fails just that item in failed[], without exposing it. created[] includes skipped and merged matches. Stored tokens use their own identity. For local duplicate checks, top-level agent_id takes precedence over an item's agent_id.",
             schema: r#"{
                 "type": "object",
                 "properties": {

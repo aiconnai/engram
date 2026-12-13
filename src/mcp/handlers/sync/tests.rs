@@ -184,6 +184,48 @@ fn sync_state_rejects_cross_agent_access_and_unscoped_principals() {
     assert_eq!(admin["last_sync_version"], 1, "{admin}");
 }
 
+/// Consumer contract advertised by the `sync_state` description: the
+/// checkpoint is global, so a workspace-bound token cannot reach even its own
+/// agent ID, while local callers and the process bearer may name any agent.
+#[test]
+fn sync_state_checkpoint_is_global_not_workspace_scoped() {
+    let mut ctx = context();
+    publish_memory(&ctx, "version one");
+    ctx.principal = Some(TransportPrincipal::StoredToken(
+        AuthContext::with_namespace(
+            UserId::from_string("owner"),
+            PermissionSet::standard_user(),
+            "default".into(),
+        ),
+    ));
+    for args in [
+        json!({"agent_id": "owner"}),
+        json!({"agent_id": "owner", "workspace": "default"}),
+        json!({"agent_id": "owner", "update_version": 1}),
+    ] {
+        let denied = dispatch(&ctx, "sync_state", args.clone());
+        assert_eq!(
+            denied["error"]["code"], "permission_denied",
+            "{args}: {denied}"
+        );
+    }
+
+    ctx.principal = None;
+    let untouched = dispatch(&ctx, "sync_state", json!({"agent_id": "owner"}));
+    assert_eq!(untouched["last_sync_version"], 0, "{untouched}");
+    assert_eq!(untouched["pending_changes"], 1, "{untouched}");
+
+    ctx.principal =
+        Some(TransportPrincipal::from_process_bearer(Some("Bearer fixture"), "fixture").unwrap());
+    let saved = dispatch(
+        &ctx,
+        "sync_state",
+        json!({"agent_id": "owner", "update_version": 1}),
+    );
+    assert_eq!(saved["last_sync_version"], 1, "{saved}");
+    assert_eq!(saved["pending_changes"], 0, "{saved}");
+}
+
 #[test]
 fn sync_state_surfaces_storage_failures_instead_of_reporting_default_version() {
     let ctx = context();

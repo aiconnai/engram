@@ -237,6 +237,10 @@ impl MemoryGardener {
     /// Scores all memories, then applies Prune → Merge → Archive → Compress
     /// passes. If `config.dry_run` is true the database is not modified but a
     /// full report is still returned.
+    ///
+    /// Applying a nonempty plan fails with `Conflict` if the scoring snapshot
+    /// changed, even after a tracked read updated `last_accessed_at`. Callers
+    /// must explicitly rerun against fresh state.
     pub fn garden(&self, conn: &Connection, workspace: &str) -> Result<GardenReport> {
         let rows = fetch_memories(conn, workspace)?;
         let plan = self.plan(&rows);
@@ -935,6 +939,100 @@ mod tests {
         );
         let delta = crate::storage::queries::get_sync_delta(&conn, 2).unwrap();
         assert!(delta.deleted.is_empty());
+    }
+
+    /// A tracked read moves `last_accessed_at` (no version bump, no
+    /// `updated_at`, no sync event), yet it is a score input: the stale plan
+    /// would hard-delete a memory that was just read. The plan must be
+    /// rejected whole, and the caller's explicit rerun must decide from fresh
+    /// state. `garden` never retries on its own.
+    #[test]
+    fn garden_rejects_stale_plan_after_tracked_read_and_retry_uses_fresh_state() {
+        use crate::storage::queries::{
+            get_memory, get_memory_readonly, get_sync_delta, get_sync_version,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("garden.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+        crate::storage::migrations::run_migrations(&conn).unwrap();
+        let read = create_sync_fixture(&conn, "quarterly roadmap decisions", 0.9);
+        let cold = create_sync_fixture(&conn, "obsolete printer driver workaround", 0.9);
+        // A fixed, long-past access puts both scores under the prune threshold
+        // on any run date, so access tracking alone separates the two rows.
+        conn.execute(
+            "UPDATE memories SET last_accessed_at = '2010-01-01T00:00:00Z'",
+            [],
+        )
+        .unwrap();
+        let event_count = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM memory_events", [], |r| r.get(0))
+                .unwrap()
+        };
+        let head = get_sync_version(&conn).unwrap().version;
+        let events = event_count(&conn);
+
+        let gardener = MemoryGardener::with_defaults();
+        let rows = fetch_memories(&conn, "default").unwrap();
+        let plan = gardener.plan(&rows);
+        assert_eq!(plan.report.memories_pruned, 2, "{:?}", plan.report.actions);
+
+        let peer = Connection::open(&path).unwrap();
+        assert_eq!(get_memory(&peer, read).unwrap().id, read);
+        let fresh = fetch_memories(&conn, "default").unwrap();
+        assert_eq!(fresh.len(), 2);
+        assert_eq!(
+            (fresh[0].id, fresh[0].version, &fresh[0].updated_at),
+            (read, rows[0].version, &rows[0].updated_at),
+            "a tracked read must not look like a content write"
+        );
+        assert_ne!(fresh[0].last_accessed_at, rows[0].last_accessed_at);
+        assert_eq!(fresh[1], rows[1]);
+        assert_eq!(get_sync_version(&conn).unwrap().version, head);
+        assert_eq!(event_count(&conn), events);
+
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate).unwrap();
+        assert!(matches!(
+            plan.apply(&tx, "default", &rows),
+            Err(crate::error::EngramError::Conflict(_))
+        ));
+        tx.rollback().unwrap();
+
+        // Nothing of the stale plan leaks: no deletion, no tombstone, no cursor move.
+        assert_eq!(fetch_memories(&conn, "default").unwrap(), fresh);
+        assert_eq!(count_memories(&conn, "default"), 2);
+        assert_eq!(get_sync_version(&conn).unwrap().version, head);
+        assert_eq!(event_count(&conn), events);
+        let delta = get_sync_delta(&conn, head).unwrap();
+        assert_eq!(delta.to_version, head);
+        assert!(delta.created.is_empty() && delta.updated.is_empty() && delta.deleted.is_empty());
+
+        // The caller's rerun replans from the fresh rows: the read memory now
+        // scores above the threshold and only the still-cold one is pruned.
+        let report = gardener.garden(&conn, "default").unwrap();
+        assert!(
+            matches!(
+                report.actions.as_slice(),
+                [GardenAction::Prune { memory_id, .. }] if *memory_id == cold
+            ),
+            "{:?}",
+            report.actions
+        );
+        assert_eq!(report.memories_pruned, 1);
+        assert_eq!(
+            get_memory_readonly(&conn, read).unwrap().content,
+            "quarterly roadmap decisions"
+        );
+        assert!(matches!(
+            get_memory_readonly(&conn, cold),
+            Err(crate::error::EngramError::NotFound(_))
+        ));
+        assert_eq!(count_memories(&conn, "default"), 1);
+        let delta = get_sync_delta(&conn, head).unwrap();
+        assert_eq!(delta.deleted, [cold]);
+        assert!(delta.created.is_empty() && delta.updated.is_empty());
+        assert_eq!(delta.to_version, head + 1);
     }
 
     #[test]

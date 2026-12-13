@@ -318,7 +318,7 @@ Total tools: **301**
 
 ### `memory_create`
 
-Store an explicit durable memory with inspectable provenance. Use for stable preferences, decisions, insights, and project context when the fact is intentional and worth preserving.
+Store a durable memory with inspectable provenance. Use for stable preferences, decisions and project context. With deduplication enabled, the agent needs write access to the match's stored scope_path (default global) or an ancestor. Denial returns permission_denied before exposing or merging the match. Stored tokens use their own identity, not a supplied agent_id. Local stdio without agent_id and administrators bypass scope grants.
 
 - Tier: `essential`
 - Group: `memory.core`
@@ -513,7 +513,7 @@ Get version history for a memory
 
 ### `memory_create_batch`
 
-Create multiple memories in a single operation. More efficient than individual creates for bulk imports.
+Create memories in one transaction. Workspace or requested-scope denial rejects the entire batch. Deduplication checks exact hashes only. Insufficient write access to a duplicate's stored scope fails just that item in failed[], without exposing it. created[] includes skipped and merged matches. Stored tokens use their own identity. For local duplicate checks, top-level agent_id takes precedence over an item's agent_id.
 
 - Tier: `standard`
 - Group: `memory.core`
@@ -3896,7 +3896,7 @@ Get one page of created, updated, and deleted memories since a specific version.
 
 ### `sync_state`
 
-Read or explicitly set an advisory checkpoint for an agent. Use your own agent ID unless authorized for global administration. A checkpoint does not prove that a replica applied a page.
+Read or explicitly set a global agent checkpoint. Requires access to all workspaces, even for your own agent_id. Stored tokens must use their own ID unless authorized for system administration. update_version requires write permission, including a write grant for any named scope. A checkpoint is advisory: fetching sync_delta never advances it.
 
 - Tier: `advanced`
 - Group: `sync`

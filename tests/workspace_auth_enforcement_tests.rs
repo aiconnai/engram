@@ -1921,3 +1921,119 @@ fn local_admin_and_valid_identities_keep_their_dedup_outcomes() {
         assert_eq!(merged["version"], 2, "{merged}");
     }
 }
+
+/// Consumer contract advertised by the `memory_create_batch` description: an
+/// unauthorized duplicate fails only its own item while `memory_create` denies
+/// the whole call, and a top-level `agent_id` is used before a per-item one.
+#[test]
+fn batch_dedup_denial_is_per_item_and_top_level_agent_id_takes_precedence() {
+    let ctx = test_ctx();
+    let id = restricted_dedup_target(&ctx);
+    let before = dedup_state(&ctx, id);
+
+    let single = dispatch(
+        &ctx,
+        "memory_create",
+        dedup_request(false, "merge", Some("agent-a"), None),
+    );
+    assert_dedup_denied(&single, "single agent-a");
+    assert_eq!(dedup_state(&ctx, id), before);
+
+    let batch = dispatch(
+        &ctx,
+        "memory_create_batch",
+        json!({
+            "agent_id": "agent-a",
+            "memories": [
+                dedup_request(false, "merge", None, None),
+                {"content": "unrelated batch note", "workspace": "team"}
+            ]
+        }),
+    );
+    assert_eq!(batch["total_failed"], 1, "{batch}");
+    assert_eq!(batch["total_created"], 1, "{batch}");
+    assert_eq!(batch["failed"][0]["index"], 0, "{batch}");
+    assert!(batch["failed"][0]["id"].is_null(), "{batch}");
+    assert_eq!(
+        batch["created"][0]["content"], "unrelated batch note",
+        "{batch}"
+    );
+    // A successful item may have visibility "private". Check the denied
+    // payload itself, not a substring shared with unrelated records.
+    assert_eq!(
+        batch["failed"],
+        json!([{"index": 0, "id": null, "error": "Unauthorized: Duplicate target not authorized"}])
+    );
+    assert_eq!(batch["created"][0]["tags"], json!([]));
+    assert!(!batch.to_string().contains("global/org:a/restricted"));
+    assert_eq!(dedup_state(&ctx, id), (before.0, before.1 + 1));
+
+    // `skip` leaves the target unchanged, so only authorization varies below.
+    let skip_as = |top_level: Option<&str>, item: Option<&str>| {
+        let mut request = json!({ "memories": [dedup_request(false, "skip", item, None)] });
+        if let Some(agent_id) = top_level {
+            request["agent_id"] = json!(agent_id);
+        }
+        let res = dispatch(&ctx, "memory_create_batch", request);
+        (res["total_created"].as_i64(), res["total_failed"].as_i64())
+    };
+    let (returned, denied) = ((Some(1), Some(0)), (Some(0), Some(1)));
+    assert_eq!(skip_as(None, None), returned, "local owner");
+    assert_eq!(skip_as(None, Some("agent-b")), returned, "item agent");
+    assert_eq!(skip_as(None, Some("agent-a")), denied, "item agent");
+    assert_eq!(
+        skip_as(Some("agent-b"), Some("agent-a")),
+        returned,
+        "the top-level agent_id wins"
+    );
+    assert_eq!(
+        skip_as(Some("agent-a"), Some("agent-b")),
+        denied,
+        "the top-level agent_id wins"
+    );
+    assert_eq!(dedup_state(&ctx, id), (before.0, before.1 + 1));
+}
+
+/// A memory stored without a scope lives in `global`. A named agent needs a
+/// write grant on `global` itself to deduplicate against it; the local owner
+/// (stdio without `agent_id`) needs none.
+#[test]
+fn dedup_against_an_unscoped_memory_requires_a_global_write_grant_for_named_agents() {
+    let ctx = test_ctx();
+    let content = "plain note stored without a scope";
+    let created = dispatch(
+        &ctx,
+        "memory_create",
+        json!({"content": content, "workspace": "team"}),
+    );
+    let id = created["id"].as_i64().unwrap();
+    let stored_scope: String = ctx
+        .storage
+        .with_connection(|conn| {
+            grant_scope_access(conn, "agent-a", "global/org:a", "write", None)?;
+            grant_scope_access(conn, "agent-b", "global", "read", None)?;
+            grant_scope_access(conn, "agent-c", "global", "write", None)?;
+            Ok(
+                conn.query_row("SELECT scope_path FROM memories WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(stored_scope, "global");
+
+    let skip = |agent_id: Option<&str>| {
+        let mut input = json!({"content": content, "workspace": "team", "dedup_mode": "skip"});
+        if let Some(agent_id) = agent_id {
+            input["agent_id"] = json!(agent_id);
+        }
+        dispatch(&ctx, "memory_create", input)
+    };
+    // A descendant grant does not cover the ancestor, and read is not write.
+    for agent_id in ["agent-a", "agent-b", "agent-without-grants"] {
+        assert_dedup_denied(&skip(Some(agent_id)), agent_id);
+    }
+    assert_eq!(skip(Some("agent-c"))["id"], id);
+    assert_eq!(skip(None)["id"], id);
+    assert_eq!(dedup_state(&ctx, id), (1, 1));
+}

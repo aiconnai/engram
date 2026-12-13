@@ -12,6 +12,17 @@ package registries, and dated external sources.
 
 ## [Unreleased]
 
+### Security
+
+- **Deduplication (#290):** Named agents need a write grant on the duplicate's stored scope (default `global`) or an ancestor. Stored tokens cannot borrow an `agent_id`. Unauthorized matches are neither disclosed nor merged. `memory_create` denies the call; exact-only `memory_create_batch` reports the denied item in `failed[]` and continues.
+- **Global checkpoints (#290):** `sync_state` requires access to all workspaces, even for your own checkpoint. Stored tokens cannot access another agent's checkpoint without system administration permission. `update_version` requires write permission.
+
+### Changed
+
+- **Delta sync (#290):** Apply each page idempotently and persist `to_version` with the replica, even for empty pages. Continue until the cursor stops advancing. Rebuild from a consistent snapshot after a restore, history gap, unrecoverable deletion ID or cursor ahead of the head. Fetching does not acknowledge a page. `sync_state` permits explicit rewinds within `0..=head`.
+- **Decay (#290):** `memory_decay` previews up to 500 candidates by default and refuses to apply more than 1,000. `memory_lifecycle_update` decay affects only the target ID. Both update policy scores, not lifecycle state.
+- **Maintenance (#290):** TTL, retention and garden deletions publish per-ID tombstones transactionally. Retention preview rolls back the same stages as apply. A tracked read can invalidate a garden plan by changing the access timestamp; retry explicitly after a conflict.
+
 ## [0.24.1]
 
 Prepared patch candidate over `v0.24.0` (`f4be2c401789917c0bb1d27469ac0d992d8d712d`); tag signing, GitHub Release creation, and external registry publication (`crates.io`, PyPI, npm, Homebrew) remain separate release-owner decisions.

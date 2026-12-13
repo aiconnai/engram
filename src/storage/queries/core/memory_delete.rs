@@ -10,27 +10,25 @@ fn delete_memory_inner(conn: &Connection, id: i64) -> Result<()> {
 
     // Get memory info before deletion for event data
     let memory_info: Option<(String, String)> = conn
-        .query_row(
+        .prepare_cached(
             "SELECT workspace, memory_type FROM memories WHERE id = ? AND valid_to IS NULL",
-            params![id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
         )
+        .and_then(|mut stmt| stmt.query_row(params![id], |row| Ok((row.get(0)?, row.get(1)?))))
         .ok();
 
-    let affected = conn.execute(
-        "UPDATE memories SET valid_to = ? WHERE id = ? AND valid_to IS NULL",
-        params![now, id],
-    )?;
+    let affected = conn
+        .prepare_cached("UPDATE memories SET valid_to = ? WHERE id = ? AND valid_to IS NULL")?
+        .execute(params![now, id])?;
 
     if affected == 0 {
         return Err(EngramError::NotFound(id));
     }
 
     // Also invalidate cross-references
-    conn.execute(
+    conn.prepare_cached(
         "UPDATE crossrefs SET valid_to = ? WHERE (from_id = ? OR to_id = ?) AND valid_to IS NULL",
-        params![now, id, id],
-    )?;
+    )?
+    .execute(params![now, id, id])?;
 
     // Record event for sync delta tracking
     let (workspace, memory_type) =
