@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use super::HandlerContext;
 use crate::error::EngramError;
 use crate::intelligence::aaak::{AaakCompressor, AaakMode};
-use crate::storage::queries::get_memory;
+use crate::mcp::workspace_guard::ensure_memory_access;
 
 /// Handler for `memory_compress_aaak`.
 pub fn memory_compress_aaak(ctx: &HandlerContext, params: Value) -> Value {
@@ -22,18 +22,13 @@ pub fn memory_compress_aaak(ctx: &HandlerContext, params: Value) -> Value {
     let content_to_compress = if let Some(text) = text_opt {
         text.to_string()
     } else if let Some(mem_id) = memory_id_opt {
-        let fetch_res = ctx.storage.with_connection(|conn| get_memory(conn, mem_id));
+        let get_memory = ctx.observational_memory_query(&params);
+        let fetch_res = ctx.storage.with_connection(|conn| {
+            ensure_memory_access(conn, ctx.principal.as_ref(), mem_id)?;
+            get_memory(conn, mem_id)
+        });
         match fetch_res {
-            Ok(mem) => {
-                if let Some(ref principal) = ctx.principal {
-                    if !principal.allows_workspace(Some(&mem.workspace)) {
-                        return json!({
-                            "error": format!("Permission denied: cannot access memory in workspace '{}'", mem.workspace)
-                        });
-                    }
-                }
-                mem.content
-            }
+            Ok(mem) => mem.content,
             Err(EngramError::NotFound(id)) => {
                 return json!({
                     "error": format!("Memory not found: {}", id)

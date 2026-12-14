@@ -121,32 +121,33 @@ impl HandlerContext {
         self.principal = principal;
         self
     }
+
+    /// Select the memory query once for an observational call. Callers must
+    /// authorize by persisted workspace before executing the selected query.
+    fn observational_memory_query(
+        &self,
+        params: &Value,
+    ) -> fn(&rusqlite::Connection, i64) -> crate::error::Result<crate::types::Memory> {
+        use crate::storage::queries::{get_memory, get_memory_readonly};
+
+        if crate::mcp::permission::allows_implicit_memory_write(params, self.principal.as_ref()) {
+            get_memory
+        } else {
+            get_memory_readonly
+        }
+    }
 }
 
 /// Route a tool call to the appropriate domain handler.
 ///
 /// Returns the JSON value that should be placed in the MCP `ToolCallResult`.
 pub fn dispatch(ctx: &HandlerContext, tool_name: &str, params: Value) -> Value {
-    let auth_denial = ctx
-        .storage
-        .with_connection(|conn| {
-            Ok(crate::mcp::permission::check_tool_authorization(
-                Some(conn),
-                tool_name,
-                &params,
-                ctx.principal.as_ref(),
-            ))
-        })
-        .unwrap_or_else(|_| {
-            crate::mcp::permission::check_tool_authorization(
-                None,
-                tool_name,
-                &params,
-                ctx.principal.as_ref(),
-            )
-        });
-
-    if let Some(denial) = auth_denial {
+    if let Some(denial) = crate::mcp::permission::check_dispatch_authorization(
+        &ctx.storage,
+        tool_name,
+        &params,
+        ctx.principal.as_ref(),
+    ) {
         return denial;
     }
 

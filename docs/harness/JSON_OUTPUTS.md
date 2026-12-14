@@ -142,6 +142,7 @@ to keep in process output. Examples:
 
 - `doctor.sh --json`
 - `sensors.sh status --json`
+- `sensors.sh verify-current --json`
 - read-only status or validation commands
 
 Use `artifacts` when output is large, reviewer-authored, log-like, or useful as
@@ -196,6 +197,8 @@ Suggested `sensors` fields:
   `baseline`, or `status`
 - `ci_status`: current CI/gate status from `.sensors-last`
 - `doctor_status`: result of the doctor check when available
+- `provenance`: the same object as the log row below, read from the stored snapshot.
+  Legacy snapshots without this metadata report a warning; a status query does not hash the current checkout.
 - `known_issue`: repo-relative known-issue path when an exclusion is active
 - `excluded_sensor`: excluded sensor name when an exclusion is active
 - `artifacts`: include `docs/harness/.sensors-last` when it is the source of
@@ -215,11 +218,25 @@ Suggested `.sensors-log` fields:
   `test_integration`, `test_integration_watch`, `wasm_target`,
   `wasm_all_targets`, `wasm_wasm_target`, `doc`, `ref_check`)
 - `exclusion`: `null` or a short `{sensor, known_issue, reason}` object
+- `provenance` (new rows): `{status, head_before, worktree_sha256_before, head_after, worktree_sha256_after}`.
+  `status` is `stable`, `changed`, or `unavailable`; the latter two fail the run even if the checks passed.
 - `artifacts`: repo-relative artifact pointers
 
 Rotation is part of the log contract. `sensors.sh` rotates `.sensors-log` before
 append when it reaches `SENSORS_LOG_MAX_BYTES` (default `1048576`) and keeps
 `SENSORS_LOG_ROTATIONS` generations (default `5`).
+
+## `sensors.sh verify-current --json`
+
+This read-only command returns the common envelope with `tool: "sensors"` and
+`mode: "verify-current"`. The human and JSON modes both return `0` only when
+the latest `.sensors-last` reports a clean full pass without exclusions and
+its stable start/end HEAD and worktree digest match the current checkout.
+Exit `1` covers a missing, malformed, incomplete, legacy, partial, excluded or
+stale receipt, or inability to compute current provenance. Usage errors or
+missing Python return `2` on stderr. There is no log fallback and no gate run.
+The result describes local correspondence, not authenticity or authorization.
+The historical `sensors.sh status --json` remains unchanged.
 
 ## `harness-stats.sh --json`
 

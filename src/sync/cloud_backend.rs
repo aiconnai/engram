@@ -56,16 +56,20 @@ impl CloudBackend {
                 Ok(output.e_tag().map(String::from))
             }
             #[cfg(test)]
-            CloudBackend::Fixture(store) => store.put(
-                CloudObject {
-                    size: body.len() as u64,
-                    body,
-                    metadata,
-                    last_modified: None,
-                    etag: None,
-                },
-                condition,
-            ),
+            CloudBackend::Fixture(store) => {
+                store.note_put_attempt();
+                store.wait_at_put_gate().await;
+                store.put(
+                    CloudObject {
+                        size: body.len() as u64,
+                        body,
+                        metadata,
+                        last_modified: None,
+                        etag: None,
+                    },
+                    condition,
+                )
+            }
         }
     }
 
@@ -122,9 +126,16 @@ impl CloudBackend {
                 })
             }
             #[cfg(test)]
-            CloudBackend::Fixture(store) => store.get().ok_or_else(|| {
-                EngramError::CloudStorage(format!("object not found at s3://{bucket}/{key}"))
-            }),
+            CloudBackend::Fixture(store) => {
+                if store.take_head_timeout() {
+                    return Err(EngramError::CloudStorage(
+                        "fixture metadata request timed out".to_string(),
+                    ));
+                }
+                store.get().ok_or_else(|| {
+                    EngramError::CloudStorage(format!("object not found at s3://{bucket}/{key}"))
+                })
+            }
         }
     }
 
@@ -164,7 +175,14 @@ impl CloudBackend {
                 }
             }
             #[cfg(test)]
-            CloudBackend::Fixture(store) => Ok(store.get().is_some()),
+            CloudBackend::Fixture(store) => {
+                if store.take_head_timeout() {
+                    return Err(EngramError::CloudStorage(
+                        "fixture metadata request timed out".to_string(),
+                    ));
+                }
+                Ok(store.get().is_some())
+            }
         }
     }
 }
@@ -174,10 +192,60 @@ impl CloudBackend {
 pub(super) struct InMemoryCloudStore {
     object: Arc<Mutex<Option<CloudObject>>>,
     revision: Arc<std::sync::atomic::AtomicU64>,
+    put_gate: Arc<Mutex<Option<Arc<PutGate>>>>,
+    put_attempts: Arc<std::sync::atomic::AtomicU64>,
+    head_timeout: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct PutGate {
+    pub(super) arrived: tokio::sync::Notify,
+    pub(super) resume: tokio::sync::Notify,
 }
 
 #[cfg(test)]
 impl InMemoryCloudStore {
+    pub(super) fn time_out_next_head(&self) {
+        self.head_timeout
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn take_head_timeout(&self) -> bool {
+        self.head_timeout
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(super) fn put_attempts(&self) -> u64 {
+        self.put_attempts.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn note_put_attempt(&self) {
+        self.put_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(super) fn gate_next_put(&self) -> Arc<PutGate> {
+        let gate = Arc::new(PutGate::default());
+        *self
+            .put_gate
+            .lock()
+            .expect("test gate lock is not poisoned") = Some(gate.clone());
+        gate
+    }
+
+    async fn wait_at_put_gate(&self) {
+        let gate = self
+            .put_gate
+            .lock()
+            .expect("test gate lock is not poisoned")
+            .take();
+        if let Some(gate) = gate {
+            gate.arrived.notify_one();
+            gate.resume.notified().await;
+        }
+    }
+
     pub(super) fn put(
         &self,
         mut object: CloudObject,

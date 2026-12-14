@@ -716,7 +716,7 @@ pub const TOOLS: &[ToolDef] = &[
         },
     ToolDef {
             name: "sync_delta",
-            description: "Get changes (delta) since a specific version. Returns created, updated, and deleted memories.",
+            description: "Get one page of created, updated, and deleted memories since a specific version. Pass the returned to_version as since_version until the cursor stops advancing, even if a page contains no changes. Apply each page idempotently and commit its cursor with the replica data. Fetching a page does not acknowledge it. After a restore, an ahead cursor, a deletion without an ID, or an event history gap, rebuild from a consistent snapshot and resume at the version read from that snapshot, not the live head. A numeric cursor cannot detect every restore or distinguish purged events from skipped event IDs.",
             schema: r#"{
                 "type": "object",
                 "properties": {
@@ -729,16 +729,16 @@ pub const TOOLS: &[ToolDef] = &[
         },
     ToolDef {
             name: "sync_state",
-            description: "Get or update sync state for a specific agent. Tracks what each agent has synced.",
+            description: "Read or explicitly set a global agent checkpoint. Requires access to all workspaces, even for your own agent_id. Stored tokens must use their own ID unless authorized for system administration. update_version requires write permission, including a write grant for any named scope. A checkpoint is advisory: fetching sync_delta never advances it.",
             schema: r#"{
                 "type": "object",
                 "properties": {
                     "agent_id": {"type": "string", "description": "Agent identifier"},
-                    "update_version": {"type": "integer", "description": "If provided, updates the agent's last synced version"}
+                    "update_version": {"type": "integer", "description": "Set only after committing replica data; from 0 through the current head. An explicit rewind is allowed."}
                 },
                 "required": ["agent_id"]
             }"#,
-            annotations: ToolAnnotations::read_only(),
+            annotations: ToolAnnotations::mutating(),
             tier: ToolTier::Advanced,
         },
     ToolDef {

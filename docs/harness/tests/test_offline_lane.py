@@ -20,9 +20,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 LANE = REPO_ROOT / "docs" / "harness" / "bin" / "run-offline-lane.sh"
 
 # Mirrors the exact floors of run-offline-lane.sh (the real suites' current counts).
-GOOD_COUNTS = {"unit": 76, "selftest": 18, "fixtures": 39, "live": 46, "gate": 39, "lane": 19,
+GOOD_COUNTS = {"unit": 76, "selftest": 18, "fixtures": 39, "live": 50, "gate": 39, "lane": 19,
                "sandbox": 54, "context": 50, "runner": 75, "merge": 50, "retention": 21,
-               "standing": 52}
+               "standing": 52, "provenance": 27}
 
 
 def unittest_source(n: int, skip: bool = False) -> str:
@@ -62,6 +62,7 @@ class OfflineLaneContract(unittest.TestCase):
                  unittest_source(c["merge"], over.get("merge_skip", False)))
         self.put("docs/harness/tests/test_retention.py", unittest_source(c["retention"], over.get("retention_skip", False)))
         self.put("docs/harness/tests/test_standing_checks.py", unittest_source(c["standing"], over.get("standing_skip", False)))
+        self.put("docs/harness/tests/test_sensors_provenance.py", unittest_source(c["provenance"]))
         self.put("docs/harness/tests/test_scope.py", unittest_source(0))
         self.put("docs/harness/tests/test_evidence_integrity.py", unittest_source(0))
         passed, failed = c["selftest"], over.get("self_failed", 0)
@@ -86,7 +87,7 @@ class OfflineLaneContract(unittest.TestCase):
     def test_all_components_green_passes_and_reports_counts(self):
         rc, out, err = self.run_lane()
         self.assertEqual(rc, 0, out + err)
-        self.assertIn("OFFLINE_LANE: PASS components=12 checks=", out)
+        self.assertIn("OFFLINE_LANE: PASS components=13 checks=", out)
 
     def test_zero_tests_is_a_failure(self):
         self.write_stubs(unit=0)
@@ -165,8 +166,14 @@ class OfflineLaneContract(unittest.TestCase):
         names = {"unit": "validator_unit", "selftest": "validator_self", "fixtures": "fixtures",
                  "live": "live_state", "gate": "review_gate", "lane": "lane_contract",
                  "sandbox": "sandbox_unit", "context": "context_budget", "runner": "runner_unit",
-                 "merge": "merge_gate", "retention": "retention", "standing": "standing_checks"}
+                 "merge": "merge_gate", "retention": "retention", "standing": "standing_checks",
+                 "provenance": "sensors_provenance"}
         self.assertEqual(sorted(names), sorted(GOOD_COUNTS))
+        loader = unittest.TestLoader()
+        actual = loader.discover(str(LANE.parent.parent / "tests"),
+                                 pattern="test_sensors_provenance.py")
+        self.assertFalse(loader.errors)
+        self.assertEqual(GOOD_COUNTS["provenance"], actual.countTestCases())
         for key, component in names.items():
             with self.subTest(component):
                 self.write_stubs(**{key: GOOD_COUNTS[key] - 1})

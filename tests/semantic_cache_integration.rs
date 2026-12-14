@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 
 use engram::auth::{PermissionSet, TokenClaims, TransportPrincipal, UserId};
-use engram::embedding::{create_embedder, EmbeddingCache};
+use engram::embedding::{create_embedder, Embedder, EmbeddingCache};
 use engram::mcp::handlers::{self, memory_crud, retrieval, search};
 use engram::search::{
     AdaptiveCacheConfig, CacheFilterParams, FuzzyEngine, SearchConfig, SearchResultCache,
@@ -448,4 +448,152 @@ fn search_cache_is_not_a_side_channel_between_principals() {
     assert_eq!(denied["error"]["code"], "permission_denied", "{denied}");
     let own = search::memory_search(&ctx, json!({"query": "zebracorn", "workspace": "tenant-b"}));
     assert!(!own.to_string().contains("roadmap"), "{own}");
+}
+
+struct CountingEmbedder {
+    dimensions: usize,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingEmbedder {
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Embedder for CountingEmbedder {
+    fn embed(&self, _text: &str) -> engram::error::Result<Vec<f32>> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Both distinct test queries must match semantically without relying on
+        // the tokenization or similarity behavior of any real provider.
+        Ok(vec![1.0; self.dimensions])
+    }
+
+    fn dimensions(&self) -> usize {
+        self.dimensions
+    }
+
+    fn model_name(&self) -> &str {
+        "cache-compatibility-test"
+    }
+}
+
+#[test]
+fn search_cache_hit_wire_compatibility() {
+    let mut ctx = test_ctx();
+    for (workspace, tag, content) in [
+        ("tenant-a", "roadmap", "cachecompat notes"),
+        ("tenant-a", "roadmap", "cachecompat release milestones"),
+        (
+            "tenant-a",
+            "roadmap",
+            "cachecompat quarterly planning meeting",
+        ),
+        (
+            "tenant-b",
+            "roadmap",
+            "cachecompat schedule across both teams",
+        ),
+        (
+            "tenant-a",
+            "private",
+            "cachecompat personal notes for tomorrow",
+        ),
+    ] {
+        let created = memory_crud::memory_create(
+            &ctx,
+            json!({"content": content, "workspace": workspace, "tags": [tag]}),
+        );
+        assert!(created["id"].is_i64(), "seed failed: {created}");
+    }
+
+    let embedder = Arc::new(CountingEmbedder {
+        dimensions: ctx.embedder.dimensions(),
+        calls: 0.into(),
+    });
+    ctx.embedder = embedder.clone();
+
+    // Cover both response shapes and both fresh-search formatting branches.
+    for global in [false, true] {
+        ctx.principal = (!global).then(|| reader("tenant-a"));
+        let mut params = json!({
+            "query": "cachecompat", "global": global, "strategy": "keyword",
+            "rerank": global, "policy_rerank": true, "tags": ["roadmap"], "offset": 1, "limit": 2,
+        });
+        if !global {
+            params["workspace"] = json!("tenant-a");
+        }
+
+        let before = ctx.search_cache.stats();
+        let calls = embedder.calls();
+        let fresh = search::memory_search(&ctx, params.clone());
+        let rows = fresh.as_array().expect("fresh results array");
+        assert_eq!(rows.len(), 2, "{params}: {fresh}");
+        for row in rows {
+            assert_eq!(
+                row.as_object().expect("result object").len(),
+                if global { 4 } else { 3 }
+            );
+            assert!(row["memory"]["id"].is_i64() && row["score"].is_number());
+            assert_eq!(row["match_info"]["strategy"], "keyword_only");
+            assert_eq!(row["memory"]["tags"], json!(["roadmap"]));
+            if global {
+                assert_eq!(row["workspace"], row["memory"]["workspace"]);
+            } else {
+                assert_eq!(row["memory"]["workspace"], "tenant-a");
+                assert!(row.get("workspace").is_none());
+            }
+        }
+        assert_eq!(embedder.calls(), calls + 1);
+
+        let mut exact = params.clone();
+        exact["query"] = json!(" CACHECOMPAT ");
+        assert_eq!(search::memory_search(&ctx, exact), fresh, "exact page");
+        assert_eq!(embedder.calls(), calls + 1);
+
+        let mut semantic = params.clone();
+        semantic["query"] = json!("cachecompat roadmap");
+        assert_eq!(
+            search::memory_search(&ctx, semantic),
+            fresh,
+            "semantic page"
+        );
+        assert_eq!(embedder.calls(), calls + 2);
+        let hits = ctx.search_cache.stats();
+        assert_eq!(hits.exact_hits, before.exact_hits + 1);
+        assert_eq!(hits.semantic_hits, before.semantic_hits + 1);
+        assert_eq!(hits.entries, before.entries + 1);
+
+        let mut bypass = params.clone();
+        bypass["skip_cache"] = json!(true);
+        assert_eq!(search::memory_search(&ctx, bypass), fresh, "uncached page");
+
+        let mut explain = params.clone();
+        explain["explain"] = json!(true);
+        let explanation = search::memory_search(&ctx, explain);
+        assert_eq!(explanation["reranked"], global);
+        assert_eq!(
+            explanation["results"]
+                .as_array()
+                .expect("explained page")
+                .len(),
+            2
+        );
+
+        let mut policy_explain = params.clone();
+        policy_explain["policy_explain"] = json!(true);
+        let policy = search::memory_search(&ctx, policy_explain);
+        assert!(policy[0]["policy"].is_object(), "{policy}");
+
+        let mut past_end = params.clone();
+        past_end["offset"] = json!(10);
+        assert_eq!(search::memory_search(&ctx, past_end), json!([]));
+
+        let mut other_tag = params;
+        other_tag["tags"] = json!(["private"]);
+        assert_eq!(search::memory_search(&ctx, other_tag), json!([]));
+        assert_eq!(embedder.calls(), calls + 7);
+        assert_eq!(ctx.search_cache.stats().hits, hits.hits);
+    }
 }

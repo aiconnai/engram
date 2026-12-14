@@ -933,8 +933,8 @@ fi
 
 # Churn-free live-state enforcement on the real progress.md (H6): required fields, active plan, authoritative
 # review, reconciliation rows and a well-formed Last commit id. Ancestry is verified when possible; a shallow clone or
-# a SHA-rewriting merge (squash/rebase) is a WARN here, never a failure. The strict check (HEAD/parent + sensors
-# timestamp, `check-live-state.sh --progress docs/harness/progress.md`) stays the task-closing check.
+# a SHA-rewriting merge (squash/rebase) is a WARN here, never a failure. The strict check (HEAD/parent or approved baseline +
+# current full receipt, `check-live-state.sh --progress docs/harness/progress.md`) stays the task-closing check.
 if [ -f docs/harness/bin/check-live-state.sh ] && [ -f docs/harness/progress.md ]; then
   if LIVE_STATE_OUTPUT="$(bash docs/harness/bin/check-live-state.sh --progress docs/harness/progress.md --structural 2>&1)"; then
     LIVE_STATE_ANCESTRY="$(printf '%s\n' "$LIVE_STATE_OUTPUT" | sed -n 's/^ancestor_check=//p' | head -1)"

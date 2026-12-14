@@ -275,6 +275,61 @@ async fn worker_pull_refuses_to_overwrite_its_own_live_database() {
 }
 
 #[tokio::test]
+async fn worker_bidirectional_refuses_divergent_remote_snapshot() {
+    assert_bidirectional_refuses_transfer(false).await;
+}
+
+#[tokio::test]
+async fn worker_bidirectional_refuses_transfer_on_metadata_timeout() {
+    assert_bidirectional_refuses_transfer(true).await;
+}
+
+async fn assert_bidirectional_refuses_transfer(time_out_metadata: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("local.db");
+    let remote = dir.path().join("remote.db");
+    write(&local, b"local snapshot");
+    write(&remote, b"divergent remote snapshot");
+
+    let store = InMemoryCloudStore::default();
+    let cloud = CloudStorage::test_fixture_plaintext("bucket", "p.db", store.clone());
+    cloud.upload(&remote).await.unwrap();
+    let original = store.snapshot().unwrap();
+    let put_attempts = store.put_attempts();
+    if time_out_metadata {
+        store.time_out_next_head();
+    }
+
+    let conn = state_conn();
+    let worker = SyncWorker::start_with_cloud(local.clone(), cloud, 50, conn.clone());
+    worker
+        .sync(SyncDirection::Bidirectional, time_out_metadata)
+        .await
+        .unwrap();
+    // Stop is ordered behind the command and acknowledges completion. It must
+    // not overwrite either snapshot after a conflict or failed metadata read.
+    worker.stop().await.unwrap();
+    let status = get_sync_status(&conn.lock()).unwrap();
+    let error = status.last_error.as_deref().expect("failed reconciliation");
+    let expected = if time_out_metadata {
+        "timed out"
+    } else {
+        "conflict"
+    };
+    assert!(error.contains(expected), "{error}");
+    assert!(!status.is_syncing && status.last_sync.is_none());
+    assert_eq!(
+        store.put_attempts(),
+        put_attempts,
+        "unexpected upload attempt"
+    );
+    let after = store.snapshot().unwrap();
+    assert_eq!(after.etag, original.etag);
+    assert_eq!(after.body, original.body);
+    assert_eq!(std::fs::read(&local).unwrap(), b"local snapshot");
+}
+
+#[tokio::test]
 async fn upload_refuses_a_target_with_hot_sqlite_side_files() {
     let store = InMemoryCloudStore::default();
     let cloud = CloudStorage::test_fixture_plaintext("bucket", "path.db", store.clone());
@@ -400,6 +455,74 @@ async fn worker_push_snapshots_live_database_without_dropping_wal_or_failing_on_
         .query_row("SELECT v FROM worker_probe", [], |r| r.get(0))
         .unwrap();
     assert_eq!(value, "live-wal-row");
+    worker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn worker_push_only_acknowledges_pending_changes_in_its_snapshot() {
+    use crate::storage::{
+        queries::get_memory_readonly, sqlite_backend::SqliteBackend, StorageBackend,
+    };
+    use crate::types::{CreateMemoryInput, StorageConfig, StorageMode};
+
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live.db");
+    let writer = SqliteBackend::new(StorageConfig {
+        db_path: live.to_str().unwrap().to_string(),
+        storage_mode: StorageMode::Local,
+        cloud_uri: None,
+        encrypt_cloud: false,
+        confidence_half_life_days: 30.0,
+        auto_sync: false,
+        sync_debounce_ms: 50,
+    })
+    .unwrap();
+    let create = |content: &str| {
+        writer
+            .create_memory(CreateMemoryInput {
+                content: content.to_string(),
+                defer_embedding: true,
+                ..CreateMemoryInput::default()
+            })
+            .unwrap()
+            .id
+    };
+    let included = create("Included in the first snapshot");
+    create("Also included in the first snapshot");
+    let conn = Arc::new(PlMutex::new(rusqlite::Connection::open(&live).unwrap()));
+    assert_eq!(get_sync_status(&conn.lock()).unwrap().pending_changes, 2);
+
+    let store = InMemoryCloudStore::default();
+    let put_gate = store.gate_next_put();
+    let cloud = CloudStorage::test_fixture_plaintext("bucket", "p.db", store.clone());
+    let worker = SyncWorker::start_with_cloud(live, cloud, 50, conn.clone());
+    worker.sync(SyncDirection::Push, false).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), put_gate.arrived.notified())
+        .await
+        .expect("snapshot should reach the offline cloud boundary");
+
+    let later = create("Committed while the first snapshot was uploading");
+    assert_eq!(get_sync_status(&conn.lock()).unwrap().pending_changes, 3);
+    put_gate.resume.notify_one();
+    wait_until(|| get_sync_status(&conn.lock()).unwrap().last_sync.is_some()).await;
+
+    let reader = CloudStorage::test_fixture_plaintext("bucket", "p.db", store);
+    let restored = dir.path().join("restored.db");
+    reader.download(&restored).await.unwrap();
+    {
+        let copy = rusqlite::Connection::open(&restored).unwrap();
+        assert!(get_memory_readonly(&copy, included).is_ok());
+        assert!(matches!(
+            get_memory_readonly(&copy, later),
+            Err(EngramError::NotFound(_))
+        ));
+    }
+    assert_eq!(get_sync_status(&conn.lock()).unwrap().pending_changes, 1);
+
+    worker.sync(SyncDirection::Push, false).await.unwrap();
+    wait_until(|| get_sync_status(&conn.lock()).unwrap().pending_changes == 0).await;
+    reader.download(&restored).await.unwrap();
+    assert!(get_memory_readonly(&rusqlite::Connection::open(&restored).unwrap(), later).is_ok());
     worker.stop().await.unwrap();
 }
 

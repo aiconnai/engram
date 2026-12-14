@@ -1,9 +1,10 @@
 //! Memory creation tools (create, seed, daily, episodic, procedural, section, batch-create).
+use rusqlite::params;
 use serde_json::{json, Value};
 
 use super::super::HandlerContext;
-use crate::embedding::{enqueue_embedding_job, persist_computed_embedding};
-use crate::error::Result;
+use crate::embedding::{enqueue_embedding_job, get_embedding, persist_computed_embedding};
+use crate::error::{EngramError, Result};
 use crate::mcp::error::ToolError;
 use crate::mcp::progress::ProgressReporterExt;
 use crate::realtime::RealtimeEvent;
@@ -14,9 +15,14 @@ use crate::types::*;
 /// Mirror a persisted embedding into the in-memory vector index. HNSW is
 /// opt-in (`SearchConfig::hnsw_enabled`): when disabled, semantic search uses
 /// the exact SQLite scan and the index must not be built, so this is a no-op.
-fn index_embedding(ctx: &HandlerContext, memory_id: i64, embedding: &[f32]) {
+pub(super) fn index_embedding(ctx: &HandlerContext, memory_id: i64) {
     if ctx.search_config.hnsw_enabled {
-        ctx.hnsw_index.write().insert(memory_id, embedding);
+        crate::search::hnsw_sync::refresh_hnsw_ids_logged(
+            &ctx.storage,
+            &ctx.hnsw_index,
+            ctx.embedder.model_name(),
+            &[memory_id],
+        );
     }
 }
 
@@ -31,10 +37,6 @@ fn index_embedding(ctx: &HandlerContext, memory_id: i64, embedding: &[f32]) {
 /// `pending` job: health reports the backlog and the background drain converges
 /// it. Failures are logged, not returned, to keep the create response unchanged.
 fn embed_after_commit(ctx: &HandlerContext, memory: &Memory) {
-    if memory.has_embedding {
-        // Dedup (skip/merge) returned an already-embedded memory: nothing to do.
-        return;
-    }
     crate::observability::record_provider_call(crate::observability::ProviderCall::Embedding);
     let embedding = match ctx.embedder.embed(&memory.content) {
         Ok(embedding) => embedding,
@@ -55,7 +57,7 @@ fn embed_after_commit(ctx: &HandlerContext, memory: &Memory) {
     match ctx.storage.with_transaction(|conn| {
         persist_computed_embedding(conn, memory.id, &memory.content, &embedding, model)
     }) {
-        Ok(true) => index_embedding(ctx, memory.id, &embedding),
+        Ok(true) => index_embedding(ctx, memory.id),
         Ok(false) => tracing::warn!(
             memory_id = memory.id,
             "Immediate embedding not persisted (memory changed or job already settled); \
@@ -69,158 +71,277 @@ fn embed_after_commit(ctx: &HandlerContext, memory: &Memory) {
     }
 }
 
-/// Persist a new memory in a single transaction (`defer_embedding` aware).
-///
-/// Only local writes happen here: the memory insert, the queue job for
-/// `defer_embedding = true` (atomic with the insert, so a memory promised to
-/// the queue can never exist without its job) and the audit event. Nothing
-/// outside the database is touched, so a failed commit leaves no trace in
-/// process memory either; vocabulary, vector index, caches and realtime events
-/// are updated by the caller after the commit succeeded.
-fn insert_memory_transaction(ctx: &HandlerContext, input: &CreateMemoryInput) -> Result<Memory> {
-    ctx.storage.with_transaction(|conn| {
-        let memory = create_memory(conn, input)?;
-        if input.defer_embedding {
-            enqueue_embedding_job(conn, memory.id)?;
+/// Evict obsolete hits and report whether workspace-wide invalidation is needed.
+/// A different SQLite open may have already embedded the memory, or replaced
+/// its vector, without updating this graph. Never queue or compute an embedding.
+fn recover_dedup_embedding(ctx: &HandlerContext, memory: &Memory) -> bool {
+    if ctx
+        .principal
+        .as_ref()
+        .is_some_and(|principal| !principal.allows_workspace(Some(memory.workspace.as_str())))
+    {
+        return false;
+    }
+    let repaired = ctx.storage.with_connection(|conn| {
+        let snapshot = conn.unchecked_transaction()?;
+        // Use a fresh, coherent snapshot after the dedup transaction. An
+        // embedding row can outlive its content while a new job is pending.
+        let live: bool = snapshot.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memories
+              WHERE id = ? AND content = ? AND workspace = ?
+                AND scope_type = ? AND scope_id IS ?
+                AND has_embedding = 1 AND valid_to IS NULL
+                AND EXISTS (SELECT 1 FROM embeddings e WHERE e.memory_id = memories.id
+                            AND e.model = ? AND e.dimensions = ?)
+                AND (expires_at IS NULL OR expires_at > ?))",
+            params![
+                memory.id,
+                memory.content,
+                memory.workspace,
+                memory.scope.scope_type(),
+                memory.scope.scope_id(),
+                ctx.embedder.model_name(),
+                ctx.embedder.dimensions(),
+                chrono::Utc::now().to_rfc3339(),
+            ],
+            |row| row.get(0),
+        )?;
+        if !live {
+            snapshot.commit()?;
+            // A peer may have rewritten the content or changed vector spaces.
+            // Discard hits for this ID even without a graph delta. Preserve
+            // cached misses while a deferred job is still pending.
+            ctx.search_cache.invalidate_for_memory(memory.id);
+            return Ok(false);
         }
+        // A peer can complete the job without notifying our linear search
+        // cache. No graph delta exists to signal that a cached miss is stale.
+        if !ctx.search_config.hnsw_enabled {
+            snapshot.commit()?;
+            return Ok(true);
+        }
+        let embedding = get_embedding(&snapshot, memory.id)?;
+        snapshot.commit()?;
+        // Keep the connection lock through publication so a writer using the
+        // same Storage cannot invalidate the row between read and mirror.
+        Ok(embedding.is_some_and(|embedding| {
+            ctx.hnsw_index
+                .write()
+                .insert_if_changed(memory.id, &embedding)
+        }))
+    });
+    match repaired {
+        Ok(changed) => changed,
+        Err(e) => {
+            tracing::warn!(
+                memory_id = memory.id,
+                error = %crate::observability::redact::redacted(&e),
+                "Could not recover persisted embedding for the local vector index"
+            );
+            // An unavailable snapshot cannot establish cache freshness.
+            true
+        }
+    }
+}
+
+/// Never infer a target's grant from caller-supplied metadata. Keep the
+/// transport identity (or stdio agent) and check the authoritative column.
+/// Runs before the target's ID or content can be returned or merged.
+fn authorize_duplicate(
+    conn: &rusqlite::Connection,
+    ctx: &HandlerContext,
+    agent: Option<&str>,
+    memory: &Memory,
+) -> Result<()> {
+    let principal = ctx.principal.as_ref();
+    if principal.is_some_and(|p| !p.allows_workspace(Some(&memory.workspace))) {
+        return Err(EngramError::Unauthorized(
+            "Duplicate target not authorized".into(),
+        ));
+    }
+    let Some(agent) = agent else {
+        // Stdio callers without an agent own their store and administrators
+        // bypass grants; a stored token without its own identity has none.
+        if principal.is_some_and(crate::mcp::permission::requires_agent_identity) {
+            return Err(EngramError::Unauthorized(
+                "Duplicate target not authorized".into(),
+            ));
+        }
+        return Ok(());
+    };
+    let path: String = conn.query_row(
+        "SELECT scope_path FROM memories WHERE id=? AND workspace=? AND valid_to IS NULL",
+        params![memory.id, memory.workspace],
+        |row| row.get(0),
+    )?;
+    let target = json!({"agent_id":agent,"scope_path":path});
+    if path.trim().is_empty()
+        || crate::mcp::permission::check_scope_authorization(
+            conn,
+            "memory_create",
+            &target,
+            principal,
+        )
+        .is_some()
+    {
+        return Err(EngramError::Unauthorized(
+            "Duplicate target not authorized".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Persist the dedup decision and its local side effects together. No provider
+/// call or process-local state change is allowed under the write lock.
+fn create_memory_transaction(
+    ctx: &HandlerContext,
+    input: &CreateMemoryInput,
+    semantic_merge: Option<&SemanticMatch>,
+    agent: Option<&str>,
+) -> Result<CreateMemoryOutcome> {
+    ctx.storage.with_transaction(|conn| {
+        let outcome = match semantic_merge {
+            Some(candidate) => {
+                let current = reload_semantic_duplicate(
+                    conn,
+                    &candidate.memory,
+                    &candidate.model,
+                    &candidate.query_embedding,
+                    candidate.threshold,
+                )?;
+                authorize_duplicate(conn, ctx, agent, &current)?;
+                merge_existing_memory(conn, current, input)?
+            }
+            None => {
+                create_memory_guarded(conn, input, |m| authorize_duplicate(conn, ctx, agent, m))?
+            }
+        };
+        let (memory, event_type, params) = match &outcome {
+            CreateMemoryOutcome::Created(memory) => {
+                if input.defer_embedding {
+                    enqueue_embedding_job(conn, memory.id)?;
+                }
+                (memory, "memory_created", json!({}))
+            }
+            CreateMemoryOutcome::Merged { memory, fields } => {
+                (memory, "memory_updated", json!({"fields_changed": fields}))
+            }
+            CreateMemoryOutcome::Skipped(_) => return Ok(outcome),
+        };
+
         let op_id = uuid::Uuid::new_v4().to_string();
         emit_best_effort(
             conn,
             &EnrichmentEvent {
                 operation_id: &op_id,
-                event_type: "memory_created",
+                event_type,
                 memory_id: Some(memory.id),
                 version_id: None,
                 triggered_by: "memory_create",
                 agent_id: None,
                 workspace: Some(memory.workspace.as_str()),
-                params: json!({}),
+                params,
                 outcome: json!({"id": memory.id}),
                 status: "completed",
                 dry_run: false,
             },
         );
-        Ok(memory)
+        Ok(outcome)
     })
 }
 
-/// Mirror an already-persisted embedding into the vector index (deferred path:
-/// dedup may have returned an existing, already embedded memory).
-fn mirror_existing_embedding(ctx: &HandlerContext, memory: &Memory) {
-    match ctx
-        .storage
-        .with_connection(|conn| crate::embedding::get_embedding(conn, memory.id))
-    {
-        Ok(Some(emb)) => index_embedding(ctx, memory.id, &emb),
-        Ok(None) => {}
-        Err(e) => tracing::warn!(
-            memory_id = memory.id,
-            error = %crate::observability::redact::redacted(&e),
-            "Could not read existing embedding for the vector index"
-        ),
-    }
+struct SemanticMatch {
+    model: String,
+    memory: Memory,
+    similarity: f32,
+    query_embedding: Vec<f32>,
+    threshold: f32,
 }
 
-/// `dedup_mode = merge`: fold the new input's tags/metadata/ttl into the
-/// existing memory inside one transaction.
-fn merge_into_existing(
+fn find_semantic_match(
     ctx: &HandlerContext,
-    existing: &Memory,
+    agent: Option<&str>,
     input: &CreateMemoryInput,
-) -> Value {
-    let merge_result = ctx.storage.with_transaction(|conn| {
-        let mut merged_tags = existing.tags.clone();
-        for tag in &input.tags {
-            if !merged_tags.contains(tag) {
-                merged_tags.push(tag.clone());
-            }
-        }
+) -> Result<Option<SemanticMatch>> {
+    let Some(threshold) = input
+        .dedup_threshold
+        .filter(|_| input.dedup_mode != DedupMode::Allow)
+    else {
+        return Ok(None);
+    };
+    let workspace = normalize_create_workspace(input.workspace.as_deref())?;
+    let model = ctx.embedder.model_name().to_owned();
+    let Ok(query_embedding) = ctx.embedder.embed(&input.content) else {
+        // Preserve the exact-hash fallback if the provider is unavailable.
+        return Ok(None);
+    };
 
-        let mut merged_metadata = existing.metadata.clone();
-        for (key, value) in &input.metadata {
-            merged_metadata.insert(key.clone(), value.clone());
-        }
-
-        let update_input = UpdateMemoryInput {
-            content: None,
-            memory_type: None,
-            tags: Some(merged_tags),
-            metadata: Some(merged_metadata),
-            importance: input.importance,
-            scope: None,
-            ttl_seconds: input.ttl_seconds,
-            event_time: None,
-            trigger_pattern: None,
-            media_url: input.media_url.clone().map(Some),
-        };
-
-        update_memory(conn, existing.id, &update_input)
-    });
-
-    match merge_result {
-        Ok(memory) => json!(memory),
-        Err(e) => json!({"error": e.to_string()}),
+    if query_embedding.is_empty()
+        || query_embedding.len() != ctx.embedder.dimensions()
+        || !query_embedding.iter().all(|x| x.is_finite())
+    {
+        return Ok(None);
     }
+
+    ctx.storage.with_connection(|conn| {
+        // A deferred read snapshot makes row, embedding and tags consistent for
+        // Skip/Reject without taking a write lock. Merge must still revalidate.
+        let snapshot = conn.unchecked_transaction()?;
+        let candidate = find_similar_by_embedding_for_model(
+            &snapshot,
+            &query_embedding,
+            &input.scope,
+            Some(&workspace),
+            threshold,
+            Some(&model),
+        )?;
+        if let Some((memory, _)) = &candidate {
+            authorize_duplicate(&snapshot, ctx, agent, memory)?;
+        }
+        snapshot.commit()?;
+        Ok(candidate.map(|(memory, similarity)| SemanticMatch {
+            model,
+            memory,
+            similarity,
+            query_embedding,
+            threshold,
+        }))
+    })
 }
 
 pub fn memory_create(ctx: &HandlerContext, params: Value) -> Value {
-    use crate::storage::queries::find_similar_by_embedding;
-
+    let agent = crate::mcp::permission::extract_agent_id(&params, ctx.principal.as_ref())
+        .map(str::to_owned);
     let input: CreateMemoryInput = match serde_json::from_value(params) {
         Ok(i) => i,
         Err(e) => return ToolError::invalid_params(e.to_string()).into_value(),
     };
 
-    // Semantic deduplication
-    if input.dedup_mode != DedupMode::Allow {
-        if let Some(threshold) = input.dedup_threshold {
-            if let Ok(query_embedding) = ctx.embedder.embed(&input.content) {
-                let workspace = input.workspace.as_deref();
-                let similar_result = ctx.storage.with_connection(|conn| {
-                    find_similar_by_embedding(
-                        conn,
-                        &query_embedding,
-                        &input.scope,
-                        workspace,
-                        threshold,
-                    )
-                });
-
-                if let Ok(Some((existing, similarity))) = similar_result {
-                    match input.dedup_mode {
-                        DedupMode::Reject => {
-                            return ToolError::conflict(format!(
-                                "Similar memory detected (id={}, similarity={:.3}). Use dedup_mode='allow' to create anyway.",
-                                existing.id, similarity
-                            ))
-                            .with_details(json!({
-                                "existing_id": existing.id,
-                                "similarity": similarity
-                            }))
-                            .into_value();
-                        }
-                        DedupMode::Skip => {
-                            return json!(existing);
-                        }
-                        DedupMode::Merge => return merge_into_existing(ctx, &existing, &input),
-                        DedupMode::Allow => {}
-                    }
-                }
-            }
+    let semantic = match find_semantic_match(ctx, agent.as_deref(), &input) {
+        Ok(candidate) => candidate,
+        Err(e @ EngramError::Unauthorized(_)) => return ToolError::from(e).into_value(),
+        Err(e) => return json!({"error": e.to_string()}),
+    };
+    let semantic_merge = match (input.dedup_mode, semantic.as_ref()) {
+        (DedupMode::Reject, Some(candidate)) => {
+            let id = candidate.memory.id;
+            let similarity = candidate.similarity;
+            return ToolError::conflict(format!(
+                "Similar memory detected (id={id}, similarity={similarity:.3}). Use dedup_mode='allow' to create anyway."
+            ))
+            .with_details(json!({"existing_id": id, "similarity": similarity}))
+            .into_value();
         }
-    }
+        (DedupMode::Skip, Some(candidate)) => return json!(candidate.memory),
+        (DedupMode::Merge, candidate) => candidate,
+        _ => None,
+    };
 
-    let result = insert_memory_transaction(ctx, &input);
-
-    match result {
-        Ok(memory) => {
+    match create_memory_transaction(ctx, &input, semantic_merge, agent.as_deref()) {
+        Ok(CreateMemoryOutcome::Created(memory)) => {
             // Committed: only now touch process-local derived state.
             ctx.fuzzy_engine.lock().add_to_vocabulary(&memory.content);
-            if input.defer_embedding {
-                // The job drains in the background; if the memory already has an
-                // embedding (dedup returned an existing one), mirror it.
-                mirror_existing_embedding(ctx, &memory);
-            } else {
+            if !input.defer_embedding {
                 embed_after_commit(ctx, &memory);
             }
             ctx.search_cache
@@ -234,6 +355,32 @@ pub fn memory_create(ctx: &HandlerContext, params: Value) -> Value {
             }
             json!(memory)
         }
+        Ok(CreateMemoryOutcome::Skipped(memory)) => {
+            if input.defer_embedding && recover_dedup_embedding(ctx, &memory) {
+                ctx.search_cache
+                    .invalidate_for_workspace(Some(memory.workspace.as_str()));
+            }
+            json!(memory)
+        }
+        Ok(CreateMemoryOutcome::Merged { memory, fields }) => {
+            if input.defer_embedding && semantic_merge.is_none() {
+                recover_dedup_embedding(ctx, &memory);
+            }
+            // Tags/metadata can make this memory join a cached result set
+            // where it was previously absent, so invalidate by workspace.
+            ctx.search_cache
+                .invalidate_for_workspace(Some(memory.workspace.as_str()));
+            if let Some(ref manager) = ctx.realtime {
+                manager.broadcast(RealtimeEvent::memory_updated(
+                    memory.id,
+                    fields,
+                    memory.workspace.clone(),
+                ));
+            }
+            json!(memory)
+        }
+        Err(e @ EngramError::Unauthorized(_)) => ToolError::from(e).into_value(),
+        Err(EngramError::Conflict(message)) => ToolError::conflict(message).into_value(),
         Err(e) => json!({"error": e.to_string()}),
     }
 }
@@ -684,7 +831,6 @@ pub fn memory_create_section(ctx: &HandlerContext, params: Value) -> Value {
 }
 
 pub fn memory_create_batch(ctx: &HandlerContext, params: Value) -> Value {
-    use crate::storage::create_memory;
     use crate::storage::queries::{BatchCreateResult, BatchError};
 
     let memories = match params.get("memories").and_then(|v| v.as_array()) {
@@ -717,8 +863,10 @@ pub fn memory_create_batch(ctx: &HandlerContext, params: Value) -> Value {
     let result = ctx.storage.with_transaction(|conn| {
         let mut created = Vec::new();
         let mut failed = Vec::new();
-        // Ids of items that asked for background embedding (`defer_embedding`).
-        let mut deferred_ids = std::collections::HashSet::new();
+        // The same memory ID may appear twice in the batch with different
+        // outcomes. Only entries that inserted own immediate embedding.
+        let mut immediate_indices = Vec::new();
+        let mut changed_workspaces = std::collections::HashSet::new();
 
         for (index, m) in memories.iter().enumerate() {
             let step_num = (index + 1) as u64;
@@ -739,20 +887,34 @@ pub fn memory_create_batch(ctx: &HandlerContext, params: Value) -> Value {
                 }
             };
 
-            match create_memory(conn, &input) {
-                Ok(memory) => {
-                    if input.defer_embedding {
-                        // Atomic with the item's insert: an enqueue failure aborts
-                        // the whole batch transaction rather than orphaning it.
-                        enqueue_embedding_job(conn, memory.id)?;
-                        deferred_ids.insert(memory.id);
+            let agent = crate::mcp::permission::extract_agent_id(&params, ctx.principal.as_ref())
+                .or_else(|| crate::mcp::permission::extract_agent_id(m, ctx.principal.as_ref()));
+            match create_memory_guarded(conn, &input, |target| {
+                authorize_duplicate(conn, ctx, agent, target)
+            }) {
+                Ok(outcome) => {
+                    match &outcome {
+                        CreateMemoryOutcome::Created(memory) => {
+                            if input.defer_embedding {
+                                // Atomic with the item's insert: an enqueue failure
+                                // aborts the batch transaction rather than orphaning it.
+                                enqueue_embedding_job(conn, memory.id)?;
+                            } else {
+                                immediate_indices.push(created.len());
+                            }
+                            changed_workspaces.insert(memory.workspace.clone());
+                        }
+                        CreateMemoryOutcome::Merged { memory, .. } => {
+                            changed_workspaces.insert(memory.workspace.clone());
+                        }
+                        CreateMemoryOutcome::Skipped(_) => {}
                     }
                     ctx.reporter().step(
                         step_num,
                         total,
                         format!("Created batch memory {step_num}/{total}"),
                     );
-                    created.push(memory);
+                    created.push(outcome.into_memory());
                 }
                 Err(e) => {
                     ctx.reporter().step(
@@ -776,18 +938,18 @@ pub fn memory_create_batch(ctx: &HandlerContext, params: Value) -> Value {
                 created,
                 failed,
             },
-            deferred_ids,
+            immediate_indices,
+            changed_workspaces,
         ))
     });
 
     match result {
-        Ok((batch, deferred_ids)) => {
-            for memory in batch
-                .created
-                .iter()
-                .filter(|memory| !deferred_ids.contains(&memory.id))
-            {
-                embed_after_commit(ctx, memory);
+        Ok((batch, immediate_indices, changed_workspaces)) => {
+            for index in immediate_indices {
+                embed_after_commit(ctx, &batch.created[index]);
+            }
+            for workspace in changed_workspaces {
+                ctx.search_cache.invalidate_for_workspace(Some(&workspace));
             }
 
             ctx.reporter().complete(

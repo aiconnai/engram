@@ -6,8 +6,9 @@ usage() {
   cat <<'EOF'
 Usage: bash docs/harness/bin/check-live-state.sh --progress PROGRESS_PATH [--structural [--require-ancestor]]
 
-Default (strict): Last commit must be HEAD, its first parent or an approved live-state baseline, and
-Last sensors must match docs/harness/.sensors-last. This is the check that closes a task.
+Default (strict): check tracked docs/harness/progress.md. Last commit must be HEAD, its first parent
+or an approved live-state baseline. Last sensors must point to docs/harness/.sensors-last, and
+sensors.sh verify-current must confirm a clean full result for this checkout. This closes a task.
 
 --structural: the churn-free check doctor.sh enforces on the real progress file. Required fields, the
 active plan, the authoritative PASS review, the workflow reconciliation rows and a well-formed Last
@@ -96,11 +97,6 @@ require_file_text() {
   fi
 }
 
-read_sensor_field() {
-  local key="$1"
-  awk -F= -v key="$key" '$1 == key { print $2; exit }' docs/harness/.sensors-last 2>/dev/null || true
-}
-
 HEAD_FULL="$(git rev-parse HEAD)"
 HEAD_SHORT="$(git rev-parse --short HEAD)"
 PARENT_FULL="$(git rev-parse HEAD^ 2>/dev/null || true)"
@@ -117,6 +113,8 @@ LAST_SENSORS="$(field_value "$PROGRESS_PATH" "Last sensors")"
 LAST_CHECK="$(field_value "$PROGRESS_PATH" "Last live-state check")"
 ACTIVE_PLAN="$(field_value "$PROGRESS_PATH" "Active plan")"
 ACTIVE_TASK="$(field_value "$PROGRESS_PATH" "Active task")"
+CANONICAL_PROGRESS="docs/harness/progress.md"
+SENSOR_REFERENCE="docs/harness/.sensors-last (verified by sensors.sh verify-current)"
 REVIEW_PATH=""
 SNAPSHOT_COMMIT=""
 # Legacy approved-baseline mechanism (2026-07 live-state task); unrelated to review authority.
@@ -314,44 +312,36 @@ if [ -n "$LAST_COMMIT" ] && [ "$STRUCTURAL" -eq 1 ]; then
     WARNINGS+=("WARN Last commit $LAST_COMMIT is not reachable from HEAD $HEAD_SHORT (squash or rebase merges rewrite SHAs; a diverged history also lands here); refresh Last commit")
   fi
 elif [ -n "$LAST_COMMIT" ]; then
-  if [ "$LAST_COMMIT" = "$HEAD_FULL" ] || [ "$LAST_COMMIT" = "$HEAD_SHORT" ]; then
+  # Compare identities, not clone-specific core.abbrev output. Restrict
+  # resolution to unique object prefixes (never a ref or a revision expression).
+  resolved=""
+  if [[ "$LAST_COMMIT" =~ ^[0-9a-f]{7,40}$ ]]; then
+    resolved="$(git rev-parse --disambiguate="$LAST_COMMIT")" || resolved=""
+  fi
+  if [ "$resolved" = "$HEAD_FULL" ] || { [ -n "$PARENT_FULL" ] && [ "$resolved" = "$PARENT_FULL" ]; }; then
     SNAPSHOT_COMMIT="$HEAD_FULL"
-  elif [ -n "$PARENT_FULL" ] \
-    && { [ "$LAST_COMMIT" = "$PARENT_FULL" ] || [ "$LAST_COMMIT" = "$PARENT_SHORT" ]; }; then
-    SNAPSHOT_COMMIT="$HEAD_FULL"
-  elif approved_live_state_baseline_commit "$LAST_COMMIT"; then
+  elif [ -n "$resolved" ] && [ "$resolved" = "$LAST_COMMIT" ] && approved_live_state_baseline_commit "$resolved"; then
     :
   else
     add_failure "stale Last commit: found $LAST_COMMIT, expected $HEAD_SHORT, first parent $PARENT_SHORT, or approved live-state baseline recorded in progress/canvas/review metadata"
   fi
 fi
 
-if [ -n "$LAST_COMMIT" ] && [ -n "$SNAPSHOT_COMMIT" ] && [ "$LAST_COMMIT" != "$HEAD_FULL" ] && [ "$LAST_COMMIT" != "$HEAD_SHORT" ] && [ "$LAST_COMMIT" != "$PARENT_FULL" ] && [ "$LAST_COMMIT" != "$PARENT_SHORT" ]; then
+if [ -n "$SNAPSHOT_COMMIT" ] && [ "$SNAPSHOT_COMMIT" != "$HEAD_FULL" ]; then
   require_progress_text "- **Approved execution baseline**: \`$LAST_COMMIT\`" "approved execution baseline row"
   require_progress_text "- **Approved live-state snapshot commit**: \`$SNAPSHOT_COMMIT\`" "approved live-state snapshot commit row"
 fi
 
 if [ "$STRUCTURAL" -eq 1 ]; then
-  : # structural mode: .sensors-last changes on every sensors run, so it is not compared here
-elif [ ! -f docs/harness/.sensors-last ]; then
-  add_failure "missing docs/harness/.sensors-last"
-else
-  SENSOR_STATUS="$(read_sensor_field status)"
-  SENSOR_MODE="$(read_sensor_field mode)"
-  SENSOR_TIMESTAMP="$(read_sensor_field timestamp)"
-
-  if [ -z "$SENSOR_STATUS" ] || [ -z "$SENSOR_MODE" ] || [ -z "$SENSOR_TIMESTAMP" ]; then
-    add_failure ".sensors-last missing status, mode, or timestamp"
-  fi
-  if [ -n "$LAST_SENSORS" ] && [ -n "$SENSOR_STATUS" ] && ! grep -Fq "status=$SENSOR_STATUS" <<<"$LAST_SENSORS"; then
-    add_failure "Last sensors does not record status=$SENSOR_STATUS"
-  fi
-  if [ -n "$LAST_SENSORS" ] && [ -n "$SENSOR_MODE" ] && ! grep -Fq "$SENSOR_MODE" <<<"$LAST_SENSORS"; then
-    add_failure "Last sensors does not record mode=$SENSOR_MODE"
-  fi
-  if [ -n "$LAST_SENSORS" ] && [ -n "$SENSOR_TIMESTAMP" ] && ! grep -Fq "$SENSOR_TIMESTAMP" <<<"$LAST_SENSORS"; then
-    add_failure "Last sensors does not record timestamp $SENSOR_TIMESTAMP"
-  fi
+  : # Structural mode leaves historical Last sensors text readable and never consults the receipt.
+elif [ ! "$PROGRESS_PATH" -ef "$CANONICAL_PROGRESS" ] || [ -L "$PROGRESS_PATH" ] || [ -L "$CANONICAL_PROGRESS" ] \
+  || ! env -i PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+       git -c core.fsmonitor=false ls-files --error-unmatch -- "$CANONICAL_PROGRESS" >/dev/null 2>&1; then
+  add_failure "strict mode requires the tracked $CANONICAL_PROGRESS, not a copy or a symlink"
+elif [ "$LAST_SENSORS" != "$SENSOR_REFERENCE" ]; then
+  add_failure "Last sensors must be the stable reference: $SENSOR_REFERENCE"
+elif ! SENSOR_VERIFICATION="$(bash docs/harness/bin/sensors.sh verify-current 2>&1)"; then
+  add_failure "Last sensors verification failed: $SENSOR_VERIFICATION"
 fi
 
 if [ -n "$LAST_CHECK" ] && ! grep -Fq "check-live-state.sh --progress docs/harness/progress.md" <<<"$LAST_CHECK"; then
@@ -401,7 +391,7 @@ if [ "${#FAILURES[@]}" -gt 0 ]; then
     exit 1
   fi
   echo "remediation: update Last commit in $PROGRESS_PATH to $HEAD_SHORT or the approved live-state baseline after running rtk git rev-parse HEAD and checking the live-state canvas/review snapshot"
-  echo "remediation: update Last sensors in $PROGRESS_PATH from docs/harness/.sensors-last after running rtk bash docs/harness/bin/sensors.sh quick or full"
+  echo "remediation: set Last sensors in $CANONICAL_PROGRESS to \`$SENSOR_REFERENCE\` before running rtk bash docs/harness/bin/sensors.sh full; then rerun this check without editing progress"
   echo "remediation: restore the progress live-state field table and required/advisory workflow reconciliation rows"
   exit 1
 fi

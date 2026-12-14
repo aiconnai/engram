@@ -708,3 +708,22 @@ async def test_permission_mode_status(mock_client: EngramClient) -> None:
 
 
 
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_legacy_apply_and_invalid_flags(mock_client):
+    """Omit legacy apply defaults but never turn a preview into a write."""
+    mock_client._mcp_call = AsyncMock(return_value={"updated": True})
+    await mock_client.lifecycle_update(42, action="transition", state="archived", dry_run=False)
+    mock_client._mcp_call.assert_awaited_once_with(
+        "memory_lifecycle_update", {"id": 42, "action": "transition", "state": "archived"}
+    )
+    for flags in (
+        {"action": "transition", "dry_run": True},
+        {"action": "decay", "persist": False},
+        {"action": "score", "persist": False, "dry_run": False},
+        {"action": "score", "persist": True, "dry_run": True},
+    ):
+        with pytest.raises(ValueError):
+            await mock_client.lifecycle_update(42, **flags)
+    assert mock_client._mcp_call.await_count == 1

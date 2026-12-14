@@ -45,6 +45,10 @@ impl TestHandler {
 
     fn with_embedder(embedder: Arc<dyn engram::embedding::Embedder>) -> Self {
         let storage = Storage::open_in_memory().expect("in-memory storage");
+        Self::with_storage(storage, embedder)
+    }
+
+    fn with_storage(storage: Storage, embedder: Arc<dyn engram::embedding::Embedder>) -> Self {
         let ctx = handlers::HandlerContext {
             storage: storage.clone(),
             embedder: embedder.clone(),
@@ -225,6 +229,9 @@ impl McpHandler for TestHandler {
 #[path = "mcp_protocol_tests/contract_matrix.rs"]
 mod contract_matrix;
 
+#[path = "mcp_protocol_tests/create_outcomes.rs"]
+mod create_outcomes;
+
 // ---------------------------------------------------------------------------
 // Helper utilities
 // ---------------------------------------------------------------------------
@@ -322,6 +329,365 @@ fn create_memory_for_search(handler: &TestHandler, id: i64, content: &str) -> i6
         }),
     );
     created["id"].as_i64().expect("created memory id")
+}
+
+#[test]
+fn sync_delta_continues_after_a_full_page_for_mcp_and_sqlite_backend() {
+    use engram::storage::{sqlite_backend::SqliteBackend, CloudSyncBackend};
+
+    let backend = SqliteBackend::in_memory().unwrap();
+    let handler = TestHandler::with_storage(
+        backend.storage().clone(),
+        create_embedder(&EmbeddingConfig::default()).unwrap(),
+    );
+    let first = create_memory_for_search(&handler, 1, "first delta memory");
+    let to_delete = create_memory_for_search(&handler, 2, "memory deleted on the next page");
+
+    // The repeated updates fill the first page without creating a huge payload.
+    backend
+        .storage()
+        .with_transaction(|conn| {
+            conn.execute(
+                "WITH RECURSIVE events(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM events WHERE n < 10001)
+                 INSERT INTO memory_events (event_type, memory_id)
+                 SELECT 'updated', ?1 FROM events",
+                [first],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let last = create_memory_for_search(&handler, 3, "memory created on the next page");
+    engram::storage::StorageBackend::delete_memory(&backend, to_delete).unwrap();
+
+    let page1 = call_tool_json(&handler, 4, "sync_delta", json!({"since_version": 0}));
+    assert_eq!(page1["from_version"], 0);
+    assert_eq!(page1["to_version"], 10_000, "cursor must not skip page two");
+    assert!(page1["deleted"].as_array().unwrap().is_empty());
+
+    let backend_page1 = backend.sync_delta(0).unwrap();
+    assert_eq!(backend_page1.version, 10_000);
+
+    let between_pages = create_memory_for_search(&handler, 5, "written between delta pages");
+
+    // Follow each public continuation cursor; a write between pages must be
+    // replayed without skipping any previously retained events.
+    let page2 = call_tool_json(
+        &handler,
+        6,
+        "sync_delta",
+        json!({"since_version": page1["to_version"]}),
+    );
+    assert_eq!(page2["from_version"], 10_000);
+    assert_eq!(page2["to_version"], 10_006);
+    let mut mcp_created: Vec<_> = page2["created"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|memory| memory["id"].as_i64().unwrap())
+        .collect();
+    mcp_created.sort_unstable();
+    assert_eq!(mcp_created, [last, between_pages]);
+    assert_eq!(page2["updated"][0]["id"], first);
+    assert_eq!(page2["deleted"], json!([to_delete]));
+
+    let backend_page2 = backend.sync_delta(backend_page1.version).unwrap();
+    assert_eq!(backend_page2.version, 10_006);
+    let mut backend_created: Vec<_> = backend_page2
+        .created
+        .iter()
+        .map(|memory| memory.id)
+        .collect();
+    backend_created.sort_unstable();
+    assert_eq!(backend_created, [last, between_pages]);
+    assert_eq!(backend_page2.updated[0].id, first);
+    assert_eq!(backend_page2.deleted, vec![to_delete]);
+
+    let caught_up = backend.sync_delta(backend_page2.version).unwrap();
+    assert_eq!(caught_up.version, backend_page2.version);
+    assert!(
+        caught_up.created.is_empty()
+            && caught_up.updated.is_empty()
+            && caught_up.deleted.is_empty()
+    );
+}
+
+#[test]
+fn sync_delta_requires_resync_when_cursor_is_ahead_of_restored_head() {
+    use engram::error::EngramError;
+    use engram::storage::{sqlite_backend::SqliteBackend, CloudSyncBackend};
+
+    let restored = SqliteBackend::in_memory().unwrap();
+    let handler = TestHandler::with_storage(
+        restored.storage().clone(),
+        create_embedder(&EmbeddingConfig::default()).unwrap(),
+    );
+    create_memory_for_search(&handler, 1, "memory in the restored snapshot");
+    assert_eq!(restored.sync_state().unwrap().local_version, 1);
+
+    // The caller had already observed version 2 before the database rollback.
+    let mcp = call_tool_json(&handler, 2, "sync_delta", json!({"since_version": 2}));
+    assert!(
+        mcp["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("full resync required")),
+        "expected an explicit resync error, got {mcp}"
+    );
+    assert!(mcp.get("to_version").is_none());
+
+    assert!(matches!(
+        restored.sync_delta(2),
+        Err(EngramError::Sync(error)) if error.contains("full resync required")
+    ));
+    assert_eq!(restored.sync_delta(1).unwrap().version, 1);
+}
+
+#[test]
+fn sync_delta_acknowledges_a_full_page_of_events_without_memory_changes() {
+    use engram::storage::{sqlite_backend::SqliteBackend, CloudSyncBackend};
+
+    let backend = SqliteBackend::in_memory().unwrap();
+    let handler = TestHandler::with_storage(
+        backend.storage().clone(),
+        create_embedder(&EmbeddingConfig::default()).unwrap(),
+    );
+    backend
+        .storage()
+        .with_transaction(|conn| {
+            conn.execute(
+                "WITH RECURSIVE events(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM events WHERE n < 10000)
+                 INSERT INTO memory_events (event_type) SELECT 'synced' FROM events",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let memory = create_memory_for_search(&handler, 1, "first delta-producing event");
+
+    let empty = backend.sync_delta(0).unwrap();
+    assert_eq!(empty.version, 10_000);
+    assert!(empty.created.is_empty() && empty.updated.is_empty() && empty.deleted.is_empty());
+    let next = backend.sync_delta(empty.version).unwrap();
+    assert_eq!(next.version, 10_001);
+    assert_eq!(next.created[0].id, memory);
+}
+
+#[test]
+fn sync_delta_rejects_cursor_before_purged_prefix_but_replays_retained_events() {
+    use engram::error::EngramError;
+    use engram::storage::{sqlite_backend::SqliteBackend, CloudSyncBackend};
+
+    let backend = SqliteBackend::in_memory().unwrap();
+    let handler = TestHandler::with_storage(
+        backend.storage().clone(),
+        create_embedder(&EmbeddingConfig::default()).unwrap(),
+    );
+    create_memory_for_search(&handler, 1, "purged event");
+    let retained = create_memory_for_search(&handler, 2, "retained event");
+    let cleared = call_tool_json(
+        &handler,
+        3,
+        "memory_events_clear",
+        json!({"keep_recent": 1}),
+    );
+    assert_eq!(cleared["deleted"], 1);
+
+    let stale = call_tool_json(&handler, 4, "sync_delta", json!({"since_version": 0}));
+    assert!(
+        stale["error"].as_str().is_some_and(|error| {
+            error.contains("full resync required") && error.contains("history gap")
+        }),
+        "expected a resync error, not a successful incomplete delta: {stale}"
+    );
+    assert!(stale.get("to_version").is_none());
+    assert!(matches!(
+        backend.sync_delta(0),
+        Err(EngramError::Sync(error)) if error.contains("history gap")
+    ));
+
+    let recoverable = backend.sync_delta(1).unwrap();
+    assert_eq!(recoverable.version, 2);
+    assert_eq!(recoverable.created[0].id, retained);
+    assert!(backend.sync_delta(2).unwrap().created.is_empty());
+}
+
+#[test]
+fn sync_delta_rejects_a_missing_tombstone_inside_retained_history() {
+    use engram::error::EngramError;
+    use engram::storage::{sqlite_backend::SqliteBackend, CloudSyncBackend, StorageBackend};
+
+    let backend = SqliteBackend::in_memory().unwrap();
+    let handler = TestHandler::with_storage(
+        backend.storage().clone(),
+        create_embedder(&EmbeddingConfig::default()).unwrap(),
+    );
+    let deleted = create_memory_for_search(&handler, 1, "memory whose tombstone is purged");
+    backend.delete_memory(deleted).unwrap();
+    let retained = create_memory_for_search(&handler, 2, "event after the purged tombstone");
+
+    // A timestamp filter is not necessarily a prefix in event ID order.
+    backend
+        .storage()
+        .with_connection(|conn| {
+            conn.execute(
+                "UPDATE memory_events SET created_at = '2000-01-01T00:00:00Z' WHERE id = 2",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let cleanup = call_tool_json(&handler, 3, "sync_cleanup", json!({"older_than_days": 30}));
+    assert_eq!(cleanup["deleted"], 1);
+    assert!(matches!(
+        backend.sync_delta(1),
+        Err(EngramError::Sync(error)) if error.contains("history gap")
+    ));
+
+    let recoverable = backend.sync_delta(2).unwrap();
+    assert_eq!(recoverable.version, 3);
+    assert_eq!(recoverable.created[0].id, retained);
+}
+
+#[test]
+fn sync_delta_resumes_at_snapshot_version_after_entire_log_is_purged() {
+    use engram::error::EngramError;
+    use engram::storage::{sqlite_backend::SqliteBackend, CloudSyncBackend, StorageBackend};
+    use engram::types::StorageConfig;
+
+    let backend = SqliteBackend::in_memory().unwrap();
+    let handler = TestHandler::with_storage(
+        backend.storage().clone(),
+        create_embedder(&EmbeddingConfig::default()).unwrap(),
+    );
+    let retained = create_memory_for_search(&handler, 1, "memory present in snapshot");
+    let cleared = call_tool_json(&handler, 2, "memory_events_clear", json!({}));
+    assert_eq!(cleared["deleted"], 1);
+
+    assert!(matches!(
+        backend.sync_delta(0),
+        Err(EngramError::Sync(error)) if error.contains("history gap")
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot_path = dir.path().join("recovery.db");
+    backend.storage().vacuum_into(&snapshot_path).unwrap();
+    let snapshot = SqliteBackend::new(StorageConfig {
+        db_path: snapshot_path.to_str().unwrap().into(),
+        ..backend.storage().config().clone()
+    })
+    .unwrap();
+    assert!(snapshot.get_memory(retained).unwrap().is_some());
+    let cursor = snapshot.sync_state().unwrap().local_version;
+    assert_eq!(cursor, 1);
+    let caught_up = backend.sync_delta(cursor).unwrap();
+    assert_eq!(caught_up.version, cursor);
+    assert!(caught_up.created.is_empty());
+
+    let next = create_memory_for_search(&handler, 3, "memory newer than snapshot");
+    let resumed = backend.sync_delta(cursor).unwrap();
+    assert_eq!(resumed.version, 2);
+    assert_eq!(resumed.created[0].id, next);
+}
+
+#[test]
+fn sync_delta_noop_workspace_delete_preserves_head_after_losing_tail() {
+    use engram::error::EngramError;
+    use engram::storage::{sqlite_backend::SqliteBackend, CloudSyncBackend, StorageBackend};
+
+    let backend = SqliteBackend::in_memory().unwrap();
+    let handler = TestHandler::with_storage(
+        backend.storage().clone(),
+        create_embedder(&EmbeddingConfig::default()).unwrap(),
+    );
+    let memory = create_memory_for_search(&handler, 1, "retained create event");
+    backend.delete_memory(memory).unwrap();
+    backend
+        .storage()
+        .with_connection(|conn| {
+            conn.execute(
+                "UPDATE memory_events SET created_at = '2000-01-01T00:00:00Z' WHERE id = 2",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let cleanup = call_tool_json(&handler, 2, "sync_cleanup", json!({"older_than_days": 30}));
+    assert_eq!(cleanup["deleted"], 1);
+    let deletion = call_tool_json(
+        &handler,
+        3,
+        "workspace_delete",
+        json!({"workspace": "empty"}),
+    );
+    assert_eq!(deletion["affected"], 0);
+
+    assert_eq!(backend.sync_state().unwrap().local_version, 2);
+    assert!(matches!(
+        backend.sync_delta(1),
+        Err(EngramError::Sync(error)) if error.contains("history gap")
+    ));
+}
+
+#[test]
+fn sync_delta_legacy_lowered_head_requires_rebuilding_the_replica_on_upgrade() {
+    use engram::error::EngramError;
+    use engram::storage::{sqlite_backend::SqliteBackend, CloudSyncBackend, StorageBackend};
+    use engram::types::StorageConfig;
+
+    let backend = SqliteBackend::in_memory().unwrap();
+    let handler = TestHandler::with_storage(
+        backend.storage().clone(),
+        create_embedder(&EmbeddingConfig::default()).unwrap(),
+    );
+    let stale_id = create_memory_for_search(&handler, 1, "memory still held by legacy replica");
+    let replica = backend.sync_delta(0).unwrap();
+    assert_eq!(replica.version, 1);
+    assert_eq!(replica.created[0].id, stale_id);
+
+    backend.delete_memory(stale_id).unwrap();
+    backend
+        .storage()
+        .with_connection(|conn| {
+            // Materialize the old persisted state: purged tail tombstone,
+            // then the head recalculation from the legacy workspace no-op.
+            conn.execute("DELETE FROM memory_events WHERE id = 2", [])?;
+            conn.execute(
+                "UPDATE sync_state SET version = (SELECT COALESCE(MAX(id), 0) FROM memory_events) WHERE id = 1",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let apparent_catchup = backend.sync_delta(replica.version).unwrap();
+    assert_eq!(apparent_catchup.version, replica.version);
+    assert!(apparent_catchup.deleted.is_empty());
+    assert!(backend.get_memory(stale_id).unwrap().is_none());
+
+    // A normal write publishes past the hidden gap. The old replica cannot
+    // resume just by advancing its cursor, since it still has the deleted row.
+    let snapshot_memory = create_memory_for_search(&handler, 2, "first new source write");
+    assert!(matches!(
+        backend.sync_delta(replica.version),
+        Err(EngramError::Sync(error)) if error.contains("history gap")
+    ));
+
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot_path = dir.path().join("upgrade-recovery.db");
+    backend.storage().vacuum_into(&snapshot_path).unwrap();
+    let snapshot = SqliteBackend::new(StorageConfig {
+        db_path: snapshot_path.to_str().unwrap().into(),
+        ..backend.storage().config().clone()
+    })
+    .unwrap();
+    assert!(snapshot.get_memory(stale_id).unwrap().is_none());
+    assert!(snapshot.get_memory(snapshot_memory).unwrap().is_some());
+    let recovered_cursor = snapshot.sync_state().unwrap().local_version;
+    assert_eq!(recovered_cursor, 3);
+
+    let next = create_memory_for_search(&handler, 3, "write after the recovery snapshot");
+    let resumed = backend.sync_delta(recovered_cursor).unwrap();
+    assert_eq!(resumed.version, 4);
+    assert_eq!(resumed.created[0].id, next);
 }
 
 #[test]

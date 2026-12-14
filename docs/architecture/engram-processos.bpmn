@@ -1,0 +1,1001 @@
+<?xml version='1.0' encoding='utf-8'?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Engram" targetNamespace="https://aiconnai.com/engram/processos" exporter="Engram • BPMN 2.0.2">
+  <bpmn:collaboration id="Mapa">
+    <bpmn:participant id="P01_Pool" name="01  Acesso MCP" processRef="P01" />
+    <bpmn:participant id="P02_Pool" name="02  Criação" processRef="P02" />
+    <bpmn:participant id="P03_Pool" name="03  Busca" processRef="P03" />
+    <bpmn:participant id="P04_Pool" name="04  Retenção" processRef="P04" />
+    <bpmn:participant id="P05_Pool" name="05  Delta SQLite" processRef="P05" />
+    <bpmn:participant id="P06_Pool" name="06  Nuvem" processRef="P06" />
+    <bpmn:participant id="P07_Pool" name="07  CI local" processRef="P07" />
+    <bpmn:participant id="P08_Pool" name="08  Proveniência" processRef="P08" />
+  </bpmn:collaboration>
+  <bpmn:process id="P01" name="Acesso MCP" isExecutable="false">
+    <bpmn:documentation>Chamadas tools/call. O transporte e a política efetiva restringem o acesso. Os processos 02 e 03 detalham exemplos de handlers. • src/mcp/permission.rs • src/mcp/handlers/mod.rs</bpmn:documentation>
+    <bpmn:startEvent id="P01_0">
+      <bpmn:outgoing>P01F0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P01_1" name="Receber chamada de ferramenta">
+      <bpmn:incoming>P01F0</bpmn:incoming>
+      <bpmn:outgoing>P01F1</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P01_2" name="Resolver identidade e escopo">
+      <bpmn:incoming>P01F1</bpmn:incoming>
+      <bpmn:outgoing>P01F2</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P01_3" name="Acesso permitido?" gatewayDirection="Diverging">
+      <bpmn:incoming>P01F2</bpmn:incoming>
+      <bpmn:outgoing>P01F3</bpmn:outgoing>
+      <bpmn:outgoing>P01F6</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P01_4" name="Despachar para o handler">
+      <bpmn:incoming>P01F3</bpmn:incoming>
+      <bpmn:outgoing>P01F4</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P01_5" name="Devolver resultado ou erro">
+      <bpmn:incoming>P01F4</bpmn:incoming>
+      <bpmn:outgoing>P01F5</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P01_6" name="Resposta">
+      <bpmn:incoming>P01F5</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P01_7" name="Recusar sem executar">
+      <bpmn:incoming>P01F6</bpmn:incoming>
+      <bpmn:outgoing>P01F7</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P01_8" name="Negado">
+      <bpmn:incoming>P01F7</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="P01F0" sourceRef="P01_0" targetRef="P01_1" />
+    <bpmn:sequenceFlow id="P01F1" sourceRef="P01_1" targetRef="P01_2" />
+    <bpmn:sequenceFlow id="P01F2" sourceRef="P01_2" targetRef="P01_3" />
+    <bpmn:sequenceFlow id="P01F3" sourceRef="P01_3" targetRef="P01_4" name="Sim" />
+    <bpmn:sequenceFlow id="P01F4" sourceRef="P01_4" targetRef="P01_5" />
+    <bpmn:sequenceFlow id="P01F5" sourceRef="P01_5" targetRef="P01_6" />
+    <bpmn:sequenceFlow id="P01F6" sourceRef="P01_3" targetRef="P01_7" name="Não" />
+    <bpmn:sequenceFlow id="P01F7" sourceRef="P01_7" targetRef="P01_8" />
+  </bpmn:process>
+  <bpmn:process id="P02" name="Criação" isExecutable="false">
+    <bpmn:documentation>memory_create: a política de duplicatas pode devolver conflito, registro existente ou mesclagem. Índice e eventos dependem dos recursos ativos. • src/mcp/handlers/memory_crud/create.rs</bpmn:documentation>
+    <bpmn:startEvent id="P02_0">
+      <bpmn:outgoing>P02F0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P02_1" name="Validar dados da memória">
+      <bpmn:incoming>P02F0</bpmn:incoming>
+      <bpmn:outgoing>P02F1</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P02_2" name="Avaliar deduplicação se configurada">
+      <bpmn:incoming>P02F1</bpmn:incoming>
+      <bpmn:outgoing>P02F2</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P02_3" name="Duplicata detectada?" gatewayDirection="Diverging">
+      <bpmn:incoming>P02F2</bpmn:incoming>
+      <bpmn:outgoing>P02F3</bpmn:outgoing>
+      <bpmn:outgoing>P02F6</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P02_4" name="Gravar em transação SQLite">
+      <bpmn:incoming>P02F3</bpmn:incoming>
+      <bpmn:outgoing>P02F4</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P02_5" name="Após commit, atualizar estado local">
+      <bpmn:incoming>P02F4</bpmn:incoming>
+      <bpmn:outgoing>P02F5</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P02_6" name="Memória">
+      <bpmn:incoming>P02F5</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P02_7" name="Rejeitar, reutilizar ou mesclar">
+      <bpmn:incoming>P02F6</bpmn:incoming>
+      <bpmn:outgoing>P02F7</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P02_8" name="Conforme modo">
+      <bpmn:incoming>P02F7</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="P02F0" sourceRef="P02_0" targetRef="P02_1" />
+    <bpmn:sequenceFlow id="P02F1" sourceRef="P02_1" targetRef="P02_2" />
+    <bpmn:sequenceFlow id="P02F2" sourceRef="P02_2" targetRef="P02_3" />
+    <bpmn:sequenceFlow id="P02F3" sourceRef="P02_3" targetRef="P02_4" name="Não" />
+    <bpmn:sequenceFlow id="P02F4" sourceRef="P02_4" targetRef="P02_5" />
+    <bpmn:sequenceFlow id="P02F5" sourceRef="P02_5" targetRef="P02_6" />
+    <bpmn:sequenceFlow id="P02F6" sourceRef="P02_3" targetRef="P02_7" name="Sim" />
+    <bpmn:sequenceFlow id="P02F7" sourceRef="P02_7" targetRef="P02_8" />
+  </bpmn:process>
+  <bpmn:process id="P03" name="Busca" isExecutable="false">
+    <bpmn:documentation>memory_search: cache exato antes do embedding e semântico quando possível. skip_cache ignora os dois. A busca híbrida pode retornar lista vazia. • src/mcp/handlers/search.rs</bpmn:documentation>
+    <bpmn:startEvent id="P03_0">
+      <bpmn:outgoing>P03F0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P03_1" name="Validar consulta e filtros de escopo">
+      <bpmn:incoming>P03F0</bpmn:incoming>
+      <bpmn:outgoing>P03F1</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P03_2" name="Consultar caches elegíveis">
+      <bpmn:incoming>P03F1</bpmn:incoming>
+      <bpmn:outgoing>P03F2</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P03_3" name="Cache atende?" gatewayDirection="Diverging">
+      <bpmn:incoming>P03F2</bpmn:incoming>
+      <bpmn:outgoing>P03F3</bpmn:outgoing>
+      <bpmn:outgoing>P03F6</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P03_4" name="Buscar por texto e, se possível, vetor">
+      <bpmn:incoming>P03F3</bpmn:incoming>
+      <bpmn:outgoing>P03F4</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P03_5" name="Ordenar e formatar resultados">
+      <bpmn:incoming>P03F4</bpmn:incoming>
+      <bpmn:outgoing>P03F5</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P03_6" name="Resultados">
+      <bpmn:incoming>P03F5</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P03_7" name="Formatar itens do cache">
+      <bpmn:incoming>P03F6</bpmn:incoming>
+      <bpmn:outgoing>P03F7</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P03_8" name="Resultados">
+      <bpmn:incoming>P03F7</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="P03F0" sourceRef="P03_0" targetRef="P03_1" />
+    <bpmn:sequenceFlow id="P03F1" sourceRef="P03_1" targetRef="P03_2" />
+    <bpmn:sequenceFlow id="P03F2" sourceRef="P03_2" targetRef="P03_3" />
+    <bpmn:sequenceFlow id="P03F3" sourceRef="P03_3" targetRef="P03_4" name="Não" />
+    <bpmn:sequenceFlow id="P03F4" sourceRef="P03_4" targetRef="P03_5" />
+    <bpmn:sequenceFlow id="P03F5" sourceRef="P03_5" targetRef="P03_6" />
+    <bpmn:sequenceFlow id="P03F6" sourceRef="P03_3" targetRef="P03_7" name="Sim" />
+    <bpmn:sequenceFlow id="P03F7" sourceRef="P03_7" targetRef="P03_8" />
+  </bpmn:process>
+  <bpmn:process id="P04" name="Retenção" isExecutable="false">
+    <bpmn:documentation>retention_policy_apply: dry_run omitido significa aplicação. Os dois modos usam as mesmas etapas. A contagem é de ações, não de IDs distintos. Falha transacional não confirma mudanças. • src/mcp/handlers/lifecycle.rs • src/storage/queries/retention.rs</bpmn:documentation>
+    <bpmn:startEvent id="P04_0">
+      <bpmn:outgoing>P04F0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P04_1" name="Validar acesso e opção dry_run">
+      <bpmn:incoming>P04F0</bpmn:incoming>
+      <bpmn:outgoing>P04F1</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P04_2" name="Executar etapas em transação">
+      <bpmn:incoming>P04F1</bpmn:incoming>
+      <bpmn:outgoing>P04F2</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P04_3" name="Simulação?" gatewayDirection="Diverging">
+      <bpmn:incoming>P04F2</bpmn:incoming>
+      <bpmn:outgoing>P04F3</bpmn:outgoing>
+      <bpmn:outgoing>P04F6</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P04_4" name="Confirmar as mudanças">
+      <bpmn:incoming>P04F3</bpmn:incoming>
+      <bpmn:outgoing>P04F4</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P04_5" name="Invalidar cache e remover vetores afetados">
+      <bpmn:incoming>P04F4</bpmn:incoming>
+      <bpmn:outgoing>P04F5</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P04_6" name="Aplicada">
+      <bpmn:incoming>P04F5</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P04_7" name="Reverter e contar ações">
+      <bpmn:incoming>P04F6</bpmn:incoming>
+      <bpmn:outgoing>P04F7</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P04_8" name="Prévia">
+      <bpmn:incoming>P04F7</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="P04F0" sourceRef="P04_0" targetRef="P04_1" />
+    <bpmn:sequenceFlow id="P04F1" sourceRef="P04_1" targetRef="P04_2" />
+    <bpmn:sequenceFlow id="P04F2" sourceRef="P04_2" targetRef="P04_3" />
+    <bpmn:sequenceFlow id="P04F3" sourceRef="P04_3" targetRef="P04_4" name="Não" />
+    <bpmn:sequenceFlow id="P04F4" sourceRef="P04_4" targetRef="P04_5" />
+    <bpmn:sequenceFlow id="P04F5" sourceRef="P04_5" targetRef="P04_6" />
+    <bpmn:sequenceFlow id="P04F6" sourceRef="P04_3" targetRef="P04_7" name="Sim" />
+    <bpmn:sequenceFlow id="P04F7" sourceRef="P04_7" targetRef="P04_8" />
+  </bpmn:process>
+  <bpmn:process id="P05" name="Delta SQLite" isExecutable="false">
+    <bpmn:documentation>get_sync_delta: até 10.000 eventos por página. to_version acompanha o último evento consumido. Cursor atual admite página vazia; cursor futuro ou lacuna exige reconstrução. • src/storage/queries/sync.rs</bpmn:documentation>
+    <bpmn:startEvent id="P05_0">
+      <bpmn:outgoing>P05F0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P05_1" name="Ler versão e cursor no mesmo snapshot">
+      <bpmn:incoming>P05F0</bpmn:incoming>
+      <bpmn:outgoing>P05F1</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P05_2" name="Verificar continuidade dos eventos">
+      <bpmn:incoming>P05F1</bpmn:incoming>
+      <bpmn:outgoing>P05F2</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P05_3" name="Cursor e página válidos?" gatewayDirection="Diverging">
+      <bpmn:incoming>P05F2</bpmn:incoming>
+      <bpmn:outgoing>P05F3</bpmn:outgoing>
+      <bpmn:outgoing>P05F6</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P05_4" name="Agrupar criações, edições e exclusões">
+      <bpmn:incoming>P05F3</bpmn:incoming>
+      <bpmn:outgoing>P05F4</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P05_5" name="Retornar página e cursor consumido">
+      <bpmn:incoming>P05F4</bpmn:incoming>
+      <bpmn:outgoing>P05F5</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P05_6" name="Delta">
+      <bpmn:incoming>P05F5</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P05_7" name="Exigir novo snapshot consistente">
+      <bpmn:incoming>P05F6</bpmn:incoming>
+      <bpmn:outgoing>P05F7</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P05_8" name="Ressincronizar">
+      <bpmn:incoming>P05F7</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="P05F0" sourceRef="P05_0" targetRef="P05_1" />
+    <bpmn:sequenceFlow id="P05F1" sourceRef="P05_1" targetRef="P05_2" />
+    <bpmn:sequenceFlow id="P05F2" sourceRef="P05_2" targetRef="P05_3" />
+    <bpmn:sequenceFlow id="P05F3" sourceRef="P05_3" targetRef="P05_4" name="Sim" />
+    <bpmn:sequenceFlow id="P05F4" sourceRef="P05_4" targetRef="P05_5" />
+    <bpmn:sequenceFlow id="P05F5" sourceRef="P05_5" targetRef="P05_6" />
+    <bpmn:sequenceFlow id="P05F6" sourceRef="P05_3" targetRef="P05_7" name="Não" />
+    <bpmn:sequenceFlow id="P05F7" sourceRef="P05_7" targetRef="P05_8" />
+  </bpmn:process>
+  <bpmn:process id="P06" name="Nuvem" isExecutable="false">
+    <bpmn:documentation>SyncWorker::sync com canal disponível. O aceite não confirma transferência. O worker processa push ou pull separadamente. Bidirectional é rejeitado antes do envio. • src/sync/worker.rs</bpmn:documentation>
+    <bpmn:startEvent id="P06_0">
+      <bpmn:outgoing>P06F0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P06_1" name="Receber pedido explícito de sync">
+      <bpmn:incoming>P06F0</bpmn:incoming>
+      <bpmn:outgoing>P06F1</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P06_2" name="Identificar a direção solicitada">
+      <bpmn:incoming>P06F1</bpmn:incoming>
+      <bpmn:outgoing>P06F2</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P06_3" name="Push ou pull?" gatewayDirection="Diverging">
+      <bpmn:incoming>P06F2</bpmn:incoming>
+      <bpmn:outgoing>P06F3</bpmn:outgoing>
+      <bpmn:outgoing>P06F6</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P06_4" name="Enviar pedido à fila do worker">
+      <bpmn:incoming>P06F3</bpmn:incoming>
+      <bpmn:outgoing>P06F4</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P06_5" name="Confirmar aceite da fila">
+      <bpmn:incoming>P06F4</bpmn:incoming>
+      <bpmn:outgoing>P06F5</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P06_6" name="Enfileirado">
+      <bpmn:incoming>P06F5</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P06_7" name="Recusar Bidirectional mesmo com force">
+      <bpmn:incoming>P06F6</bpmn:incoming>
+      <bpmn:outgoing>P06F7</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P06_8" name="Recusado">
+      <bpmn:incoming>P06F7</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="P06F0" sourceRef="P06_0" targetRef="P06_1" />
+    <bpmn:sequenceFlow id="P06F1" sourceRef="P06_1" targetRef="P06_2" />
+    <bpmn:sequenceFlow id="P06F2" sourceRef="P06_2" targetRef="P06_3" />
+    <bpmn:sequenceFlow id="P06F3" sourceRef="P06_3" targetRef="P06_4" name="Sim" />
+    <bpmn:sequenceFlow id="P06F4" sourceRef="P06_4" targetRef="P06_5" />
+    <bpmn:sequenceFlow id="P06F5" sourceRef="P06_5" targetRef="P06_6" />
+    <bpmn:sequenceFlow id="P06F6" sourceRef="P06_3" targetRef="P06_7" name="Não" />
+    <bpmn:sequenceFlow id="P06F7" sourceRef="P06_7" targetRef="P06_8" />
+  </bpmn:process>
+  <bpmn:process id="P07" name="CI local" isExecutable="false">
+    <bpmn:documentation>make ci: visão agregada do perfil padrão, incluindo a referência MCP. A primeira falha obrigatória interrompe a sequência. Nextest quando disponível, cargo test como alternativa. • Makefile • scripts/ci.sh</bpmn:documentation>
+    <bpmn:startEvent id="P07_0">
+      <bpmn:outgoing>P07F0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P07_1" name="Verificar formato e Clippy">
+      <bpmn:incoming>P07F0</bpmn:incoming>
+      <bpmn:outgoing>P07F1</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P07_2" name="Validar baseline, harness, Core, WASM e docs">
+      <bpmn:incoming>P07F1</bpmn:incoming>
+      <bpmn:outgoing>P07F2</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P07_3" name="Tudo passou?" gatewayDirection="Diverging">
+      <bpmn:incoming>P07F2</bpmn:incoming>
+      <bpmn:outgoing>P07F3</bpmn:outgoing>
+      <bpmn:outgoing>P07F6</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P07_4" name="Informar sucesso dos gates locais">
+      <bpmn:incoming>P07F3</bpmn:incoming>
+      <bpmn:outgoing>P07F4</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P07_5" name="Listar verificações opcionais omitidas">
+      <bpmn:incoming>P07F4</bpmn:incoming>
+      <bpmn:outgoing>P07F5</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P07_6" name="CI concluído">
+      <bpmn:incoming>P07F5</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P07_7" name="Interromper com erro">
+      <bpmn:incoming>P07F6</bpmn:incoming>
+      <bpmn:outgoing>P07F7</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P07_8" name="Bloqueado">
+      <bpmn:incoming>P07F7</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="P07F0" sourceRef="P07_0" targetRef="P07_1" />
+    <bpmn:sequenceFlow id="P07F1" sourceRef="P07_1" targetRef="P07_2" />
+    <bpmn:sequenceFlow id="P07F2" sourceRef="P07_2" targetRef="P07_3" />
+    <bpmn:sequenceFlow id="P07F3" sourceRef="P07_3" targetRef="P07_4" name="Sim" />
+    <bpmn:sequenceFlow id="P07F4" sourceRef="P07_4" targetRef="P07_5" />
+    <bpmn:sequenceFlow id="P07F5" sourceRef="P07_5" targetRef="P07_6" />
+    <bpmn:sequenceFlow id="P07F6" sourceRef="P07_3" targetRef="P07_7" name="Não" />
+    <bpmn:sequenceFlow id="P07F7" sourceRef="P07_7" targetRef="P07_8" />
+  </bpmn:process>
+  <bpmn:process id="P08" name="Proveniência" isExecutable="false">
+    <bpmn:documentation>sensors.sh verify-current: compara o registro full sem exclusões ao checkout. Não recorre a aprovações antigas. Não autoriza merge nem substitui recibo humano. • docs/harness/bin/sensors.sh • docs/harness/bin/sensors_provenance.py</bpmn:documentation>
+    <bpmn:startEvent id="P08_0">
+      <bpmn:outgoing>P08F0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P08_1" name="Ler o último registro dos sensores">
+      <bpmn:incoming>P08F0</bpmn:incoming>
+      <bpmn:outgoing>P08F1</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P08_2" name="Comparar registro completo, HEAD e digest">
+      <bpmn:incoming>P08F1</bpmn:incoming>
+      <bpmn:outgoing>P08F2</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P08_3" name="Registro válido e atual?" gatewayDirection="Diverging">
+      <bpmn:incoming>P08F2</bpmn:incoming>
+      <bpmn:outgoing>P08F3</bpmn:outgoing>
+      <bpmn:outgoing>P08F6</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P08_4" name="Reconhecer evidência do checkout">
+      <bpmn:incoming>P08F3</bpmn:incoming>
+      <bpmn:outgoing>P08F4</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P08_5" name="Informar verificação local">
+      <bpmn:incoming>P08F4</bpmn:incoming>
+      <bpmn:outgoing>P08F5</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P08_6" name="Válida">
+      <bpmn:incoming>P08F5</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P08_7" name="Recusar registro ausente ou divergente">
+      <bpmn:incoming>P08F6</bpmn:incoming>
+      <bpmn:outgoing>P08F7</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P08_8" name="Sem prova">
+      <bpmn:incoming>P08F7</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="P08F0" sourceRef="P08_0" targetRef="P08_1" />
+    <bpmn:sequenceFlow id="P08F1" sourceRef="P08_1" targetRef="P08_2" />
+    <bpmn:sequenceFlow id="P08F2" sourceRef="P08_2" targetRef="P08_3" />
+    <bpmn:sequenceFlow id="P08F3" sourceRef="P08_3" targetRef="P08_4" name="Sim" />
+    <bpmn:sequenceFlow id="P08F4" sourceRef="P08_4" targetRef="P08_5" />
+    <bpmn:sequenceFlow id="P08F5" sourceRef="P08_5" targetRef="P08_6" />
+    <bpmn:sequenceFlow id="P08F6" sourceRef="P08_3" targetRef="P08_7" name="Não" />
+    <bpmn:sequenceFlow id="P08F7" sourceRef="P08_7" targetRef="P08_8" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagrama" name="Engram • Processos independentes">
+    <bpmndi:BPMNPlane id="Plano" bpmnElement="Mapa">
+      <bpmndi:BPMNShape id="DI_P01_Pool" bpmnElement="P01_Pool" isHorizontal="true">
+        <dc:Bounds x="20" y="30" width="1330" height="250" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_0" bpmnElement="P01_0">
+        <dc:Bounds x="83" y="115" width="32" height="32" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_1" bpmnElement="P01_1">
+        <dc:Bounds x="153" y="95" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_2" bpmnElement="P01_2">
+        <dc:Bounds x="365" y="95" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_3" bpmnElement="P01_3" isMarkerVisible="true">
+        <dc:Bounds x="608" y="107" width="48" height="48" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="548" y="62" width="168" height="40" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_4" bpmnElement="P01_4">
+        <dc:Bounds x="737" y="95" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_5" bpmnElement="P01_5">
+        <dc:Bounds x="951" y="95" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_6" bpmnElement="P01_6">
+        <dc:Bounds x="1222" y="115" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1260" y="118" width="86" height="30" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_7" bpmnElement="P01_7">
+        <dc:Bounds x="737" y="195" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P01_8" bpmnElement="P01_8">
+        <dc:Bounds x="1020" y="215" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1058" y="218" width="86" height="30" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_P01F0" bpmnElement="P01F0">
+        <di:waypoint x="115" y="131" />
+        <di:waypoint x="153" y="131" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01F1" bpmnElement="P01F1">
+        <di:waypoint x="323" y="131" />
+        <di:waypoint x="365" y="131" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01F2" bpmnElement="P01F2">
+        <di:waypoint x="535" y="131" />
+        <di:waypoint x="608" y="131" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01F3" bpmnElement="P01F3">
+        <di:waypoint x="656" y="131" />
+        <di:waypoint x="737" y="131" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="670" y="107" width="42" height="18" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01F4" bpmnElement="P01F4">
+        <di:waypoint x="907" y="131" />
+        <di:waypoint x="951" y="131" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01F5" bpmnElement="P01F5">
+        <di:waypoint x="1121" y="131" />
+        <di:waypoint x="1222" y="131" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01F6" bpmnElement="P01F6">
+        <di:waypoint x="632" y="155" />
+        <di:waypoint x="632" y="231" />
+        <di:waypoint x="737" y="231" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="670" y="207" width="42" height="18" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P01F7" bpmnElement="P01F7">
+        <di:waypoint x="907" y="231" />
+        <di:waypoint x="1020" y="231" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNShape id="DI_P02_Pool" bpmnElement="P02_Pool" isHorizontal="true">
+        <dc:Bounds x="20" y="300" width="1330" height="250" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P02_0" bpmnElement="P02_0">
+        <dc:Bounds x="83" y="385" width="32" height="32" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P02_1" bpmnElement="P02_1">
+        <dc:Bounds x="153" y="365" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P02_2" bpmnElement="P02_2">
+        <dc:Bounds x="365" y="365" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P02_3" bpmnElement="P02_3" isMarkerVisible="true">
+        <dc:Bounds x="608" y="377" width="48" height="48" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="548" y="332" width="168" height="40" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P02_4" bpmnElement="P02_4">
+        <dc:Bounds x="737" y="365" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P02_5" bpmnElement="P02_5">
+        <dc:Bounds x="951" y="365" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P02_6" bpmnElement="P02_6">
+        <dc:Bounds x="1222" y="385" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1260" y="388" width="86" height="30" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P02_7" bpmnElement="P02_7">
+        <dc:Bounds x="737" y="465" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P02_8" bpmnElement="P02_8">
+        <dc:Bounds x="1020" y="485" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1058" y="488" width="86" height="30" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_P02F0" bpmnElement="P02F0">
+        <di:waypoint x="115" y="401" />
+        <di:waypoint x="153" y="401" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P02F1" bpmnElement="P02F1">
+        <di:waypoint x="323" y="401" />
+        <di:waypoint x="365" y="401" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P02F2" bpmnElement="P02F2">
+        <di:waypoint x="535" y="401" />
+        <di:waypoint x="608" y="401" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P02F3" bpmnElement="P02F3">
+        <di:waypoint x="656" y="401" />
+        <di:waypoint x="737" y="401" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="670" y="377" width="42" height="18" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P02F4" bpmnElement="P02F4">
+        <di:waypoint x="907" y="401" />
+        <di:waypoint x="951" y="401" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P02F5" bpmnElement="P02F5">
+        <di:waypoint x="1121" y="401" />
+        <di:waypoint x="1222" y="401" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P02F6" bpmnElement="P02F6">
+        <di:waypoint x="632" y="425" />
+        <di:waypoint x="632" y="501" />
+        <di:waypoint x="737" y="501" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="670" y="477" width="42" height="18" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P02F7" bpmnElement="P02F7">
+        <di:waypoint x="907" y="501" />
+        <di:waypoint x="1020" y="501" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNShape id="DI_P03_Pool" bpmnElement="P03_Pool" isHorizontal="true">
+        <dc:Bounds x="20" y="570" width="1330" height="250" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P03_0" bpmnElement="P03_0">
+        <dc:Bounds x="83" y="655" width="32" height="32" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P03_1" bpmnElement="P03_1">
+        <dc:Bounds x="153" y="635" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P03_2" bpmnElement="P03_2">
+        <dc:Bounds x="365" y="635" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P03_3" bpmnElement="P03_3" isMarkerVisible="true">
+        <dc:Bounds x="608" y="647" width="48" height="48" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="548" y="602" width="168" height="40" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P03_4" bpmnElement="P03_4">
+        <dc:Bounds x="737" y="635" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P03_5" bpmnElement="P03_5">
+        <dc:Bounds x="951" y="635" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P03_6" bpmnElement="P03_6">
+        <dc:Bounds x="1222" y="655" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1260" y="658" width="86" height="30" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P03_7" bpmnElement="P03_7">
+        <dc:Bounds x="737" y="735" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P03_8" bpmnElement="P03_8">
+        <dc:Bounds x="1020" y="755" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1058" y="758" width="86" height="30" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_P03F0" bpmnElement="P03F0">
+        <di:waypoint x="115" y="671" />
+        <di:waypoint x="153" y="671" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P03F1" bpmnElement="P03F1">
+        <di:waypoint x="323" y="671" />
+        <di:waypoint x="365" y="671" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P03F2" bpmnElement="P03F2">
+        <di:waypoint x="535" y="671" />
+        <di:waypoint x="608" y="671" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P03F3" bpmnElement="P03F3">
+        <di:waypoint x="656" y="671" />
+        <di:waypoint x="737" y="671" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="670" y="647" width="42" height="18" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P03F4" bpmnElement="P03F4">
+        <di:waypoint x="907" y="671" />
+        <di:waypoint x="951" y="671" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P03F5" bpmnElement="P03F5">
+        <di:waypoint x="1121" y="671" />
+        <di:waypoint x="1222" y="671" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P03F6" bpmnElement="P03F6">
+        <di:waypoint x="632" y="695" />
+        <di:waypoint x="632" y="771" />
+        <di:waypoint x="737" y="771" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="670" y="747" width="42" height="18" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P03F7" bpmnElement="P03F7">
+        <di:waypoint x="907" y="771" />
+        <di:waypoint x="1020" y="771" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNShape id="DI_P04_Pool" bpmnElement="P04_Pool" isHorizontal="true">
+        <dc:Bounds x="20" y="840" width="1330" height="250" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P04_0" bpmnElement="P04_0">
+        <dc:Bounds x="83" y="925" width="32" height="32" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P04_1" bpmnElement="P04_1">
+        <dc:Bounds x="153" y="905" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P04_2" bpmnElement="P04_2">
+        <dc:Bounds x="365" y="905" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P04_3" bpmnElement="P04_3" isMarkerVisible="true">
+        <dc:Bounds x="608" y="917" width="48" height="48" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="548" y="872" width="168" height="40" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P04_4" bpmnElement="P04_4">
+        <dc:Bounds x="737" y="905" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P04_5" bpmnElement="P04_5">
+        <dc:Bounds x="951" y="905" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P04_6" bpmnElement="P04_6">
+        <dc:Bounds x="1222" y="925" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1260" y="928" width="86" height="30" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P04_7" bpmnElement="P04_7">
+        <dc:Bounds x="737" y="1005" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P04_8" bpmnElement="P04_8">
+        <dc:Bounds x="1020" y="1025" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1058" y="1028" width="86" height="30" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_P04F0" bpmnElement="P04F0">
+        <di:waypoint x="115" y="941" />
+        <di:waypoint x="153" y="941" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P04F1" bpmnElement="P04F1">
+        <di:waypoint x="323" y="941" />
+        <di:waypoint x="365" y="941" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P04F2" bpmnElement="P04F2">
+        <di:waypoint x="535" y="941" />
+        <di:waypoint x="608" y="941" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P04F3" bpmnElement="P04F3">
+        <di:waypoint x="656" y="941" />
+        <di:waypoint x="737" y="941" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="670" y="917" width="42" height="18" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P04F4" bpmnElement="P04F4">
+        <di:waypoint x="907" y="941" />
+        <di:waypoint x="951" y="941" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P04F5" bpmnElement="P04F5">
+        <di:waypoint x="1121" y="941" />
+        <di:waypoint x="1222" y="941" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P04F6" bpmnElement="P04F6">
+        <di:waypoint x="632" y="965" />
+        <di:waypoint x="632" y="1041" />
+        <di:waypoint x="737" y="1041" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="670" y="1017" width="42" height="18" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P04F7" bpmnElement="P04F7">
+        <di:waypoint x="907" y="1041" />
+        <di:waypoint x="1020" y="1041" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNShape id="DI_P05_Pool" bpmnElement="P05_Pool" isHorizontal="true">
+        <dc:Bounds x="20" y="1110" width="1330" height="250" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_0" bpmnElement="P05_0">
+        <dc:Bounds x="83" y="1195" width="32" height="32" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_1" bpmnElement="P05_1">
+        <dc:Bounds x="153" y="1175" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_2" bpmnElement="P05_2">
+        <dc:Bounds x="365" y="1175" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_3" bpmnElement="P05_3" isMarkerVisible="true">
+        <dc:Bounds x="608" y="1187" width="48" height="48" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="548" y="1142" width="168" height="40" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_4" bpmnElement="P05_4">
+        <dc:Bounds x="737" y="1175" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_5" bpmnElement="P05_5">
+        <dc:Bounds x="951" y="1175" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_6" bpmnElement="P05_6">
+        <dc:Bounds x="1222" y="1195" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1260" y="1198" width="86" height="30" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_7" bpmnElement="P05_7">
+        <dc:Bounds x="737" y="1275" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_8" bpmnElement="P05_8">
+        <dc:Bounds x="1020" y="1295" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1058" y="1298" width="86" height="30" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_P05F0" bpmnElement="P05F0">
+        <di:waypoint x="115" y="1211" />
+        <di:waypoint x="153" y="1211" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P05F1" bpmnElement="P05F1">
+        <di:waypoint x="323" y="1211" />
+        <di:waypoint x="365" y="1211" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P05F2" bpmnElement="P05F2">
+        <di:waypoint x="535" y="1211" />
+        <di:waypoint x="608" y="1211" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P05F3" bpmnElement="P05F3">
+        <di:waypoint x="656" y="1211" />
+        <di:waypoint x="737" y="1211" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="670" y="1187" width="42" height="18" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P05F4" bpmnElement="P05F4">
+        <di:waypoint x="907" y="1211" />
+        <di:waypoint x="951" y="1211" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P05F5" bpmnElement="P05F5">
+        <di:waypoint x="1121" y="1211" />
+        <di:waypoint x="1222" y="1211" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P05F6" bpmnElement="P05F6">
+        <di:waypoint x="632" y="1235" />
+        <di:waypoint x="632" y="1311" />
+        <di:waypoint x="737" y="1311" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="670" y="1287" width="42" height="18" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P05F7" bpmnElement="P05F7">
+        <di:waypoint x="907" y="1311" />
+        <di:waypoint x="1020" y="1311" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNShape id="DI_P06_Pool" bpmnElement="P06_Pool" isHorizontal="true">
+        <dc:Bounds x="20" y="1380" width="1330" height="250" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P06_0" bpmnElement="P06_0">
+        <dc:Bounds x="83" y="1465" width="32" height="32" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P06_1" bpmnElement="P06_1">
+        <dc:Bounds x="153" y="1445" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P06_2" bpmnElement="P06_2">
+        <dc:Bounds x="365" y="1445" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P06_3" bpmnElement="P06_3" isMarkerVisible="true">
+        <dc:Bounds x="608" y="1457" width="48" height="48" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="548" y="1412" width="168" height="40" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P06_4" bpmnElement="P06_4">
+        <dc:Bounds x="737" y="1445" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P06_5" bpmnElement="P06_5">
+        <dc:Bounds x="951" y="1445" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P06_6" bpmnElement="P06_6">
+        <dc:Bounds x="1222" y="1465" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1260" y="1468" width="86" height="30" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P06_7" bpmnElement="P06_7">
+        <dc:Bounds x="737" y="1545" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P06_8" bpmnElement="P06_8">
+        <dc:Bounds x="1020" y="1565" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1058" y="1568" width="86" height="30" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_P06F0" bpmnElement="P06F0">
+        <di:waypoint x="115" y="1481" />
+        <di:waypoint x="153" y="1481" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P06F1" bpmnElement="P06F1">
+        <di:waypoint x="323" y="1481" />
+        <di:waypoint x="365" y="1481" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P06F2" bpmnElement="P06F2">
+        <di:waypoint x="535" y="1481" />
+        <di:waypoint x="608" y="1481" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P06F3" bpmnElement="P06F3">
+        <di:waypoint x="656" y="1481" />
+        <di:waypoint x="737" y="1481" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="670" y="1457" width="42" height="18" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P06F4" bpmnElement="P06F4">
+        <di:waypoint x="907" y="1481" />
+        <di:waypoint x="951" y="1481" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P06F5" bpmnElement="P06F5">
+        <di:waypoint x="1121" y="1481" />
+        <di:waypoint x="1222" y="1481" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P06F6" bpmnElement="P06F6">
+        <di:waypoint x="632" y="1505" />
+        <di:waypoint x="632" y="1581" />
+        <di:waypoint x="737" y="1581" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="670" y="1557" width="42" height="18" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P06F7" bpmnElement="P06F7">
+        <di:waypoint x="907" y="1581" />
+        <di:waypoint x="1020" y="1581" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNShape id="DI_P07_Pool" bpmnElement="P07_Pool" isHorizontal="true">
+        <dc:Bounds x="20" y="1650" width="1330" height="250" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_0" bpmnElement="P07_0">
+        <dc:Bounds x="83" y="1735" width="32" height="32" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_1" bpmnElement="P07_1">
+        <dc:Bounds x="153" y="1715" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_2" bpmnElement="P07_2">
+        <dc:Bounds x="365" y="1715" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_3" bpmnElement="P07_3" isMarkerVisible="true">
+        <dc:Bounds x="608" y="1727" width="48" height="48" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="548" y="1682" width="168" height="40" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_4" bpmnElement="P07_4">
+        <dc:Bounds x="737" y="1715" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_5" bpmnElement="P07_5">
+        <dc:Bounds x="951" y="1715" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_6" bpmnElement="P07_6">
+        <dc:Bounds x="1222" y="1735" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1260" y="1738" width="86" height="30" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_7" bpmnElement="P07_7">
+        <dc:Bounds x="737" y="1815" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P07_8" bpmnElement="P07_8">
+        <dc:Bounds x="1020" y="1835" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1058" y="1838" width="86" height="30" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_P07F0" bpmnElement="P07F0">
+        <di:waypoint x="115" y="1751" />
+        <di:waypoint x="153" y="1751" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P07F1" bpmnElement="P07F1">
+        <di:waypoint x="323" y="1751" />
+        <di:waypoint x="365" y="1751" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P07F2" bpmnElement="P07F2">
+        <di:waypoint x="535" y="1751" />
+        <di:waypoint x="608" y="1751" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P07F3" bpmnElement="P07F3">
+        <di:waypoint x="656" y="1751" />
+        <di:waypoint x="737" y="1751" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="670" y="1727" width="42" height="18" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P07F4" bpmnElement="P07F4">
+        <di:waypoint x="907" y="1751" />
+        <di:waypoint x="951" y="1751" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P07F5" bpmnElement="P07F5">
+        <di:waypoint x="1121" y="1751" />
+        <di:waypoint x="1222" y="1751" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P07F6" bpmnElement="P07F6">
+        <di:waypoint x="632" y="1775" />
+        <di:waypoint x="632" y="1851" />
+        <di:waypoint x="737" y="1851" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="670" y="1827" width="42" height="18" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P07F7" bpmnElement="P07F7">
+        <di:waypoint x="907" y="1851" />
+        <di:waypoint x="1020" y="1851" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNShape id="DI_P08_Pool" bpmnElement="P08_Pool" isHorizontal="true">
+        <dc:Bounds x="20" y="1920" width="1330" height="250" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P08_0" bpmnElement="P08_0">
+        <dc:Bounds x="83" y="2005" width="32" height="32" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P08_1" bpmnElement="P08_1">
+        <dc:Bounds x="153" y="1985" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P08_2" bpmnElement="P08_2">
+        <dc:Bounds x="365" y="1985" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P08_3" bpmnElement="P08_3" isMarkerVisible="true">
+        <dc:Bounds x="608" y="1997" width="48" height="48" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="548" y="1952" width="168" height="40" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P08_4" bpmnElement="P08_4">
+        <dc:Bounds x="737" y="1985" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P08_5" bpmnElement="P08_5">
+        <dc:Bounds x="951" y="1985" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P08_6" bpmnElement="P08_6">
+        <dc:Bounds x="1222" y="2005" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1260" y="2008" width="86" height="30" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P08_7" bpmnElement="P08_7">
+        <dc:Bounds x="737" y="2085" width="170" height="72" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P08_8" bpmnElement="P08_8">
+        <dc:Bounds x="1020" y="2105" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1058" y="2108" width="86" height="30" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_P08F0" bpmnElement="P08F0">
+        <di:waypoint x="115" y="2021" />
+        <di:waypoint x="153" y="2021" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P08F1" bpmnElement="P08F1">
+        <di:waypoint x="323" y="2021" />
+        <di:waypoint x="365" y="2021" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P08F2" bpmnElement="P08F2">
+        <di:waypoint x="535" y="2021" />
+        <di:waypoint x="608" y="2021" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P08F3" bpmnElement="P08F3">
+        <di:waypoint x="656" y="2021" />
+        <di:waypoint x="737" y="2021" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="670" y="1997" width="42" height="18" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P08F4" bpmnElement="P08F4">
+        <di:waypoint x="907" y="2021" />
+        <di:waypoint x="951" y="2021" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P08F5" bpmnElement="P08F5">
+        <di:waypoint x="1121" y="2021" />
+        <di:waypoint x="1222" y="2021" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P08F6" bpmnElement="P08F6">
+        <di:waypoint x="632" y="2045" />
+        <di:waypoint x="632" y="2121" />
+        <di:waypoint x="737" y="2121" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="670" y="2097" width="42" height="18" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P08F7" bpmnElement="P08F7">
+        <di:waypoint x="907" y="2121" />
+        <di:waypoint x="1020" y="2121" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

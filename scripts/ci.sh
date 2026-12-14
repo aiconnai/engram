@@ -40,14 +40,28 @@ run_quality_budget_lane() {
   )
 }
 
+# Cargo de-duplicates target selectors. Keep the same explicit binaries as CI
+# without running their tests again after --tests in the fallback path.
+run_core_tests() {
+  local targets=(--no-default-features --features "$CI_REQUIRED_FEATURES"
+                 --lib --tests --bin engram-server --bin engram-watcher)
+  if command -v cargo-nextest >/dev/null 2>&1; then
+    cargo nextest --version
+    cargo nextest run --cargo-profile ci "${targets[@]}"
+  else
+    cargo --version
+    cargo test --profile ci "${targets[@]}"
+  fi
+}
+
 case "${1:-}" in
-  "") ;;
+  ""|core-tests) ;;
   quality-budgets)
     run_quality_budget_lane
     exit $?
     ;;
   *)
-    echo "usage: scripts/ci.sh [quality-budgets]" >&2
+    echo "usage: scripts/ci.sh [quality-budgets|core-tests]" >&2
     exit 2
     ;;
 esac
@@ -58,6 +72,11 @@ if [[ -z "${CI_REQUIRED_FEATURES:-}" ]]; then
 fi
 
 : "${CI_REQUIRED_FEATURES:?CI_REQUIRED_FEATURES must be set or defined in $SCRIPT_DIR/ci-required-features.env}"
+
+if [[ "${1:-}" == core-tests ]]; then
+  run_core_tests
+  exit 0
+fi
 
 echo "==> [1/7] Format"
 cargo fmt --all -- --check
@@ -75,12 +94,8 @@ python3 "$SCRIPT_DIR/test_check_quality_ci_contract.py"
 bash "$SCRIPT_DIR/../docs/harness/bin/run-offline-lane.sh"
 
 echo "==> [4/7] Core tests (lib + integration, matching required GitHub CI job)"
-# Mirrors the required "Test (ubuntu-latest)" job as closely as practical for local work.
-if command -v cargo-nextest >/dev/null 2>&1; then
-  cargo nextest run --cargo-profile ci --no-default-features --features "$CI_REQUIRED_FEATURES" --lib --tests --bin engram-server --bin engram-watcher
-else
-  cargo test --profile ci --no-default-features --features "$CI_REQUIRED_FEATURES" --lib --tests
-fi
+python3 "$SCRIPT_DIR/test_ci_core.py"
+run_core_tests
 
 if [[ "$CI_RUN_FULL_FEATURES" == "1" ]]; then
   echo "==> Optional full feature checks"
@@ -96,12 +111,6 @@ if [[ "$CI_RUN_BACKEND_SMOKE" == "1" ]]; then
   echo "==> Optional backend smoke tests"
   run_optional cargo test --profile ci --no-default-features --features local-embeddings --lib embedding::onnx
   run_optional cargo test --profile ci --no-default-features --features openai,neural-rerank --lib search::neural_rerank
-fi
-
-if ! command -v cargo-nextest >/dev/null 2>&1; then
-  # Binary unit tests (already covered in nextest invocation above when nextest is present)
-  cargo test --profile ci --no-default-features --features "$CI_REQUIRED_FEATURES" --bin engram-server
-  cargo test --profile ci --no-default-features --features "$CI_REQUIRED_FEATURES" --bin engram-watcher
 fi
 
 echo "==> [5/7] Fast offline Python contract tests (blocking; mirror the required Test job)"
@@ -127,6 +136,8 @@ cargo check -p engram-wasm --all-targets
 cargo check -p engram-wasm --target wasm32-unknown-unknown
 
 echo "==> [7/7] Documentation, generated MCP reference + public surface contracts"
+python3 "$SCRIPT_DIR/test_check_bpmn.py"
+python3 "$SCRIPT_DIR/check_bpmn.py"
 ./scripts/generate-mcp-reference.sh --check
 # Public Claims Gate: tool counts / banned claims in public docs, and the advertised
 # surface baseline (regenerate with `check-advertised-contracts.py ... --write`).

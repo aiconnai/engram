@@ -290,6 +290,8 @@ fn permission_denial_for_http_request(
 
     // Unwrap the `tools/call` envelope once, here: authorization sees exactly
     // the bare arguments the dispatcher will receive (never the envelope).
+    // This is a static pre-check; persistent scope grants are verified
+    // separately by dispatch before the tool runs.
     let (tool_name, arguments) = crate::mcp::permission::tool_call_parts(&request.params)?;
 
     crate::mcp::permission::check_transport_authorization(
@@ -389,5 +391,23 @@ mod tests {
                 "dispatch still denies the {key} self-restriction"
             );
         }
+    }
+
+    #[test]
+    fn http_pre_check_defers_scope_grant_verification_to_dispatch() {
+        let principal = alpha_writer();
+        let arguments = json!({"workspace": "alpha", "scope_path": "global/project:fixture"});
+        let request = call(json!({"name": "memory_list", "arguments": arguments}));
+        assert!(permission_denial_for_http_request(&request, &principal).is_none());
+
+        let storage = crate::storage::Storage::open_in_memory().unwrap();
+        let denial = crate::mcp::permission::check_dispatch_authorization(
+            &storage,
+            "memory_list",
+            &arguments,
+            Some(&principal),
+        )
+        .expect("the in-memory fixture has not granted access");
+        assert_eq!(denial["error"]["code"], "permission_denied");
     }
 }

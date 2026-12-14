@@ -1,0 +1,270 @@
+<?xml version='1.0' encoding='utf-8'?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Defs_P05" targetNamespace="https://aiconnai.com/engram/bpmn/P05" exporter="Engram | BPMN 2.0.2">
+  <bpmn:process id="P05" name="P05 | ATUAL • Delta SQLite" isExecutable="false">
+    <bpmn:documentation>AS-IS • Uma página lê versão e eventos no mesmo snapshot. O limite de consumo é 10.000 eventos. A leitura adicional detecta se a página terminou antes do fim do histórico. O cursor segue o último evento consumido, inclusive quando não há memória a devolver. Linha ilegível interrompe a página; exclusão sem ID exige reconstrução. O consumidor confirma dados e cursor juntos na réplica. sync_state é informativo e separado, não uma confirmação automática. Um cursor legado igual ao topo reduzido pode ocultar perda anterior. Evidência por elemento em ../rastreabilidade.md.</bpmn:documentation>
+    <bpmn:startEvent id="P05_start">
+      <bpmn:outgoing>P05_f0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P05_input" name="Ler since_version como inteiro">
+      <bpmn:incoming>P05_f0</bpmn:incoming>
+      <bpmn:outgoing>P05_f2</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P05_input_err" attachedToRef="P05_input" cancelActivity="true">
+      <bpmn:outgoing>P05_f1</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P05_input_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P05_input_stop" name="Erro de entrada">
+      <bpmn:incoming>P05_f1</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P05_read" name="Abrir ou reutilizar snapshot e ler versão">
+      <bpmn:incoming>P05_f2</bpmn:incoming>
+      <bpmn:outgoing>P05_f4</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P05_read_err" attachedToRef="P05_read" cancelActivity="true">
+      <bpmn:outgoing>P05_f3</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P05_read_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P05_read_stop" name="Erro de armazenamento">
+      <bpmn:incoming>P05_f3</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:exclusiveGateway id="P05_future" name="Cursor acima do topo?" gatewayDirection="Diverging">
+      <bpmn:incoming>P05_f4</bpmn:incoming>
+      <bpmn:outgoing>P05_f5</bpmn:outgoing>
+      <bpmn:outgoing>P05_f7</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P05_future_act" name="Solicitar novo snapshot">
+      <bpmn:incoming>P05_f5</bpmn:incoming>
+      <bpmn:outgoing>P05_f6</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P05_future_stop" name="Ressincronizar">
+      <bpmn:incoming>P05_f6</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P05_events" name="Ler até 10.001 e consumir até 10.000 em ordem">
+      <bpmn:incoming>P05_f7</bpmn:incoming>
+      <bpmn:outgoing>P05_f8</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P05_gap" name="Histórico aplicável?" gatewayDirection="Diverging" default="P05_f9">
+      <bpmn:incoming>P05_f8</bpmn:incoming>
+      <bpmn:outgoing>P05_f9</bpmn:outgoing>
+      <bpmn:outgoing>P05_f11</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P05_gap_act" name="Recusar lacuna ou exclusão sem ID">
+      <bpmn:incoming>P05_f9</bpmn:incoming>
+      <bpmn:outgoing>P05_f10</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P05_gap_stop" name="Ressincronizar">
+      <bpmn:incoming>P05_f10</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P05_group" name="Combinar criações, edições e exclusões por ID">
+      <bpmn:incoming>P05_f11</bpmn:incoming>
+      <bpmn:outgoing>P05_f12</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P05_load" name="Carregar registros vivos sem tracking; ignorar NotFound">
+      <bpmn:incoming>P05_f12</bpmn:incoming>
+      <bpmn:outgoing>P05_f14</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P05_load_err" attachedToRef="P05_load" cancelActivity="true">
+      <bpmn:outgoing>P05_f13</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P05_load_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P05_load_stop" name="Falha da página">
+      <bpmn:incoming>P05_f13</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P05_cursor" name="Retornar cursor de leitura, sem confirmar aplicação">
+      <bpmn:incoming>P05_f14</bpmn:incoming>
+      <bpmn:outgoing>P05_f15</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P05_end" name="Página, inclusive vazia">
+      <bpmn:incoming>P05_f15</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="P05_f0" sourceRef="P05_start" targetRef="P05_input" />
+    <bpmn:sequenceFlow id="P05_f1" sourceRef="P05_input_err" targetRef="P05_input_stop" name="Ausente ou inválido" />
+    <bpmn:sequenceFlow id="P05_f2" sourceRef="P05_input" targetRef="P05_read" />
+    <bpmn:sequenceFlow id="P05_f3" sourceRef="P05_read_err" targetRef="P05_read_stop" name="Falha de leitura" />
+    <bpmn:sequenceFlow id="P05_f4" sourceRef="P05_read" targetRef="P05_future" />
+    <bpmn:sequenceFlow id="P05_f5" sourceRef="P05_future" targetRef="P05_future_act" name="Sim" />
+    <bpmn:sequenceFlow id="P05_f6" sourceRef="P05_future_act" targetRef="P05_future_stop" />
+    <bpmn:sequenceFlow id="P05_f7" sourceRef="P05_future" targetRef="P05_events" name="Não" />
+    <bpmn:sequenceFlow id="P05_f8" sourceRef="P05_events" targetRef="P05_gap" />
+    <bpmn:sequenceFlow id="P05_f9" sourceRef="P05_gap" targetRef="P05_gap_act" name="Não" />
+    <bpmn:sequenceFlow id="P05_f10" sourceRef="P05_gap_act" targetRef="P05_gap_stop" />
+    <bpmn:sequenceFlow id="P05_f11" sourceRef="P05_gap" targetRef="P05_group" name="Sim" />
+    <bpmn:sequenceFlow id="P05_f12" sourceRef="P05_group" targetRef="P05_load" />
+    <bpmn:sequenceFlow id="P05_f13" sourceRef="P05_load_err" targetRef="P05_load_stop" name="Outro erro" />
+    <bpmn:sequenceFlow id="P05_f14" sourceRef="P05_load" targetRef="P05_cursor" />
+    <bpmn:sequenceFlow id="P05_f15" sourceRef="P05_cursor" targetRef="P05_end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_P05" name="P05 | ATUAL • Delta SQLite">
+    <bpmndi:BPMNPlane id="Plane_P05" bpmnElement="P05">
+      <bpmndi:BPMNShape id="DI_P05_start" bpmnElement="P05_start">
+        <dc:Bounds x="238" y="29" width="32" height="32" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_input" bpmnElement="P05_input">
+        <dc:Bounds x="122" y="126" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_input_err" bpmnElement="P05_input_err">
+        <dc:Bounds x="371" y="144" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_input_stop" bpmnElement="P05_input_stop">
+        <dc:Bounds x="768" y="143" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="137" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_read" bpmnElement="P05_read">
+        <dc:Bounds x="122" y="240" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_read_err" bpmnElement="P05_read_err">
+        <dc:Bounds x="371" y="258" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_read_stop" bpmnElement="P05_read_stop">
+        <dc:Bounds x="768" y="257" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="251" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_future" bpmnElement="P05_future" isMarkerVisible="true">
+        <dc:Bounds x="231" y="364" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="22" y="366" width="195" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_future_act" bpmnElement="P05_future_act">
+        <dc:Bounds x="450" y="354" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_future_stop" bpmnElement="P05_future_stop">
+        <dc:Bounds x="768" y="371" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="365" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_events" bpmnElement="P05_events">
+        <dc:Bounds x="122" y="468" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_gap" bpmnElement="P05_gap" isMarkerVisible="true">
+        <dc:Bounds x="231" y="592" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="22" y="594" width="195" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_gap_act" bpmnElement="P05_gap_act">
+        <dc:Bounds x="450" y="582" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_gap_stop" bpmnElement="P05_gap_stop">
+        <dc:Bounds x="768" y="599" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="593" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_group" bpmnElement="P05_group">
+        <dc:Bounds x="122" y="696" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_load" bpmnElement="P05_load">
+        <dc:Bounds x="122" y="810" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_load_err" bpmnElement="P05_load_err">
+        <dc:Bounds x="371" y="828" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_load_stop" bpmnElement="P05_load_stop">
+        <dc:Bounds x="768" y="827" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="821" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_cursor" bpmnElement="P05_cursor">
+        <dc:Bounds x="122" y="924" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P05_end" bpmnElement="P05_end">
+        <dc:Bounds x="238" y="1055" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1049" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_P05_f0" bpmnElement="P05_f0">
+        <di:waypoint x="254" y="61" />
+        <di:waypoint x="254" y="126" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P05_f1" bpmnElement="P05_f1">
+        <di:waypoint x="401" y="159" />
+        <di:waypoint x="768" y="159" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="129" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P05_f2" bpmnElement="P05_f2">
+        <di:waypoint x="254" y="192" />
+        <di:waypoint x="254" y="240" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P05_f3" bpmnElement="P05_f3">
+        <di:waypoint x="401" y="273" />
+        <di:waypoint x="768" y="273" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="243" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P05_f4" bpmnElement="P05_f4">
+        <di:waypoint x="254" y="306" />
+        <di:waypoint x="254" y="364" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P05_f5" bpmnElement="P05_f5">
+        <di:waypoint x="277" y="387" />
+        <di:waypoint x="450" y="387" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="357" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P05_f6" bpmnElement="P05_f6">
+        <di:waypoint x="714" y="387" />
+        <di:waypoint x="768" y="387" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P05_f7" bpmnElement="P05_f7">
+        <di:waypoint x="254" y="410" />
+        <di:waypoint x="254" y="468" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="428" width="98" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P05_f8" bpmnElement="P05_f8">
+        <di:waypoint x="254" y="534" />
+        <di:waypoint x="254" y="592" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P05_f9" bpmnElement="P05_f9">
+        <di:waypoint x="277" y="615" />
+        <di:waypoint x="450" y="615" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="585" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P05_f10" bpmnElement="P05_f10">
+        <di:waypoint x="714" y="615" />
+        <di:waypoint x="768" y="615" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P05_f11" bpmnElement="P05_f11">
+        <di:waypoint x="254" y="638" />
+        <di:waypoint x="254" y="696" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="656" width="98" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P05_f12" bpmnElement="P05_f12">
+        <di:waypoint x="254" y="762" />
+        <di:waypoint x="254" y="810" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P05_f13" bpmnElement="P05_f13">
+        <di:waypoint x="401" y="843" />
+        <di:waypoint x="768" y="843" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="813" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P05_f14" bpmnElement="P05_f14">
+        <di:waypoint x="254" y="876" />
+        <di:waypoint x="254" y="924" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P05_f15" bpmnElement="P05_f15">
+        <di:waypoint x="254" y="990" />
+        <di:waypoint x="254" y="1055" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

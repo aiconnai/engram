@@ -6,7 +6,7 @@ use super::support::{json_rpc_request, test_app_with_rate_limits};
 
 #[tokio::test]
 async fn test_health_includes_http_transport_metrics() {
-    let app = test_app_with_rate_limits(None, 100, 1, None);
+    let app = test_app_with_rate_limits(None, 1, 1, None);
 
     let first = app
         .clone()

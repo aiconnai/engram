@@ -180,7 +180,7 @@ pub fn bm25_search_complete_with_options(
             m.created_at, m.updated_at, m.last_accessed_at, m.owner_id,
             m.visibility, m.version, m.has_embedding, m.metadata,
             m.scope_type, m.scope_id, m.expires_at,
-            m.workspace, m.tier, m.lifecycle_state,
+            m.workspace, m.tier, m.lifecycle_state, m.summary_of_id,
             bm25(memories_fts) as score
         FROM memories_fts fts
         JOIN memories m ON fts.rowid = m.id

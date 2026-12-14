@@ -47,12 +47,14 @@ Usage:
   docs/harness/bin/sensors.sh mcp
   docs/harness/bin/sensors.sh baseline
   docs/harness/bin/sensors.sh status --json
+  docs/harness/bin/sensors.sh verify-current [--json]
   docs/harness/bin/sensors.sh [--exclude-sensor <name> --known-issue docs/harness/known-issues/YYYY-MM-DD-slug.md --reason "short reason"]
 
 Default/full: clean granular run of fmt -> clippy -> test (lib/integration) -> wasm -> doc -> MCP reference
 check, then PR title policy and harness doctor.
 Optional lanes are developer aids and do not replace the full gate.
 Status JSON is a read-only snapshot of docs/harness/.sensors-last and does not run the gate.
+Verify-current is read-only and requires a clean full result matching the live HEAD and worktree digest.
 Exclusion mode is reserved for documented external-dependency outages (ex.: API embedding, watcher GUI, socket/grpc transport)
 and must be pre-registered in progress.md + known-issue file.
 USAGE
@@ -74,6 +76,7 @@ CI_STEP_STATUSES=()
 CI_STEP_ORDER=()
 CI_REQUIRED_FEATURES_VALUE=""
 CI_FEATURES_SOURCE="default"
+PROVENANCE_BEFORE=""
 
 set_ci_step_status() {
   local step="$1"
@@ -106,22 +109,15 @@ get_ci_step_status() {
 }
 
 resolve_ci_required_features() {
-  if [ -n "${CI_REQUIRED_FEATURES:-}" ]; then
-    CI_REQUIRED_FEATURES_VALUE="$CI_REQUIRED_FEATURES"
-    CI_FEATURES_SOURCE="env"
-    return 0
+  local canonical
+  if ! canonical="$(python3 -E -S -B "$BIN_DIR/sensors_provenance.py" "$REPO_ROOT" features)" \
+    || [ -z "$canonical" ] || [ "${CI_REQUIRED_FEATURES:-$canonical}" != "$canonical" ]; then
+    echo "ERROR: CI_REQUIRED_FEATURES must match scripts/ci-required-features.env for full sensors" >&2
+    write_sensors_last "fail" "fail" "fail" "$MODE" "required feature policy"
+    exit 1
   fi
-  if [ -f scripts/ci-required-features.env ]; then
-    # shellcheck source=scripts/ci-required-features.env
-    source scripts/ci-required-features.env
-    if [ -n "${CI_REQUIRED_FEATURES:-}" ]; then
-      CI_REQUIRED_FEATURES_VALUE="$CI_REQUIRED_FEATURES"
-      CI_FEATURES_SOURCE="scripts/ci-required-features.env"
-      return 0
-    fi
-  fi
-  CI_REQUIRED_FEATURES_VALUE=""
-  CI_FEATURES_SOURCE="fallback-empty"
+  CI_REQUIRED_FEATURES_VALUE="$canonical"
+  CI_FEATURES_SOURCE="scripts/ci-required-features.env"
 }
 
 ci_step_status_json() {
@@ -148,6 +144,7 @@ emit_status_json() {
 
   python3 -c 'import json
 import sys
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -200,6 +197,10 @@ ci_status = fields.get("ci_status", "")
 doctor_status = fields.get("doctor_status", "")
 last_mode = fields.get("mode", "")
 last_timestamp = fields.get("timestamp", "")
+provenance = {
+    key: fields.get(key, "")
+    for key in ("head_before", "worktree_sha256_before", "head_after", "worktree_sha256_after")
+}
 
 valid_statuses = {"pass", "pass_with_exclusion", "fail"}
 if snapshot_path.exists():
@@ -208,6 +209,21 @@ if snapshot_path.exists():
         add_check("sensors_last:status", "fail", ".sensors-last status is invalid", repo_snapshot_path)
     else:
         add_check("sensors_last:status", "pass", ".sensors-last status is parseable", repo_snapshot_path)
+
+    if not any(provenance.values()) and "provenance_status" not in fields:
+        warnings.append("legacy sensor result has no worktree provenance")
+        add_check("sensors_last:provenance", "warn", "no worktree provenance", repo_snapshot_path)
+    elif (
+        fields.get("provenance_status") != "stable"
+        or any(not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", provenance[key]) for key in ("head_before", "head_after"))
+        or any(not re.fullmatch(r"[0-9a-f]{64}", provenance[key]) for key in ("worktree_sha256_before", "worktree_sha256_after"))
+        or provenance["head_before"] != provenance["head_after"]
+        or provenance["worktree_sha256_before"] != provenance["worktree_sha256_after"]
+    ):
+        failures.append("sensor result has invalid or unstable worktree provenance")
+        add_check("sensors_last:provenance", "fail", "invalid or unstable worktree provenance", repo_snapshot_path)
+    else:
+        add_check("sensors_last:provenance", "pass", "recorded start and end snapshots agree", repo_snapshot_path)
 
     for key, value in {
         "ci_status": ci_status,
@@ -259,6 +275,7 @@ payload = {
     "log_path": repo_log_path if log_path.exists() else "",
     "last_mode": last_mode,
     "last_timestamp": last_timestamp,
+    "provenance": {"status": fields.get("provenance_status", ""), **provenance},
     "ci_status": ci_status,
     "doctor_status": doctor_status,
     "known_issue": fields.get("excluded_known_issue", ""),
@@ -327,6 +344,7 @@ append_sensors_log() {
   local ci_label="$5"
   local timestamp="$6"
   local duration_sec="$7"
+  local provenance_json="$8"
   local exclusion_json="null"
 
   rotate_sensors_log
@@ -335,7 +353,7 @@ append_sensors_log() {
     exclusion_json="{\"sensor\":\"$(json_escape "$EXCLUDE_SENSOR")\",\"known_issue\":\"$(json_escape "$KNOWN_ISSUE")\",\"reason\":\"$(json_escape "$EXCLUSION_REASON")\"}"
   fi
 
-  printf '{"schema_version":"sensors-log-v1","timestamp":"%s","tool":"sensors","mode":"%s","status":"%s","duration_sec":%s,"ci_status":"%s","doctor_status":"%s","ci_command":"%s","ci_steps":%s,"exclusion":%s,"artifacts":[{"path":"%s","kind":"sensors_last","format":"key_value"}]}\n' \
+  printf '{"schema_version":"sensors-log-v1","timestamp":"%s","tool":"sensors","mode":"%s","status":"%s","duration_sec":%s,"ci_status":"%s","doctor_status":"%s","ci_command":"%s","ci_features":"%s","ci_steps":%s,"exclusion":%s,"provenance":%s,"artifacts":[{"path":"%s","kind":"sensors_last","format":"key_value"}]}\n' \
     "$(json_escape "$timestamp")" \
     "$(json_escape "$mode")" \
     "$(json_escape "$status")" \
@@ -343,8 +361,10 @@ append_sensors_log() {
     "$(json_escape "$ci_status")" \
     "$(json_escape "$doctor_status")" \
     "$(json_escape "$ci_label")" \
+    "$CI_REQUIRED_FEATURES_VALUE" \
     "$(ci_step_status_json)" \
     "$exclusion_json" \
+    "$provenance_json" \
     "$SENSORS_LAST_PATH" >> "$SENSORS_LOG_PATH"
 }
 
@@ -356,6 +376,22 @@ write_sensors_last() {
   local ci_label="$5"
   local timestamp=""
   local duration_sec=""
+  local provenance_after="" provenance_status="stable"
+  local head_before="" worktree_before="" head_after="" worktree_after=""
+  local provenance_json=""
+
+  read -r head_before worktree_before <<<"$PROVENANCE_BEFORE"
+  if ! provenance_after="$(python3 "$BIN_DIR/sensors_provenance.py" "$REPO_ROOT")"; then
+    provenance_status="unavailable"
+  else
+    read -r head_after worktree_after <<<"$provenance_after"
+    if [ "$PROVENANCE_BEFORE" != "$provenance_after" ]; then
+      provenance_status="changed"
+    fi
+  fi
+  if [ "$provenance_status" != "stable" ]; then
+    status="fail"
+  fi
 
   timestamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   duration_sec="$(sensors_duration_sec)"
@@ -365,8 +401,14 @@ write_sensors_last() {
     echo "ci_status=$ci_status"
     echo "doctor_status=$doctor_status"
     echo "mode=$mode"
+    echo "ci_features=$CI_REQUIRED_FEATURES_VALUE"
     echo "timestamp=$timestamp"
     echo "duration_sec=$duration_sec"
+    echo "provenance_status=$provenance_status"
+    echo "head_before=$head_before"
+    echo "worktree_sha256_before=$worktree_before"
+    echo "head_after=$head_after"
+    echo "worktree_sha256_after=$worktree_after"
     [ -n "${EXCLUSION_NOTE:-}" ] && echo "$EXCLUSION_NOTE"
     [ -n "$EXCLUDE_SENSOR" ] && echo "excluded_sensor=$EXCLUDE_SENSOR"
     [ -n "$KNOWN_ISSUE" ] && echo "excluded_known_issue=$KNOWN_ISSUE"
@@ -374,7 +416,13 @@ write_sensors_last() {
     echo "ci=$ci_label + harness doctor"
   } > "$SENSORS_LAST_PATH"
 
-  append_sensors_log "$status" "$ci_status" "$doctor_status" "$mode" "$ci_label + harness doctor" "$timestamp" "$duration_sec"
+  provenance_json="$(printf '{"status":"%s","head_before":"%s","worktree_sha256_before":"%s","head_after":"%s","worktree_sha256_after":"%s"}' \
+    "$provenance_status" "$head_before" "$worktree_before" "$head_after" "$worktree_after")"
+  append_sensors_log "$status" "$ci_status" "$doctor_status" "$mode" "$ci_label + harness doctor" "$timestamp" "$duration_sec" "$provenance_json"
+  if [ "$provenance_status" != "stable" ]; then
+    echo "FAIL: sensors worktree provenance $provenance_status; rerun on a stable checkout" >&2
+    return 1
+  fi
 }
 
 run_step() {
@@ -538,6 +586,21 @@ $(grep -E "^thread '.*' panicked at" "$CI_OUTPUT" | sed -E "s/^thread '([^']+)'.
   return 0
 }
 
+# A verification request cannot silently select or run another mode.
+if [ "${1:-}" = "verify-current" ]; then
+  SUPPRESS_ABORT_MESSAGE=1
+  shift
+  if [ "$#" -ne 0 ] && { [ "$#" -ne 1 ] || [ "$1" != "--json" ]; }; then
+    echo "Usage: sensors.sh verify-current [--json]" >&2
+    exit 2
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "ERROR: python3 is required for sensors.sh verify-current" >&2
+    exit 2
+  fi
+  exec python3 -E -S -B "$BIN_DIR/sensors_provenance.py" "$REPO_ROOT" verify-current "$@"
+fi
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --exclude-sensor)
@@ -651,7 +714,9 @@ if [ -n "$EXCLUDE_SENSOR" ] || [ -n "$KNOWN_ISSUE" ] || [ -n "$EXCLUSION_REASON"
   fi
 fi
 
+PROVENANCE_BEFORE="$(python3 "$BIN_DIR/sensors_provenance.py" "$REPO_ROOT")"
 echo "==> [harness] sensors.sh starting at $(date -u +%Y-%m-%dT%H:%M:%SZ) (mode=$MODE)"
+echo "==> [harness] source provenance (HEAD worktree_sha256): $PROVENANCE_BEFORE"
 echo "==> [harness] security contract: docs/harness/security/anthropic-reference-harness.md (DEFAULT_MODE=static_read_only)"
 echo "==> [harness] tuning files: .claude/scan-extras.txt, .claude/fp-rules.txt"
 
@@ -715,17 +780,8 @@ case "$MODE" in
 esac
 
 resolve_ci_required_features
-
-echo "==> [harness] CI features source: ${CI_FEATURES_SOURCE}; CI_REQUIRED_FEATURES=${CI_REQUIRED_FEATURES_VALUE:-<empty>}"
-
-CI_REQUIRED_FEATURES_ENV=""
-if [ -n "$CI_REQUIRED_FEATURES_VALUE" ]; then
-  CI_REQUIRED_FEATURES_ENV="CI_REQUIRED_FEATURES=$CI_REQUIRED_FEATURES_VALUE"
-fi
-
-if [ -z "$CI_REQUIRED_FEATURES_VALUE" ]; then
-  echo "WARN: CI_REQUIRED_FEATURES not available; using cargo defaults"
-fi
+echo "==> [harness] CI features source: $CI_FEATURES_SOURCE; CI_REQUIRED_FEATURES=$CI_REQUIRED_FEATURES_VALUE"
+CI_REQUIRED_FEATURES_ENV="CI_REQUIRED_FEATURES=$CI_REQUIRED_FEATURES_VALUE"
 
 echo "==> [harness] running granular CI steps"
 CI_OUTPUT="$(mktemp)"

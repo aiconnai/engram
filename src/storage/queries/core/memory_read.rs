@@ -1,4 +1,5 @@
 use super::*;
+use rusqlite::OptionalExtension;
 
 pub(super) fn get_memory_internal(
     conn: &Connection,
@@ -21,7 +22,8 @@ pub(super) fn get_memory_internal(
 
     let mut memory = stmt
         .query_row(params![id, now], memory_from_row)
-        .map_err(|_| EngramError::NotFound(id))?;
+        .optional()?
+        .ok_or(EngramError::NotFound(id))?;
 
     memory.tags = load_tags(conn, id)?;
 

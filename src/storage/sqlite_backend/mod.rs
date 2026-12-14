@@ -409,8 +409,10 @@ impl CloudSyncBackend for SqliteBackend {
     }
 
     fn sync_delta(&self, since_version: u64) -> Result<SyncDelta> {
+        let since_version = i64::try_from(since_version)
+            .map_err(|_| EngramError::InvalidInput("sync version exceeds SQLite range".into()))?;
         self.storage.with_connection(|conn| {
-            let delta = get_sync_delta(conn, since_version as i64)?;
+            let delta = get_sync_delta(conn, since_version)?;
             Ok(SyncDelta {
                 created: delta.created,
                 updated: delta.updated,

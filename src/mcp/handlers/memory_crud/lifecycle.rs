@@ -149,7 +149,7 @@ pub fn set_expiration(ctx: &HandlerContext, params: Value) -> Value {
 }
 
 pub fn cleanup_expired(ctx: &HandlerContext, params: Value) -> Value {
-    use crate::storage::queries::{cleanup_expired_memories, count_expired_memories};
+    use crate::storage::queries::cleanup_expired_memories;
 
     if let Some(denial) = crate::mcp::permission::check_tool_authorization(
         None,
@@ -161,14 +161,19 @@ pub fn cleanup_expired(ctx: &HandlerContext, params: Value) -> Value {
     }
 
     ctx.storage
-        .with_transaction(|conn| {
-            let _count_before = count_expired_memories(conn)?;
-            let deleted = cleanup_expired_memories(conn)?;
-            Ok(json!({
+        .with_transaction(cleanup_expired_memories)
+        .map(|deleted| {
+            if deleted > 0 {
+                ctx.search_cache.clear();
+                if ctx.search_config.hnsw_enabled {
+                    crate::search::hnsw_sync::sync_hnsw_logged(&ctx.storage, &ctx.hnsw_index);
+                }
+            }
+            json!({
                 "success": true,
                 "deleted": deleted,
                 "message": format!("Cleaned up {} expired memories", deleted)
-            }))
+            })
         })
         .unwrap_or_else(|e| json!({"error": e.to_string()}))
 }

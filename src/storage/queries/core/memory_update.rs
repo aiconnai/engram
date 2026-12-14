@@ -2,6 +2,10 @@ use super::*;
 
 /// Update a memory
 pub fn update_memory(conn: &Connection, id: i64, input: &UpdateMemoryInput) -> Result<Memory> {
+    with_memory_savepoint(conn, || update_memory_inner(conn, id, input))
+}
+
+fn update_memory_inner(conn: &Connection, id: i64, input: &UpdateMemoryInput) -> Result<Memory> {
     // Get current memory for versioning
     let current = get_memory_internal(conn, id, false)?;
     let now = Utc::now().to_rfc3339();
@@ -129,15 +133,7 @@ pub fn update_memory(conn: &Connection, id: i64, input: &UpdateMemoryInput) -> R
 
     // Re-queue for embedding if content changed
     if input.content.is_some() {
-        conn.execute(
-            "INSERT OR REPLACE INTO embedding_queue (memory_id, status, queued_at)
-             VALUES (?, 'pending', ?)",
-            params![id, now],
-        )?;
-        conn.execute(
-            "UPDATE memories SET has_embedding = 0 WHERE id = ?",
-            params![id],
-        )?;
+        requeue_changed_content(conn, id, &now)?;
     }
 
     // Build list of changed fields for event data
@@ -170,10 +166,69 @@ pub fn update_memory(conn: &Connection, id: i64, input: &UpdateMemoryInput) -> R
     )?;
 
     // Update sync state (version now tracks event count for delta sync)
-    conn.execute(
-        "UPDATE sync_state SET pending_changes = pending_changes + 1, version = (SELECT MAX(id) FROM memory_events) WHERE id = 1",
-        [],
-    )?;
+    crate::storage::queries::advance_sync_head(conn, 1)?;
 
     get_memory_internal(conn, id, false)
+}
+
+/// Called in the same write transaction as the versioned content change.
+pub(crate) fn requeue_changed_content(conn: &Connection, id: i64, now: &str) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO embedding_queue (memory_id, status, queued_at)
+             VALUES (?, 'pending', ?)",
+        params![id, now],
+    )?;
+    conn.execute(
+        "UPDATE memories SET has_embedding = 0 WHERE id = ?",
+        params![id],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_update_respects_wal_busy_handler_and_outer_rollback() {
+        use std::cell::Cell;
+        thread_local! { static BUSY: Cell<bool> = const { Cell::new(false) }; }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update.db");
+        let mut conn = Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+        crate::storage::migrations::run_migrations(&conn).unwrap();
+        let id = create_memory(
+            &conn,
+            &CreateMemoryInput {
+                content: "before".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .id;
+        let input = UpdateMemoryInput {
+            content: Some("after".into()),
+            ..Default::default()
+        };
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        conn.busy_handler(Some(|_| {
+            BUSY.set(true);
+            false
+        }))
+        .unwrap();
+        assert!(update_memory(&conn, id, &input).is_err());
+        assert!(conn.is_autocommit());
+        assert!(BUSY.get(), "snapshot upgrade bypassed busy handler");
+        writer.execute_batch("ROLLBACK").unwrap();
+        let tx = conn.transaction().unwrap();
+        assert_eq!(update_memory(&tx, id, &input).unwrap().content, "after");
+        tx.rollback().unwrap();
+        assert_eq!(
+            get_memory_internal(&conn, id, false).unwrap().content,
+            "before"
+        );
+        assert_eq!(update_memory(&conn, id, &input).unwrap().version, 2);
+    }
 }

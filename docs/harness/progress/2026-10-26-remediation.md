@@ -905,3 +905,94 @@ update `serde_json >= 1.0.157`, run `sensors.sh` + independent review, open/merg
   recorded `REVIEW_VERDICT: PASS` across `b5c66d83..25a47a62`.
 - Tag signing (`v0.24.1`), GitHub Release, external registries (`crates.io`, `PyPI`, `npm`, `Homebrew`), branch/worktree
   deletion, and human `H1` receipts remain pending separate human decisions.
+
+### 2026-12-12 · lote local 1/6 sobre `646636f6`
+
+P08: conferir HEAD e conteúdo sem copiar datas para o resumo. O parecer de novembro cobre somente a base, não estes lotes.
+
+### 2026-12-12 · lote local 2/6 sobre `659ee463`
+
+P06: separar aceite, conclusão e erro do worker, recusar reconciliação bidirecional insegura e incluir o cliente HTTP na feature cloud.
+
+### 2026-12-12 · lote local 3/6 sobre `50f69dc8`
+
+P01: exigir concessões no dispatch e impedir efeitos implícitos em leituras restritas, inclusive no transporte e nos hooks.
+
+### 2026-12-12 · lote local 4/6 sobre `8766f949`
+
+P02/P03: distinguir criação, merge e skip sob concorrência e manter o contrato de busca com e sem cache.
+
+### 2026-12-12 · lote local 5/6 sobre `8ec8d11b`
+
+P04/P05: preservar eventos, cursores, proveniência de resumos e rollback por item. Réplicas com lacunas exigem reconstrução consistente, não avanço manual do cursor.
+
+### 2026-12-12 · lote local 6/6 sobre `9794a835`
+
+P07 e mapa P01–P08: selecionar os alvos Core uma vez e validar diagramas e vínculos com código e testes. A redação de H1 evita o falso positivo de Gitleaks na base, sem exceções de scanner.
+
+### 2026-12-12 · reconciliação da PR #290 com main f37722d9
+
+Manter o decay da fachada limitado ao ID e a expansão de contexto sem efeitos.
+O decay por workspace continua limitado na aplicação. Preservar a convergência
+offline ADR-06, a precondição por ETag e a espera na parada do worker; os tickets
+continuam exclusivos a Push/Pull. Reter a verificação de workspace e o caminho
+versionado no arquivamento. Validar Core, cloud simulada, BPMN e sensores no novo
+HEAD. Pareceres anteriores não aprovam a integração; PR em rascunho.
+
+### 2026-12-12 · revisão da PR #290 sobre 0e2d9e1c
+
+Três regressões reproduzidas antes da correção: garden e garden_undo avulsos
+ignoravam o busy handler sob contenção WAL; a deduplicação diferida aceitava
+vetor de outro modelo. Reservar escrita antes da leitura nas operações mutáveis
+sem transação externa e conferir modelo e dimensão no snapshot de recuperação.
+Documentar Bidirectional em sync, não em sync_tracked. Manter o rascunho;
+validar novamente os gates e obter recibo humano antes da aprovação.
+
+### 2026-12-13 · PR #290 · nova rodada após parecer em d4239c88
+
+Cinco testes reproduziram o desvio de hash no delta (mescla, compressão e
+compressão com arquivo), o vetor HNSW obsoleto e a promoção de snapshot WAL.
+Publicar uma só versão por ID, com histórico e nova fila de embedding;
+invalidar o índice somente após commit. Preservar o savepoint aninhado e
+reservar a escrita no modo avulso. Revalidar o diff completo contra main;
+o parecer anterior e seu template não autorizam o novo candidato.
+
+### 2026-12-13 · PR #290 · terceira rodada autorizada sobre 0e2538fb
+
+Após os dois FAILs, o operador autorizou esta rodada sem merge. Reproduzidas
+as duas ordens de notificação HNSW, a perda de undo após limpeza de eventos
+e a disputa de escrita mesmo sem trabalho. Reler o vetor elegível sob o lock
+do storage; vincular undo à versão arquivada; planejar sem reservar o writer
+e rejeitar planos obsoletos antes de aplicar. Quatro falhas antes, 62 testes
+focados verdes depois. Revalidar gates e revisão integral no novo SHA; H1
+continua dependendo das atestações do operador.
+
+A suíte completa em dc96b7b1 revelou que o schema mínimo de teste do agent
+loop não modelava a coluna version usada na revalidação. Alinhar a fixture
+ao default da migração e repetir o gate sem alterar as asserções.
+
+Em e73e1b11 o teste de integração do sync detectou que uma instância com
+HNSW desabilitado ainda pode ter nós antigos. Preservar a remoção desses IDs
+sem iniciar a indexação quando desabilitada. Repetir o Core completo.
+
+### 2026-12-13 · PR #290 · quarta rodada autorizada sobre 200e42c3
+
+Reproduzidas leitura com score antigo e ausência em cache após o drain.
+Usar HNSW para os IDs e recalcular a similaridade com o vetor lido junto
+com o conteúdo. Após publicação, invalidar o cache do workspace inclusive
+sem HNSW. SDKs omitem false onde não há preview e recusam flags incompatíveis;
+o servidor aceita o false explícito legado sem transformar preview em escrita.
+A sondagem de contrato usa flags opostas no score, sem mudar a baseline.
+Testes focados: 59 Rust, 217 Python e 105 TypeScript passaram. Validar o novo
+HEAD completo, com nova revisão e template H1; sem autorização de merge.
+
+### 2026-12-13 · PR #290 · integração 324eccef sobre fcc8d81d
+
+Documentar o escopo persistido na deduplicação, a falha parcial em lote e o
+checkpoint global. Testar permissões, precedência do agente e invalidação do
+plano de jardinagem por leitura rastreada. Reutilizar três instruções SQLite
+na exclusão, sem dividir transações nem alterar os eventos por ID. No ensaio
+local com 10 mil IDs (perfil ci, três execuções por variante), a mediana da
+retenção caiu de 513,4 para 238,7 ms; não é um limite de latência em produção.
+Revalidar Core, cloud simulada, sensores e CI no novo SHA. Dois pareceres
+independentes e novos templates H1; nenhuma autorização de merge.

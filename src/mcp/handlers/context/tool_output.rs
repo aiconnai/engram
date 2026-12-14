@@ -196,20 +196,23 @@ pub fn memory_archive_tool_output(ctx: &HandlerContext, params: Value) -> Value 
 /// Params:
 /// - `archive_id` (i64, required) — ID returned by `memory_archive_tool_output`
 pub fn memory_get_archived_output(ctx: &HandlerContext, params: Value) -> Value {
-    use crate::storage::queries::get_memory;
+    use crate::mcp::workspace_guard::ensure_memory_access;
 
     let archive_id = match params.get("archive_id").and_then(|v| v.as_i64()) {
         Some(id) => id,
         None => return json!({"error": "archive_id is required"}),
     };
 
-    let memory = match ctx
-        .storage
-        .with_connection(|conn| match get_memory(conn, archive_id) {
+    let get_memory = ctx.observational_memory_query(&params);
+    let memory = match ctx.storage.with_connection(|conn| {
+        match ensure_memory_access(conn, ctx.principal.as_ref(), archive_id)
+            .and_then(|()| get_memory(conn, archive_id))
+        {
             Ok(m) => Ok(Some(m)),
             Err(crate::error::EngramError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
-        }) {
+        }
+    }) {
         Ok(Some(m)) => m,
         Ok(None) => return json!({"error": "Archive not found", "archive_id": archive_id}),
         Err(e) => return json!({"error": e.to_string()}),

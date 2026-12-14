@@ -63,7 +63,7 @@ fn validate_threshold(params: &Value, default: f64) -> std::result::Result<f64, 
 }
 
 /// Extract, normalize, and authorize an optional `workspace` parameter against `ctx.principal`.
-fn extract_optional_workspace(
+pub(super) fn extract_optional_workspace(
     tool_name: &str,
     params: &Value,
     ctx: &HandlerContext,
@@ -263,33 +263,26 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
         || options.explain
         || (policy_rerank && policy_explain);
 
+    // Check each tier separately: a peer can commit while the query provider
+    // runs. Never call the provider under the SQLite lock. A failed freshness
+    // probe is a cache miss, not permission to serve an unverified result.
+    let cached = |embedding: Option<&[f32]>| {
+        ctx.storage
+            .with_connection(|conn| {
+                ctx.search_cache.observe_peer_commits(conn)?;
+                Ok(match embedding {
+                    None => ctx.search_cache.get_exact(query, &cache_filters),
+                    Some(emb) => ctx.search_cache.get_semantic(emb, &cache_filters),
+                })
+            })
+            .ok()
+            .flatten()
+    };
+
     // Tier 1 Fast Path: Exact query match without embedding overhead
     if !skip_cache {
-        if let Some(cached_results) = ctx.search_cache.get_exact(query, &cache_filters) {
-            if global {
-                let results_with_ws: Vec<Value> = cached_results
-                    .iter()
-                    .map(|r| {
-                        json!({
-                            "memory": r.memory,
-                            "score": r.score,
-                            "match_info": r.match_info,
-                            "workspace": r.memory.workspace
-                        })
-                    })
-                    .collect();
-                return json!(results_with_ws);
-            }
-            return json!(cached_results
-                .iter()
-                .map(|r| {
-                    json!({
-                        "memory": r.memory,
-                        "score": r.score,
-                        "match_info": r.match_info
-                    })
-                })
-                .collect::<Vec<_>>());
+        if let Some(cached_results) = cached(None) {
+            return format_cached_search_hits(&cached_results, global);
         }
     }
 
@@ -300,31 +293,8 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
     // Tier 2 Fast Path: Semantic similarity matching above adaptive threshold
     if !skip_cache {
         if let Some(emb) = embedding_ref {
-            if let Some(cached_results) = ctx.search_cache.get_semantic(emb, &cache_filters) {
-                if global {
-                    let results_with_ws: Vec<Value> = cached_results
-                        .iter()
-                        .map(|r| {
-                            json!({
-                                "memory": r.memory,
-                                "score": r.score,
-                                "match_info": r.match_info,
-                                "workspace": r.memory.workspace
-                            })
-                        })
-                        .collect();
-                    return json!(results_with_ws);
-                }
-                return json!(cached_results
-                    .iter()
-                    .map(|r| {
-                        json!({
-                            "memory": r.memory,
-                            "score": r.score,
-                            "match_info": r.match_info
-                        })
-                    })
-                    .collect::<Vec<_>>());
+            if let Some(cached_results) = cached(Some(emb)) {
+                return format_cached_search_hits(&cached_results, global);
             }
         }
     }
@@ -344,13 +314,13 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
 
     ctx.storage
         .with_connection(|conn| {
-            let mut results = crate::search::hybrid_search_with_hnsw(
+            let mut results = crate::search::hybrid_search_for_model(
                 conn,
                 query,
                 embedding_ref,
                 &retrieval_options,
                 &search_config,
-                Some(&*ctx.hnsw_index.read()),
+                Some(&*ctx.hnsw_index.read()), Some(ctx.embedder.model_name()),
             )?;
 
             let compute_policy_info =
@@ -542,6 +512,25 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
             }
         })
         .unwrap_or_else(|e| ToolError::from(e).into_value())
+}
+
+fn format_cached_search_hits(results: &[SearchResult], global: bool) -> Value {
+    Value::Array(
+        results
+            .iter()
+            .map(|result| {
+                let mut row = json!({
+                    "memory": result.memory,
+                    "score": result.score,
+                    "match_info": result.match_info
+                });
+                if global {
+                    row["workspace"] = json!(result.memory.workspace);
+                }
+                row
+            })
+            .collect(),
+    )
 }
 
 /// Most recent memories read to build a restricted principal's suggestion vocabulary.
@@ -1072,13 +1061,14 @@ pub fn memory_search_compact(ctx: &HandlerContext, params: Value) -> Value {
 
     ctx.storage
         .with_connection(|conn| {
-            let results = crate::search::hybrid_search_with_hnsw(
+            let results = crate::search::hybrid_search_for_model(
                 conn,
                 query,
                 embedding_ref,
                 &options,
                 &search_config,
                 Some(&*ctx.hnsw_index.read()),
+                Some(ctx.embedder.model_name()),
             )?;
 
             let compact: Vec<Value> = results

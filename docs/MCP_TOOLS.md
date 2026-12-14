@@ -230,7 +230,7 @@ Total tools: **301**
 | `memory_events_clear` | advanced | memory.admin | always | destructiveHint | none |
 | `sync_version` | advanced | sync | always | readOnlyHint | none |
 | `sync_delta` | advanced | sync | always | readOnlyHint | `since_version` |
-| `sync_state` | advanced | sync | always | readOnlyHint | `agent_id` |
+| `sync_state` | advanced | sync | always | mutating (no MCP hints) | `agent_id` |
 | `sync_cleanup` | advanced | sync | always | destructiveHint | none |
 | `memory_share` | advanced | memory.admin | always | mutating (no MCP hints) | `from_agent`, `memory_id`, `to_agent` |
 | `memory_shared_poll` | advanced | memory.admin | always | readOnlyHint | `agent_id` |
@@ -318,7 +318,7 @@ Total tools: **301**
 
 ### `memory_create`
 
-Store an explicit durable memory with inspectable provenance. Use for stable preferences, decisions, insights, and project context when the fact is intentional and worth preserving.
+Store a durable memory with inspectable provenance. Use for stable preferences, decisions and project context. With deduplication enabled, the agent needs write access to the match's stored scope_path (default global) or an ancestor. Denial returns permission_denied before exposing or merging the match. Stored tokens use their own identity, not a supplied agent_id. Local stdio without agent_id and administrators bypass scope grants.
 
 - Tier: `essential`
 - Group: `memory.core`
@@ -513,7 +513,7 @@ Get version history for a memory
 
 ### `memory_create_batch`
 
-Create multiple memories in a single operation. More efficient than individual creates for bulk imports.
+Create memories in one transaction. Workspace or requested-scope denial rejects the entire batch. Deduplication checks exact hashes only. Insufficient write access to a duplicate's stored scope fails just that item in failed[], without exposing it. created[] includes skipped and merged matches. Stored tokens use their own identity. For local duplicate checks, top-level agent_id takes precedence over an item's agent_id.
 
 - Tier: `standard`
 - Group: `memory.core`
@@ -2549,7 +2549,7 @@ Compute deterministic memory policy scores for a memory. When persist=true, upse
 
 ### `memory_lifecycle_update`
 
-Unified facade for memory lifecycle mutations: promote a memory or reinforce its policy, promote to permanent canonical tier, decay policy scores, set expiration TTL, or score policy components.
+Unified facade for memory lifecycle mutations: promote a memory or reinforce its policy, promote to permanent canonical tier, decay policy scores for this memory only, set expiration TTL, or score policy components. Use memory_decay for workspace-wide decay.
 
 - Tier: `essential`
 - Group: `memory.lifecycle`
@@ -2559,15 +2559,15 @@ Unified facade for memory lifecycle mutations: promote a memory or reinforce its
 
 | Input | Type | Required | Summary |
 |-------|------|----------|---------|
-| `id` | `integer` | yes | Memory ID to mutate lifecycle state for |
-| `action` | `string` | no | Lifecycle action to perform: promote (reinforce policy), promote_permanent (promote to canonical permanent tier), decay (policy decay), expire (set TTL), score (evaluate policy), explain (audit score), transition (manual state transition), restore (restore to active) Default: `promote`. Allowed: `promote`, `promote_permanent`, `decay`, `expire`, `score`, `explain`, `transition`, `restore`. |
+| `id` | `integer` | yes | Target memory ID, including for single-memory decay |
+| `action` | `string` | no | Lifecycle action to perform: promote (reinforce policy), promote_permanent (promote to canonical permanent tier), decay (single memory only), expire (set TTL), score (evaluate policy), explain (audit score), transition (manual state transition), restore (restore to active) Default: `promote`. Allowed: `promote`, `promote_permanent`, `decay`, `expire`, `score`, `explain`, `transition`, `restore`. |
 | `canonical_tier` | `boolean` | no | When action='promote' and canonical_tier=true, promotes to permanent canonical tier Default: `false`. |
 | `ttl_seconds` | `integer` | no | Time-to-live in seconds when action='expire' |
 | `state` | `string` | no | Target lifecycle state when action='transition' Allowed: `active`, `stale`, `archived`. |
 | `reason` | `string` | no | Audit reason or explanation for the transition or reconciliation |
-| `persist` | `boolean` | no | When action='score', whether to persist the evaluated policy Default: `false`. |
-| `workspace` | `string` | no | Workspace scope (used for workspace-scoped actions such as decay or restricted-principal authorization) |
-| `dry_run` | `boolean` | no | When action='decay' (default true) or action='score', preview without persisting mutations |
+| `persist` | `boolean` | no | Only for action='score'. Persist the evaluated policy; defaults to preview when neither flag is provided. If provided together, persist and dry_run must be opposites. |
+| `workspace` | `string` | no | Optional workspace constraint; must match the target memory for decay |
+| `dry_run` | `boolean` | no | For decay and score, true previews and false applies. Decay previews by default. Other actions accept false as omission and reject true. |
 
 ### `memory_promote`
 
@@ -2586,7 +2586,7 @@ Reinforce a memory's policy record, optionally promoting a Daily-tier memory to 
 
 ### `memory_decay`
 
-Compute or apply conservative memory policy decay for a workspace. Dry-run is the default; apply updates memory_policy scores only. Use lifecycle_run for lifecycle_state transitions.
+Preview or apply conservative memory policy decay for a workspace. Dry-run is the default and reports the full candidate count, apply_limit and can_apply, and details for up to 500 candidates. Apply refuses workspaces with more than 1000 eligible memories before writing. Apply updates memory_policy scores only; use lifecycle_run for lifecycle_state transitions.
 
 - Tier: `standard`
 - Group: `memory.lifecycle`
@@ -2720,7 +2720,7 @@ Set a retention policy for a workspace. Controls compression of already-Archived
 | Input | Type | Required | Summary |
 |-------|------|----------|---------|
 | `workspace` | `string` | yes | Workspace name |
-| `max_age_days` | `integer` | no | Hard age limit — auto-delete after this many days |
+| `max_age_days` | `integer` | no | Hard age limit across tiers, including summaries and checkpoints. Soft-delete after this many days unless the type is in exclude_types. |
 | `max_memories` | `integer` | no | Maximum active memories in this workspace |
 | `compress_after_days` | `integer` | no | Compress already-Archived memories older than this |
 | `compress_max_importance` | `number` | no | Only compress already-Archived memories with importance <= this (default 0.3) |
@@ -2772,7 +2772,7 @@ Delete a retention policy for a workspace.
 
 ### `retention_policy_apply`
 
-Apply all retention policies now. Compresses, caps, and deletes per workspace rules.
+Apply all retention policies now. Compresses, caps, and soft-deletes per workspace rules. Counts are stage actions, not unique memories: one memory can be archived and then expired in the same run.
 
 - Tier: `advanced`
 - Group: `lifecycle`
@@ -2782,7 +2782,7 @@ Apply all retention policies now. Compresses, caps, and deletes per workspace ru
 
 | Input | Type | Required | Summary |
 |-------|------|----------|---------|
-| `dry_run` | `boolean` | no | Preview what would happen without making changes Default: `false`. |
+| `dry_run` | `boolean` | no | Preview the same stages under a temporary database write lock, then roll back all changes Default: `false`. |
 
 ### `salience_get`
 
@@ -3882,7 +3882,7 @@ Get the current sync version and metadata. Used to check if local data is up-to-
 
 ### `sync_delta`
 
-Get changes (delta) since a specific version. Returns created, updated, and deleted memories.
+Get one page of created, updated, and deleted memories since a specific version. Pass the returned to_version as since_version until the cursor stops advancing, even if a page contains no changes. Apply each page idempotently and commit its cursor with the replica data. Fetching a page does not acknowledge it. After a restore, an ahead cursor, a deletion without an ID, or an event history gap, rebuild from a consistent snapshot and resume at the version read from that snapshot, not the live head. A numeric cursor cannot detect every restore or distinguish purged events from skipped event IDs.
 
 - Tier: `advanced`
 - Group: `sync`
@@ -3896,18 +3896,18 @@ Get changes (delta) since a specific version. Returns created, updated, and dele
 
 ### `sync_state`
 
-Get or update sync state for a specific agent. Tracks what each agent has synced.
+Read or explicitly set a global agent checkpoint. Requires access to all workspaces, even for your own agent_id. Stored tokens must use their own ID unless authorized for system administration. update_version requires write permission, including a write grant for any named scope. A checkpoint is advisory: fetching sync_delta never advances it.
 
 - Tier: `advanced`
 - Group: `sync`
 - Required feature: `always`
-- Annotations: readOnlyHint
+- Annotations: mutating (no MCP hints)
 - Required inputs: `agent_id`
 
 | Input | Type | Required | Summary |
 |-------|------|----------|---------|
 | `agent_id` | `string` | yes | Agent identifier |
-| `update_version` | `integer` | no | If provided, updates the agent's last synced version |
+| `update_version` | `integer` | no | Set only after committing replica data; from 0 through the current head. An explicit rewind is allowed. |
 
 ### `sync_cleanup`
 

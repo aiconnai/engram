@@ -407,7 +407,25 @@ class MemoriesMixin(ResourceMixin):
         workspace: str | None = None,
         dry_run: bool | None = None,
     ) -> dict[str, Any]:
-        """Update or transition a memory's lifecycle state, reinforcement score, or TTL."""
+        """Update a memory's lifecycle state, reinforcement score, or TTL.
+
+        Only decay and score support preview. Other actions omit legacy
+        dry_run=False. Only score accepts persist, the inverse of dry_run.
+        """
+        if dry_run is not None and not isinstance(dry_run, bool):
+            raise ValueError("dry_run must be a boolean")
+        if persist is not None and not isinstance(persist, bool):
+            raise ValueError("persist must be a boolean")
+        if action not in ("decay", "score"):
+            if dry_run:
+                raise ValueError("dry_run=True requires decay or score")
+            dry_run = None
+        if persist is not None:
+            if action != "score":
+                raise ValueError("persist requires score")
+            if persist == dry_run:
+                raise ValueError("persist and dry_run must be opposites")
+
         params: dict[str, Any] = {"id": id, "action": action}
         if canonical_tier is not None:
             params["canonical_tier"] = canonical_tier

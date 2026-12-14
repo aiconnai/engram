@@ -173,6 +173,20 @@ impl<Id: Clone + std::hash::Hash + Eq> HnswIndex<Id> {
         self.id_to_idx.contains_key(id) && !self.tombstones.contains(id)
     }
 
+    /// Restore the persisted vector only if absent, stale, or tombstoned.
+    pub(crate) fn insert_if_changed(&mut self, id: Id, vector: &[f32]) -> bool {
+        if vector.len() != self.config.dim || vector.iter().any(|value| !value.is_finite()) {
+            return false;
+        }
+        if self.id_to_idx.get(&id).is_some_and(|&idx| {
+            !self.tombstones.contains(&id) && self.nodes[idx].vector.as_slice() == vector
+        }) {
+            return false;
+        }
+        self.insert(id, vector);
+        true
+    }
+
     /// Remove an item from search results (tombstone).
     ///
     /// The node stays in the graph so neighbor links remain navigable, but it

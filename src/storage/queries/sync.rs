@@ -1,6 +1,9 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+mod tests;
+
 // =============================================================================
 // Event System
 // =============================================================================
@@ -72,7 +75,7 @@ pub fn record_event(
     let now = Utc::now();
     let data_json = serde_json::to_string(&data)?;
 
-    conn.execute(
+    let affected = conn.execute(
         "INSERT INTO memory_events (event_type, memory_id, agent_id, data, created_at)
          VALUES (?, ?, ?, ?, ?)",
         params![
@@ -83,8 +86,60 @@ pub fn record_event(
             now.to_rfc3339()
         ],
     )?;
+    // A trigger can skip the row without an error (RAISE(IGNORE)); the
+    // rowid would then be stale and the caller would publish a phantom event.
+    if affected != 1 {
+        return Err(EngramError::Storage("memory event was not recorded".into()));
+    }
 
     Ok(conn.last_insert_rowid())
+}
+
+/// Publish newly recorded events in the same transaction as the mutation.
+/// A missing singleton or ignored write must not leave an invisible change.
+pub(crate) fn advance_sync_head(conn: &Connection, changes: usize) -> Result<()> {
+    let affected = conn.execute(
+        "UPDATE sync_state SET pending_changes = pending_changes + ?1,
+         version = (SELECT MAX(id) FROM memory_events) WHERE id = 1",
+        [changes],
+    )?;
+    if affected != 1 {
+        return Err(EngramError::Storage("sync head was not updated".into()));
+    }
+    Ok(())
+}
+
+/// Hard-delete references cannot survive in `memory_events.memory_id`.
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum DurableTombstone {
+    GardenDelete { deleted_memory_id: i64 },
+}
+
+pub(crate) fn record_garden_tombstone(conn: &Connection, id: i64) -> Result<()> {
+    record_event(
+        conn,
+        MemoryEventType::Deleted,
+        None,
+        None,
+        serde_json::to_value(DurableTombstone::GardenDelete {
+            deleted_memory_id: id,
+        })?,
+    )?;
+    Ok(())
+}
+
+fn read_durable_tombstone_id(data: &str, version: i64) -> Result<i64> {
+    match serde_json::from_str(data) {
+        Ok(DurableTombstone::GardenDelete { deleted_memory_id }) if deleted_memory_id > 0 => {
+            Ok(deleted_memory_id)
+        }
+        // Older bulk cleanup events, or tombstones whose reference was
+        // cleared by a physical purge, cannot be replayed safely.
+        _ => Err(EngramError::Sync(format!(
+            "full resync required: tombstone at version {version} has no memory ID; rebuild from a consistent snapshot"
+        ))),
+    }
 }
 
 /// Poll for events since a given timestamp or event ID
@@ -232,9 +287,11 @@ pub fn get_sync_version(conn: &Connection) -> Result<SyncVersion> {
         .query_row("SELECT MAX(updated_at) FROM memories", [], |row| row.get(0))
         .ok();
 
-    let version: i64 = conn
-        .query_row("SELECT MAX(version) FROM sync_state", [], |row| row.get(0))
-        .unwrap_or(0);
+    let version: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM sync_state",
+        [],
+        |row| row.get(0),
+    )?;
 
     // Simple checksum based on count and last modified
     let checksum = format!(
@@ -326,55 +383,122 @@ pub struct SyncDelta {
     pub updated: Vec<Memory>,
     pub deleted: Vec<i64>,
     pub from_version: i64,
+    /// Read through this version; this does not acknowledge consumer application.
     pub to_version: i64,
 }
 
-/// Get changes since a specific version
+/// Get a bounded page of changes since a specific version.
+///
+/// Apply the page idempotently and persist its `to_version` with the changes in
+/// the consumer's transaction. Continue from that checkpoint until the cursor
+/// no longer advances, even if an earlier page emitted no changes.
+/// Rebuild from a consistent snapshot if the cursor is ahead of the current
+/// version or the event history needed to continue has a gap or a missing ID.
+/// An integer cursor cannot identify the database lineage: after a known
+/// restore, start from that snapshot's version even if the old cursor fits.
 pub fn get_sync_delta(conn: &Connection, since_version: i64) -> Result<SyncDelta> {
-    let current_version = get_sync_version(conn)?.version;
+    if conn.is_autocommit() {
+        // Read the head, event IDs, and current rows from the same SQLite
+        // snapshot, even when another process commits during this page.
+        let transaction = conn.unchecked_transaction()?;
+        let delta = read_sync_delta(&transaction, since_version)?;
+        transaction.commit()?;
+        Ok(delta)
+    } else {
+        read_sync_delta(conn, since_version)
+    }
+}
 
-    // Get events since that version to determine what changed
-    let events = poll_events(conn, Some(since_version), None, None, Some(10000))?;
+fn read_sync_delta(conn: &Connection, since_version: i64) -> Result<SyncDelta> {
+    const PAGE_SIZE: usize = 10_000;
+    let current_version = get_sync_version(conn)?.version;
+    if since_version > current_version {
+        return Err(EngramError::Sync(format!(
+            "full resync required: requested cursor {since_version} is ahead of current version {current_version}; rebuild from a consistent snapshot"
+        )));
+    }
+    let history_gap = |after_version| {
+        EngramError::Sync(format!(
+            "full resync required: event history gap after version {after_version} \
+             (requested cursor {since_version}, current version {current_version}); rebuild from a consistent snapshot"
+        ))
+    };
+
+    // Read at most one extra row to distinguish a full final page from a
+    // truncated page. Events newer than the sync head aren't part of this page.
+    let mut statement = conn.prepare_cached(
+        "SELECT id, event_type, memory_id,
+                CASE WHEN memory_id IS NULL AND event_type = 'deleted' THEN data END
+         FROM memory_events
+         WHERE id > ?1 AND id <= ?2 ORDER BY id LIMIT ?3",
+    )?;
+    let mut events = statement.query(params![since_version, current_version, PAGE_SIZE + 1])?;
 
     let mut created_ids = std::collections::HashSet::new();
     let mut updated_ids = std::collections::HashSet::new();
     let mut deleted_ids = std::collections::HashSet::new();
+    let mut last_event_id = since_version.max(0);
 
-    for event in events {
-        if let Some(memory_id) = event.memory_id {
-            match event.event_type.as_str() {
-                "created" => {
-                    created_ids.insert(memory_id);
-                }
-                "updated" if !created_ids.contains(&memory_id) => {
-                    updated_ids.insert(memory_id);
-                }
-                "deleted" => {
-                    created_ids.remove(&memory_id);
-                    updated_ids.remove(&memory_id);
-                    deleted_ids.insert(memory_id);
-                }
-                _ => {}
+    for _ in 0..PAGE_SIZE {
+        let Some(event) = events.next()? else { break };
+        let event_id = event.get(0)?;
+        // Event IDs are monotonic, but SQLite may skip IDs even without a
+        // purge. Treat any gap as unprovable history rather than skip over a
+        // possible lost event, including gaps inside a timestamp-based purge.
+        if last_event_id.checked_add(1) != Some(event_id) {
+            return Err(history_gap(last_event_id));
+        }
+        last_event_id = event_id;
+        let event_type: String = event.get(1)?;
+        let memory_id = match event.get::<_, Option<i64>>(2)? {
+            Some(id) => id,
+            None if event_type == "deleted" => {
+                let data: String = event.get(3)?;
+                read_durable_tombstone_id(&data, event_id)?
             }
+            None => continue,
+        };
+        match event_type.as_str() {
+            "created" => {
+                created_ids.insert(memory_id);
+            }
+            "updated" if !created_ids.contains(&memory_id) => {
+                updated_ids.insert(memory_id);
+            }
+            "deleted" => {
+                created_ids.remove(&memory_id);
+                updated_ids.remove(&memory_id);
+                deleted_ids.insert(memory_id);
+            }
+            _ => {}
         }
     }
 
-    let created: Vec<Memory> = created_ids
-        .iter()
-        .filter_map(|id| get_memory(conn, *id).ok())
-        .collect();
+    // At the end of the result set, a head ahead of the last retained row
+    // means the suffix was lost, including a completely purged event log.
+    if events.next()?.is_none() && last_event_id != current_version {
+        return Err(history_gap(last_event_id));
+    }
 
-    let updated: Vec<Memory> = updated_ids
-        .iter()
-        .filter_map(|id| get_memory(conn, *id).ok())
-        .collect();
+    let load_live_memories = |ids: std::collections::HashSet<i64>| -> Result<Vec<Memory>> {
+        let mut memories = Vec::with_capacity(ids.len());
+        for id in ids {
+            match get_memory_readonly(conn, id) {
+                Ok(memory) => memories.push(memory),
+                // A later deletion or expiry can make the row unavailable.
+                Err(EngramError::NotFound(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(memories)
+    };
 
     Ok(SyncDelta {
-        created,
-        updated,
+        created: load_live_memories(created_ids)?,
+        updated: load_live_memories(updated_ids)?,
         deleted: deleted_ids.into_iter().collect(),
         from_version: since_version,
-        to_version: current_version,
+        to_version: last_event_id,
     })
 }
 
@@ -389,49 +513,47 @@ pub struct AgentSyncState {
 
 /// Get sync state for a specific agent
 pub fn get_agent_sync_state(conn: &Connection, agent_id: &str) -> Result<AgentSyncState> {
-    let result: std::result::Result<(i64, String), rusqlite::Error> = conn.query_row(
-        "SELECT last_sync_version, last_sync_time FROM agent_sync_state WHERE agent_id = ?",
+    let (version, time, current_version): (i64, Option<String>, i64) = conn.query_row(
+        "SELECT COALESCE(agent.last_sync_version, 0), agent.last_sync_at, head.version
+         FROM (SELECT COALESCE(MAX(version), 0) AS version FROM sync_state) head
+         LEFT JOIN agent_sync_state agent ON agent.agent_id = ?",
         params![agent_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    );
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
 
-    match result {
-        Ok((version, time_str)) => {
-            let current_version = get_sync_version(conn)?.version;
-            let pending = (current_version - version).max(0);
-
-            Ok(AgentSyncState {
-                agent_id: agent_id.to_string(),
-                last_sync_version: version,
-                last_sync_time: DateTime::parse_from_rfc3339(&time_str)
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
-                pending_changes: pending,
-            })
-        }
-        Err(_) => {
-            // No sync state yet for this agent
-            Ok(AgentSyncState {
-                agent_id: agent_id.to_string(),
-                last_sync_version: 0,
-                last_sync_time: Utc::now(),
-                pending_changes: get_sync_version(conn)?.version,
-            })
-        }
-    }
+    Ok(AgentSyncState {
+        agent_id: agent_id.to_string(),
+        last_sync_version: version,
+        last_sync_time: time
+            .and_then(|value| DateTime::parse_from_rfc3339(&value).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(Utc::now),
+        pending_changes: current_version.saturating_sub(version).max(0),
+    })
 }
 
-/// Update sync state for an agent
+/// Store an agent's advisory sync version, not proof of a consumer commit.
+/// Explicit resets are allowed; a version cannot be negative or above the head.
 pub fn update_agent_sync_state(conn: &Connection, agent_id: &str, version: i64) -> Result<()> {
-    let now = Utc::now();
-    conn.execute(
-        "INSERT INTO agent_sync_state (agent_id, last_sync_version, last_sync_time)
-         VALUES (?, ?, ?)
+    if version < 0 {
+        return Err(EngramError::InvalidInput(
+            "update_version must not be negative".into(),
+        ));
+    }
+    let affected = conn.execute(
+        "INSERT INTO agent_sync_state (agent_id, last_sync_version, last_sync_at)
+         SELECT ?1, ?2, ?3
+         WHERE ?2 <= (SELECT COALESCE(MAX(version), 0) FROM sync_state)
          ON CONFLICT(agent_id) DO UPDATE SET
             last_sync_version = excluded.last_sync_version,
-            last_sync_time = excluded.last_sync_time",
-        params![agent_id, version, now.to_rfc3339()],
+            last_sync_at = excluded.last_sync_at",
+        params![agent_id, version, Utc::now().to_rfc3339()],
     )?;
+    if affected == 0 {
+        return Err(EngramError::InvalidInput(
+            "update_version is ahead of the current sync version".into(),
+        ));
+    }
     Ok(())
 }
 

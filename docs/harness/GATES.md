@@ -54,12 +54,48 @@ de medição.
 - `ci_command` — resumo curto do comando executado, sem logs brutos.
 - `exclusion` — `null` ou `{sensor, known_issue, reason}`.
 - `artifacts` — inclui `docs/harness/.sensors-last` como estado leve atual.
+- `provenance` (novas linhas) — HEAD e digest SHA-256 da árvore de trabalho antes/depois.
+  O digest inclui caminhos rastreados e não rastreados não ignorados, seus bytes, tipos
+  e bit executável (symlinks registram o destino textual). Os próprios resultados
+  `.sensors-last`, `.sensors-log` e rotações, e `.baseline-last` ficam fora do digest.
+  Mudança ou erro na captura final falha o gate, mesmo com checks verdes. A captura
+  registra os dois extremos; não torna o checkout imutável durante a execução, não
+  cobre dependências ignoradas/externas e não substitui o receipt humano do post-gate.
 
 Rotação: antes de anexar uma nova linha, `sensors.sh` rotaciona o arquivo quando
 ele atinge `SENSORS_LOG_MAX_BYTES` (padrão: `1048576`) e mantém
 `SENSORS_LOG_ROTATIONS` gerações (padrão: `5`), como
 `.sensors-log.1`, `.sensors-log.2`, etc. `doctor.sh` valida o JSONL quando o
 arquivo existe.
+
+### Verificar a correspondência com o checkout atual
+
+`bash docs/harness/bin/sensors.sh verify-current [--json]` é uma consulta somente leitura. Usa apenas o `.sensors-last` mais recente: exige um resultado
+`full` com `status`, `ci_status` e `doctor_status` iguais a `pass`, sem registro de
+exclusão, e proveniência inicial/final estável e igual ao HEAD e digest atuais.
+Recibo ausente, incompleto, legado, malformado, de lane parcial ou de outro
+checkout bloqueia; não há fallback para `.sensors-log`. Exit `0` confirma a
+correspondência, `1` a rejeita e `2` indica erro de uso ou falta de Python.
+
+`status --json` continua sendo uma consulta histórica que não calcula o digest
+atual. `verify-current` não executa sensores, não garante imutabilidade durante
+a leitura, não autentica o recibo local e não substitui CI, review ou aprovação.
+
+### Fechamento local sem editar o recibo
+
+Antes do full, manter no resumo canônico rastreado a referência fixa:
+
+~~~text
+| Last sensors | `docs/harness/.sensors-last (verified by sensors.sh verify-current)` |
+~~~
+
+Depois do full, rodar `bash docs/harness/bin/check-live-state.sh --progress docs/harness/progress.md`.
+Além das verificações de HEAD, plano, reconciliação e histórico de review, a forma
+estrita exige a referência e chama `verify-current`. Uma cópia, um link simbólico,
+um horário transcrito ou um recibo parcial não servem para fechar a tarefa. O modo
+estrutural do doctor não invoca sensores recursivamente. O horário pertence ao recibo;
+mudar o resumo (ou qualquer outro arquivo coberto) exige novo full. Esta checagem
+não valida o diff da revisão independente nem substitui o post-gate do operador.
 
 ### Métricas de tendência de sensores (`harness-stats.sh`)
 
@@ -426,6 +462,10 @@ Essas lanes opcionais não substituem o gate completo para merge, handoff ou com
    docs/harness/tests/test_evidence_integrity.py` (H4: runner, scope e evidência, `docker` stub);
 10. `python3 -m unittest discover -s docs/harness/tests -p 'test_merge_gate.py'` (H5: avaliador
    de merge-policy read-only, produtor de receipt e contrato do `agent-evidence.yml`).
+11. `python3 -m unittest discover -s docs/harness/tests -p 'test_retention.py'` (retenção de artefatos).
+12. `python3 -m unittest discover -s docs/harness/tests -p 'test_standing_checks.py'` (checks recorrentes).
+13. `python3 -m unittest discover -s docs/harness/tests -p 'test_sensors_provenance.py'` (Git hermético,
+   sem build; mudanças no HEAD/árvore, erros de captura e continuidade dos registros antigos).
 
 Um componente só conta como verde com exit 0, resumo próprio encontrado com contagem > 0 e sem
 falhas, contagem **no piso** de tripwire (apagar testes em silêncio falha; subir o piso é o

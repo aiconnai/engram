@@ -1,0 +1,306 @@
+<?xml version='1.0' encoding='utf-8'?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Defs_T02" targetNamespace="https://aiconnai.com/engram/bpmn/T02" exporter="Engram | BPMN 2.0.2">
+  <bpmn:process id="T02" name="T02 | PROPOSTA • Criação e deduplicação" isExecutable="false">
+    <bpmn:documentation>TO-BE • Hipótese, não uma garantia do runtime. Antes de alterar efeitos observáveis, definir contrato por resultado. Testar dois escritores e reabertura após commit. Não prometer unicidade semântica nem colocar o provedor na transação.</bpmn:documentation>
+    <bpmn:startEvent id="T02_start">
+      <bpmn:outgoing>T02_f0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="T02_input" name="Validar escopo e preparar similaridade fora do lock">
+      <bpmn:incoming>T02_f0</bpmn:incoming>
+      <bpmn:outgoing>T02_f1</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="T02_open" name="Abrir transação e reler alvo, versão e hash">
+      <bpmn:incoming>T02_f1</bpmn:incoming>
+      <bpmn:outgoing>T02_f2</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="T02_valid" name="Decisão ainda válida?" gatewayDirection="Diverging" default="T02_f3">
+      <bpmn:incoming>T02_f2</bpmn:incoming>
+      <bpmn:outgoing>T02_f3</bpmn:outgoing>
+      <bpmn:outgoing>T02_f5</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="T02_valid_act" name="Desfazer e informar conflito">
+      <bpmn:incoming>T02_f3</bpmn:incoming>
+      <bpmn:outgoing>T02_f4</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="T02_valid_stop" name="Reavaliação necessária">
+      <bpmn:incoming>T02_f4</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:exclusiveGateway id="T02_reject" name="Rejeitar?" gatewayDirection="Diverging">
+      <bpmn:incoming>T02_f5</bpmn:incoming>
+      <bpmn:outgoing>T02_f6</bpmn:outgoing>
+      <bpmn:outgoing>T02_f8</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="T02_reject_act" name="Desfazer sem criar">
+      <bpmn:incoming>T02_f6</bpmn:incoming>
+      <bpmn:outgoing>T02_f7</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="T02_reject_stop" name="Conflito">
+      <bpmn:incoming>T02_f7</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:exclusiveGateway id="T02_skip" name="Reutilizar?" gatewayDirection="Diverging">
+      <bpmn:incoming>T02_f8</bpmn:incoming>
+      <bpmn:outgoing>T02_f9</bpmn:outgoing>
+      <bpmn:outgoing>T02_f11</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="T02_skip_act" name="Retornar ID sem evento de criação">
+      <bpmn:incoming>T02_f9</bpmn:incoming>
+      <bpmn:outgoing>T02_f10</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="T02_skip_stop" name="Reutilizada">
+      <bpmn:incoming>T02_f10</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="T02_write" name="Persistir resultado tipado: nova ou mesclada">
+      <bpmn:incoming>T02_f11</bpmn:incoming>
+      <bpmn:outgoing>T02_f12</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="T02_commit" name="Confirmar versão, eventos e trabalho necessário">
+      <bpmn:incoming>T02_f12</bpmn:incoming>
+      <bpmn:outgoing>T02_f14</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="T02_commit_err" attachedToRef="T02_commit" cancelActivity="true">
+      <bpmn:outgoing>T02_f13</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="T02_commit_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="T02_commit_stop" name="Não publicar sucesso">
+      <bpmn:incoming>T02_f13</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="T02_derived" name="Atualizar derivados conforme resultado real">
+      <bpmn:incoming>T02_f14</bpmn:incoming>
+      <bpmn:outgoing>T02_f15</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="T02_ready" name="Derivados prontos?" gatewayDirection="Diverging" default="T02_f16">
+      <bpmn:incoming>T02_f15</bpmn:incoming>
+      <bpmn:outgoing>T02_f16</bpmn:outgoing>
+      <bpmn:outgoing>T02_f18</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="T02_ready_act" name="Registrar pendência recuperável">
+      <bpmn:incoming>T02_f16</bpmn:incoming>
+      <bpmn:outgoing>T02_f17</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="T02_ready_stop" name="Persistida; reparar">
+      <bpmn:incoming>T02_f17</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="T02_end" name="Criada ou atualizada">
+      <bpmn:incoming>T02_f18</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="T02_f0" sourceRef="T02_start" targetRef="T02_input" />
+    <bpmn:sequenceFlow id="T02_f1" sourceRef="T02_input" targetRef="T02_open" />
+    <bpmn:sequenceFlow id="T02_f2" sourceRef="T02_open" targetRef="T02_valid" />
+    <bpmn:sequenceFlow id="T02_f3" sourceRef="T02_valid" targetRef="T02_valid_act" name="Não" />
+    <bpmn:sequenceFlow id="T02_f4" sourceRef="T02_valid_act" targetRef="T02_valid_stop" />
+    <bpmn:sequenceFlow id="T02_f5" sourceRef="T02_valid" targetRef="T02_reject" name="Sim" />
+    <bpmn:sequenceFlow id="T02_f6" sourceRef="T02_reject" targetRef="T02_reject_act" name="Sim" />
+    <bpmn:sequenceFlow id="T02_f7" sourceRef="T02_reject_act" targetRef="T02_reject_stop" />
+    <bpmn:sequenceFlow id="T02_f8" sourceRef="T02_reject" targetRef="T02_skip" name="Não" />
+    <bpmn:sequenceFlow id="T02_f9" sourceRef="T02_skip" targetRef="T02_skip_act" name="Sim" />
+    <bpmn:sequenceFlow id="T02_f10" sourceRef="T02_skip_act" targetRef="T02_skip_stop" />
+    <bpmn:sequenceFlow id="T02_f11" sourceRef="T02_skip" targetRef="T02_write" name="Não" />
+    <bpmn:sequenceFlow id="T02_f12" sourceRef="T02_write" targetRef="T02_commit" />
+    <bpmn:sequenceFlow id="T02_f13" sourceRef="T02_commit_err" targetRef="T02_commit_stop" name="Falha de commit" />
+    <bpmn:sequenceFlow id="T02_f14" sourceRef="T02_commit" targetRef="T02_derived" />
+    <bpmn:sequenceFlow id="T02_f15" sourceRef="T02_derived" targetRef="T02_ready" />
+    <bpmn:sequenceFlow id="T02_f16" sourceRef="T02_ready" targetRef="T02_ready_act" name="Não" />
+    <bpmn:sequenceFlow id="T02_f17" sourceRef="T02_ready_act" targetRef="T02_ready_stop" />
+    <bpmn:sequenceFlow id="T02_f18" sourceRef="T02_ready" targetRef="T02_end" name="Sim" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_T02" name="T02 | PROPOSTA • Criação e deduplicação">
+    <bpmndi:BPMNPlane id="Plane_T02" bpmnElement="T02">
+      <bpmndi:BPMNShape id="DI_T02_start" bpmnElement="T02_start">
+        <dc:Bounds x="238" y="29" width="32" height="32" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T02_input" bpmnElement="T02_input">
+        <dc:Bounds x="122" y="126" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T02_open" bpmnElement="T02_open">
+        <dc:Bounds x="122" y="240" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T02_valid" bpmnElement="T02_valid" isMarkerVisible="true">
+        <dc:Bounds x="231" y="364" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="22" y="366" width="195" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T02_valid_act" bpmnElement="T02_valid_act">
+        <dc:Bounds x="450" y="354" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T02_valid_stop" bpmnElement="T02_valid_stop">
+        <dc:Bounds x="768" y="371" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="365" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T02_reject" bpmnElement="T02_reject" isMarkerVisible="true">
+        <dc:Bounds x="231" y="478" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="22" y="480" width="195" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T02_reject_act" bpmnElement="T02_reject_act">
+        <dc:Bounds x="450" y="468" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T02_reject_stop" bpmnElement="T02_reject_stop">
+        <dc:Bounds x="768" y="485" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="479" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T02_skip" bpmnElement="T02_skip" isMarkerVisible="true">
+        <dc:Bounds x="231" y="592" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="22" y="594" width="195" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T02_skip_act" bpmnElement="T02_skip_act">
+        <dc:Bounds x="450" y="582" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T02_skip_stop" bpmnElement="T02_skip_stop">
+        <dc:Bounds x="768" y="599" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="593" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T02_write" bpmnElement="T02_write">
+        <dc:Bounds x="122" y="696" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T02_commit" bpmnElement="T02_commit">
+        <dc:Bounds x="122" y="810" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T02_commit_err" bpmnElement="T02_commit_err">
+        <dc:Bounds x="371" y="828" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T02_commit_stop" bpmnElement="T02_commit_stop">
+        <dc:Bounds x="768" y="827" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="821" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T02_derived" bpmnElement="T02_derived">
+        <dc:Bounds x="122" y="924" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T02_ready" bpmnElement="T02_ready" isMarkerVisible="true">
+        <dc:Bounds x="231" y="1048" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="22" y="1050" width="195" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T02_ready_act" bpmnElement="T02_ready_act">
+        <dc:Bounds x="450" y="1038" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T02_ready_stop" bpmnElement="T02_ready_stop">
+        <dc:Bounds x="768" y="1055" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1049" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_T02_end" bpmnElement="T02_end">
+        <dc:Bounds x="238" y="1169" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1163" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_T02_f0" bpmnElement="T02_f0">
+        <di:waypoint x="254" y="61" />
+        <di:waypoint x="254" y="126" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T02_f1" bpmnElement="T02_f1">
+        <di:waypoint x="254" y="192" />
+        <di:waypoint x="254" y="240" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T02_f2" bpmnElement="T02_f2">
+        <di:waypoint x="254" y="306" />
+        <di:waypoint x="254" y="364" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T02_f3" bpmnElement="T02_f3">
+        <di:waypoint x="277" y="387" />
+        <di:waypoint x="450" y="387" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="357" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T02_f4" bpmnElement="T02_f4">
+        <di:waypoint x="714" y="387" />
+        <di:waypoint x="768" y="387" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T02_f5" bpmnElement="T02_f5">
+        <di:waypoint x="254" y="410" />
+        <di:waypoint x="254" y="478" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="433" width="98" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T02_f6" bpmnElement="T02_f6">
+        <di:waypoint x="277" y="501" />
+        <di:waypoint x="450" y="501" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="471" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T02_f7" bpmnElement="T02_f7">
+        <di:waypoint x="714" y="501" />
+        <di:waypoint x="768" y="501" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T02_f8" bpmnElement="T02_f8">
+        <di:waypoint x="254" y="524" />
+        <di:waypoint x="254" y="592" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="547" width="98" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T02_f9" bpmnElement="T02_f9">
+        <di:waypoint x="277" y="615" />
+        <di:waypoint x="450" y="615" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="585" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T02_f10" bpmnElement="T02_f10">
+        <di:waypoint x="714" y="615" />
+        <di:waypoint x="768" y="615" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T02_f11" bpmnElement="T02_f11">
+        <di:waypoint x="254" y="638" />
+        <di:waypoint x="254" y="696" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="656" width="98" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T02_f12" bpmnElement="T02_f12">
+        <di:waypoint x="254" y="762" />
+        <di:waypoint x="254" y="810" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T02_f13" bpmnElement="T02_f13">
+        <di:waypoint x="401" y="843" />
+        <di:waypoint x="768" y="843" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="813" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T02_f14" bpmnElement="T02_f14">
+        <di:waypoint x="254" y="876" />
+        <di:waypoint x="254" y="924" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T02_f15" bpmnElement="T02_f15">
+        <di:waypoint x="254" y="990" />
+        <di:waypoint x="254" y="1048" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T02_f16" bpmnElement="T02_f16">
+        <di:waypoint x="277" y="1071" />
+        <di:waypoint x="450" y="1071" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1041" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T02_f17" bpmnElement="T02_f17">
+        <di:waypoint x="714" y="1071" />
+        <di:waypoint x="768" y="1071" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_T02_f18" bpmnElement="T02_f18">
+        <di:waypoint x="254" y="1094" />
+        <di:waypoint x="254" y="1169" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="1120" width="98" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

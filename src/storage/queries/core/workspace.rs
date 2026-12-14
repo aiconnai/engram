@@ -236,9 +236,10 @@ pub fn delete_workspace(conn: &Connection, workspace: &str, move_to_default: boo
         }
     }
 
-    // Update sync state (version now tracks event count for delta sync)
+    // Event purges can lower MAX(id), but must never lower the published head.
+    // In particular, a deletion that affected no memories wrote no new event.
     conn.execute(
-        "UPDATE sync_state SET pending_changes = pending_changes + ?, version = (SELECT COALESCE(MAX(id), 0) FROM memory_events) WHERE id = 1",
+        "UPDATE sync_state SET pending_changes = pending_changes + ?, version = MAX(version, (SELECT COALESCE(MAX(id), 0) FROM memory_events)) WHERE id = 1",
         params![affected],
     )?;
 

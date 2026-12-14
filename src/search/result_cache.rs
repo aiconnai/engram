@@ -148,6 +148,9 @@ impl Default for AdaptiveCacheConfig {
 
 /// Search result cache with adaptive thresholds
 pub struct SearchResultCache {
+    /// SQLite data_version is connection-local. A handler's cache is paired
+    /// with one Storage connection, never a round-robin pool.
+    data_version: AtomicI64,
     /// Cached entries keyed by cache key (query_hash + filter_hash)
     entries: DashMap<String, Arc<CachedSearchResult>>,
     /// Configuration
@@ -202,10 +205,22 @@ impl SearchResultCache {
         let threshold_bits = config.similarity_threshold.to_bits();
         Self {
             entries: DashMap::new(),
+            data_version: AtomicI64::new(-1),
             current_threshold: std::sync::atomic::AtomicU32::new(threshold_bits),
             config,
             stats: CacheStats::default(),
         }
+    }
+
+    /// Call under the same Storage lock as cache lookups and fills. A peer
+    /// commit can add hits to a cached miss, so ID eviction is insufficient.
+    pub(crate) fn observe_peer_commits(&self, conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+        let current: i64 = conn.query_row("PRAGMA main.data_version", [], |row| row.get(0))?;
+        let previous = self.data_version.swap(current, Ordering::Relaxed);
+        if previous != current {
+            self.clear();
+        }
+        Ok(())
     }
 
     /// Get current similarity threshold

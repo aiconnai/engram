@@ -7,9 +7,9 @@
 | Active task | `remediation-2026-10-26` |
 | Active plan | `docs/harness/progress/2026-10-26-remediation.md` |
 | Last review | `2026-12-08 — post-review independente serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650) + watcher_integration FSEvents predicate hardening (subagente read-only com inputs obrigatórios de CODE_REVIEW_POLICY.md, REVIEW_VERDICT PASS): docs/harness/reviews/2026-12-08-remediation-2026-10-26-post.md (cobre b5c66d83..25a47a62 na branch fix/serde-json-rustsec-2026-0649-0650). Parecer técnico independente, NÃO substitui receipts humanos H1 pendentes.` |
-| Last sensors | `2026-12-08T17:07:14Z status=pass mode=full duration_sec=448, sem exclusões, no commit 25a47a62 (branch fix/serde-json-rustsec-2026-0649-0650).` |
-| Last commit | `25a47a62` |
-| Last live-state check | `2026-12-08 — bash docs/harness/bin/check-live-state.sh --progress docs/harness/progress.md; doctor PASS. Tag v0.24.1, registries externos e receipts humanos H1 pendentes.` |
+| Last sensors | `docs/harness/.sensors-last (verified by sensors.sh verify-current)` |
+| Last commit | `324ecceff78a5596375b8092cf4c011d54c0385b` |
+| Last live-state check | `2026-12-13 — PR #290 sobre f37722d9. Integração: contratos MCP, regressões de autorização e jardinagem, cache de instruções SQLite. Após sensores completos: check-live-state.sh --progress docs/harness/progress.md. Revisão integral e recibo humano pendentes.` |
 
 > Resumo vivo, **≤150 linhas** (task H6). Orçamentos, medição e regras de retenção:
 > [`context-budget.md`](./context-budget.md). O texto anterior deste arquivo foi movido

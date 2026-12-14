@@ -4,6 +4,9 @@ use serde_json::{json, Value};
 
 use super::HandlerContext;
 
+#[cfg(test)]
+mod tests;
+
 pub fn sync_status(ctx: &HandlerContext, _params: Value) -> Value {
     #[cfg(feature = "cloud")]
     {
@@ -50,6 +53,8 @@ pub fn sync_delta(ctx: &HandlerContext, params: Value) -> Value {
 }
 
 pub fn sync_state(ctx: &HandlerContext, params: Value) -> Value {
+    use crate::auth::{Permission, ResourceType, TransportPrincipal};
+    use crate::mcp::error::{ToolError, ToolErrorCode};
     use crate::storage::{get_agent_sync_state, update_agent_sync_state};
 
     let agent_id = match params.get("agent_id").and_then(|v| v.as_str()) {
@@ -57,22 +62,35 @@ pub fn sync_state(ctx: &HandlerContext, params: Value) -> Value {
         None => return json!({"error": "agent_id is required"}),
     };
 
-    // If update_version is provided, update the state first
-    if let Some(version) = params.get("update_version").and_then(|v| v.as_i64()) {
-        if let Err(e) = ctx
-            .storage
-            .with_connection(|conn| update_agent_sync_state(conn, agent_id, version))
+    if let Some(principal) = &ctx.principal {
+        let owns_state = principal.auth_context().user_id.as_str() == agent_id;
+        let can_manage_others = principal.has_permission(Permission::Admin, ResourceType::System);
+        if !crate::mcp::permission::allows_all_workspaces(principal)
+            || (matches!(principal, TransportPrincipal::StoredToken(_))
+                && !owns_state
+                && !can_manage_others)
         {
-            return json!({"error": e.to_string()});
+            return ToolError::new(
+                ToolErrorCode::PermissionDenied.as_str(),
+                "Not authorized to access this agent's global sync state",
+            )
+            .into_value();
         }
     }
 
-    ctx.storage
-        .with_connection(|conn| {
-            let state = get_agent_sync_state(conn, agent_id)?;
-            Ok(json!(state))
+    let state = if let Some(update) = params.get("update_version") {
+        let Some(version) = update.as_i64() else {
+            return json!({"error": "update_version must be an integer"});
+        };
+        ctx.storage.with_transaction(|conn| {
+            update_agent_sync_state(conn, agent_id, version)?;
+            get_agent_sync_state(conn, agent_id)
         })
-        .unwrap_or_else(|e| json!({"error": e.to_string()}))
+    } else {
+        ctx.storage
+            .with_connection(|conn| get_agent_sync_state(conn, agent_id))
+    };
+    state.map_or_else(|e| json!({"error": e.to_string()}), |state| json!(state))
 }
 
 pub fn sync_cleanup(ctx: &HandlerContext, params: Value) -> Value {

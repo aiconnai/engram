@@ -557,7 +557,7 @@ crate::engram_server_only! {
             expires_at: None,
         })
         .unwrap();
-        let ro_resp = handler.handle_request_as(init_req, Some(readonly));
+        let ro_resp = handler.handle_request_as(init_req.clone(), Some(readonly));
         assert!(
             ro_resp
                 .result
@@ -588,41 +588,33 @@ crate::engram_server_only! {
         };
         let _ = handler.handle_request_as(bad_call, None);
 
-        // Per-call `_permission_mode: "read_only"` must also suppress SessionStart and PostToolUse writes.
-        let ro_mode_init = McpRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(3)),
-            method: methods::INITIALIZE.to_string(),
-            params: json!({
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "workspace": "default",
-                "session_id": "s-ro-mode",
-                "_permission_mode": "read_only"
-            }),
-        };
-        let ro_mode_init_resp = handler.handle_request_as(ro_mode_init, None);
-        assert!(
-            ro_mode_init_resp
-                .result
-                .expect("read_only mode initialize must succeed")
-                .get("pending_injections")
-                .is_none(),
-            "_permission_mode=read_only must not drain pending_injections on SessionStart"
-        );
-        let ro_mode_call = McpRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(json!(4)),
-            method: methods::CALL_TOOL.to_string(),
-            params: json!({
-                "name": "memory_expand",
-                "arguments": {
-                    "ids": [mem_id],
-                    "workspace": "default",
-                    "_permission_mode": "read_only"
-                }
-            }),
-        };
-        let _ = handler.handle_request_as(ro_mode_call, None);
+        // A successful read must not drain the queue or reinforce a memory
+        // when a local caller restricts its own permission mode.
+        for key in ["_permission_mode", "permission_mode"] {
+            let mut init = init_req.clone();
+            init.params[key] = json!("read_only");
+            let result = handler.handle_request_as(init, None).result.unwrap();
+            assert!(result.get("pending_injections").is_none(), "{key}");
+
+            let mut arguments = json!({"ids": [mem_id], "workspace": "default"});
+            arguments[key] = json!("read_only");
+            let response = handler.handle_request_as(
+                McpRequest {
+                    jsonrpc: "2.0".to_string(),
+                    id: Some(json!(3)),
+                    method: methods::CALL_TOOL.to_string(),
+                    params: json!({"name": "memory_expand", "arguments": arguments}),
+                },
+                None,
+            );
+            let result = response.result.unwrap();
+            assert_ne!(result["isError"], true, "{key}: {result}");
+        }
+        let remaining = handler
+            .storage
+            .with_connection(|conn| pending_injections::pending_count(conn, "default"))
+            .unwrap();
+        assert_eq!(remaining, 1, "read-only mode must leave the injection queued");
 
         let policy = handler
             .storage

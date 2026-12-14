@@ -450,34 +450,10 @@ fn resolve_hook_workspace(
     params: &Value,
     principal: Option<&engram::auth::TransportPrincipal>,
 ) -> Option<String> {
-    if let Some(raw_mode) = params
-        .get("_permission_mode")
-        .or_else(|| params.get("permission_mode"))
-        .filter(|v| !v.is_null())
-    {
-        let mode_str = raw_mode.as_str()?;
-        let mode = engram::mcp::permission::PermissionMode::parse(mode_str)?;
-        if mode < engram::mcp::permission::PermissionMode::ScopedWrite {
-            return None;
-        }
-    }
-    match std::env::var("ENGRAM_PERMISSION_MODE") {
-        Ok(raw) if !raw.trim().is_empty() => {
-            let mode = engram::mcp::permission::PermissionMode::parse(&raw)?;
-            if mode < engram::mcp::permission::PermissionMode::ScopedWrite {
-                return None;
-            }
-        }
-        Ok(_) | Err(std::env::VarError::NotPresent) => {}
-        Err(std::env::VarError::NotUnicode(_)) => return None,
+    if !engram::mcp::permission::allows_implicit_memory_write(params, principal) {
+        return None;
     }
     if let Some(p) = principal {
-        if !p.has_permission(
-            engram::auth::Permission::Write,
-            engram::auth::ResourceType::Memory,
-        ) {
-            return None;
-        }
         if let Some(ns) = p
             .auth_context()
             .namespace
@@ -1156,6 +1132,7 @@ fn main() -> Result<()> {
     // Start background cleanup thread if enabled
     if args.cleanup_interval_seconds > 0 {
         let cleanup_storage = storage.clone();
+        let cleanup_cache = handler.search_cache.clone();
         let cleanup_hnsw = handler.hnsw_index.clone();
         let cleanup_hnsw_enabled = handler.search_config.hnsw_enabled;
         let cleanup_model = handler.embedder.model_name().to_string();
@@ -1174,6 +1151,7 @@ fn main() -> Result<()> {
                     Ok(deleted) => {
                         if deleted > 0 {
                             tracing::info!("Cleaned up {} expired memories", deleted);
+                            cleanup_cache.clear();
                             if cleanup_hnsw_enabled {
                                 engram::search::hnsw_sync::sync_hnsw_for_model_logged(
                                     &cleanup_storage,
@@ -1206,6 +1184,7 @@ fn main() -> Result<()> {
         let drain_storage = storage.clone();
         let drain_embedder = embedder.clone();
         let drain_hnsw = handler.hnsw_index.clone();
+        let drain_cache = handler.search_cache.clone();
         let sync_hnsw = handler.hnsw_index.clone();
         let drain_gate = Arc::clone(&hnsw_mutation_gate);
         let drain_model = handler.embedder.model_name().to_string();
@@ -1222,10 +1201,14 @@ fn main() -> Result<()> {
             let hygiene = engram::embedding::EmbeddingQueueHygieneConfig::default();
             // Drained embeddings are mirrored into the in-memory vector index
             // only after their transaction committed.
-            let index_persisted = move |memory_id: i64, embedding: &[f32]| {
-                if hnsw_enabled {
-                    drain_hnsw.write().insert(memory_id, embedding)
-                }
+            let index_persisted = |memory_id: i64, _: &[f32]| {
+                engram::search::hnsw_sync::publish_drained_embedding(
+                    &drain_storage,
+                    hnsw_enabled.then_some(drain_hnsw.as_ref()),
+                    &drain_cache,
+                    &drain_model,
+                    memory_id,
+                );
             };
 
             let mut cycles_since_hnsw_sync: u32 = 0;

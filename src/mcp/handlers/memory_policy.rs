@@ -19,6 +19,8 @@ use super::HandlerContext;
 
 const POLICY_REINFORCEMENT_BOOST: f32 = 0.10;
 const DECAY_STEP: f32 = 0.05;
+const DECAY_CANDIDATE_PREVIEW_LIMIT: i64 = 500;
+const MAX_SYNC_DECAY_MEMORIES: i64 = 1_000;
 
 fn optional_bool_param(params: &Value, key: &str) -> std::result::Result<Option<bool>, Value> {
     match params.get(key) {
@@ -41,7 +43,12 @@ pub fn memory_score(ctx: &HandlerContext, params: Value) -> Value {
         Ok(val) => val,
         Err(error) => return error,
     };
-    let persist = explicit_persist.unwrap_or_else(|| dry_run.map(|d| !d).unwrap_or(false));
+    if matches!((dry_run, explicit_persist), (Some(dry_run), Some(persist)) if dry_run == persist) {
+        return json!({"error": "dry_run and persist conflict; they must be opposites"});
+    }
+    let persist = explicit_persist
+        .or_else(|| dry_run.map(|d| !d))
+        .unwrap_or(false);
 
     let result = if persist {
         ctx.storage.with_transaction(|conn| {
@@ -143,50 +150,34 @@ pub fn memory_decay(ctx: &HandlerContext, params: Value) -> Value {
     }
 
     let result = if dry_run {
-        ctx.storage.with_connection(|conn| {
-            let candidates = decay_candidates(conn, &workspace)?;
-            Ok(json!({
-                "workspace": workspace,
-                "dry_run": true,
-                "candidate_count": candidates.len(),
-                "candidates": candidates,
-                "concern": "dry-run only; no policy or lifecycle rows mutated"
-            }))
-        })
+        ctx.storage
+            .with_connection(|conn| preview_workspace_decay(conn, &workspace))
     } else {
-        ctx.storage.with_transaction(|conn| {
-            let candidates = decay_candidates(conn, &workspace)?;
-            let mut policy_updates = 0usize;
-
-            for candidate in &candidates {
-                let policy = upsert_policy_record(
-                    conn,
-                    PolicyRecordInput {
-                        memory_id: candidate.memory_id,
-                        salience_score: candidate.new_salience_score,
-                        retention_score: candidate.new_retention_score,
-                        retrieval_priority: candidate.new_retrieval_priority,
-                        policy_version: "heuristic-v1".to_string(),
-                        policy_reason: candidate.reason.clone(),
-                    },
-                )?;
-                emit_policy_event(conn, "memory_decay", &policy, false);
-                policy_updates += 1;
-            }
-
-            Ok(json!({
-                "workspace": workspace,
-                "dry_run": false,
-                "candidate_count": candidates.len(),
-                "policy_updates": policy_updates,
-                "lifecycle_updates": 0,
-                "candidates": candidates,
-                "concern": "apply is conservative: only memory_policy scores are updated; use lifecycle_run for lifecycle transitions"
-            }))
-        })
+        ctx.storage
+            .with_transaction(|conn| apply_workspace_decay(conn, &workspace))
     };
 
-    result.unwrap_or_else(|e| json!({"error": e.to_string()}))
+    match result {
+        Ok((candidate_count, candidates)) if dry_run => json!({
+            "workspace": workspace,
+            "dry_run": true,
+            "candidate_count": candidate_count,
+            "apply_limit": MAX_SYNC_DECAY_MEMORIES,
+            "can_apply": candidate_count <= MAX_SYNC_DECAY_MEMORIES,
+            "candidates": candidates,
+            "concern": "dry-run only; no policy or lifecycle rows mutated"
+        }),
+        Ok((candidate_count, candidates)) => json!({
+            "workspace": workspace,
+            "dry_run": false,
+            "candidate_count": candidate_count,
+            "policy_updates": candidate_count,
+            "lifecycle_updates": 0,
+            "candidates": candidates,
+            "concern": "apply is conservative: only memory_policy scores are updated; use lifecycle_run for lifecycle transitions"
+        }),
+        Err(e) => json!({"error": e.to_string()}),
+    }
 }
 
 pub(crate) fn memory_decay_single(ctx: &HandlerContext, params: Value) -> Value {
@@ -488,25 +479,74 @@ fn decay_candidate_for_memory(
     ))
 }
 
-fn decay_candidates(conn: &rusqlite::Connection, workspace: &str) -> Result<Vec<DecayCandidate>> {
+fn preview_workspace_decay(
+    conn: &rusqlite::Connection,
+    workspace: &str,
+) -> Result<(i64, Vec<DecayCandidate>)> {
+    // Count and sample share the read snapshot; only the sampled rows need scores.
     let mut stmt = conn.prepare(
-        "SELECT id
-         FROM memories
-         WHERE workspace = ?1 AND valid_to IS NULL
-         ORDER BY updated_at ASC, id ASC
-         LIMIT 500",
+        "SELECT id, (SELECT COUNT(*) FROM memories WHERE workspace = ?1 AND valid_to IS NULL)
+         FROM memories WHERE workspace = ?1 AND valid_to IS NULL
+         ORDER BY updated_at ASC, id ASC LIMIT ?2",
     )?;
-    let ids = stmt
-        .query_map(params![workspace], |row| row.get::<_, MemoryId>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut rows = stmt.query(params![workspace, DECAY_CANDIDATE_PREVIEW_LIMIT])?;
+    let mut count = 0;
+    let mut candidates = Vec::new();
+    while let Some(row) = rows.next()? {
+        if candidates.is_empty() {
+            count = row.get(1)?;
+        }
+        candidates.push(decay_candidate_for_memory(conn, row.get(0)?)?.1);
+    }
+    Ok((count, candidates))
+}
 
-    let mut candidates = Vec::with_capacity(ids.len());
+fn apply_workspace_decay(
+    conn: &rusqlite::Connection,
+    workspace: &str,
+) -> Result<(i64, Vec<DecayCandidate>)> {
+    // Preflight and updates run inside the same IMMEDIATE transaction. Stop
+    // counting as soon as we can refuse an oversized apply, before any writes.
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM (
+             SELECT 1 FROM memories WHERE workspace = ?1 AND valid_to IS NULL LIMIT ?2
+         )",
+        params![workspace, MAX_SYNC_DECAY_MEMORIES + 1],
+        |row| row.get(0),
+    )?;
+    if count > MAX_SYNC_DECAY_MEMORIES {
+        return Err(EngramError::InvalidInput(format!(
+            "workspace exceeds synchronous decay limit of {MAX_SYNC_DECAY_MEMORIES} eligible memories; no policies were updated"
+        )));
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id FROM memories WHERE workspace = ?1 AND valid_to IS NULL
+         ORDER BY updated_at ASC, id ASC",
+    )?;
+    let ids = stmt.query_map(params![workspace], |row| row.get::<_, MemoryId>(0))?;
+
+    // The cursor reads memories, while apply only writes policy and event tables.
+    let mut candidates = Vec::new();
     for id in ids {
-        let (_workspace, candidate) = decay_candidate_for_memory(conn, id)?;
-        candidates.push(candidate);
+        let (_, candidate) = decay_candidate_for_memory(conn, id?)?;
+        let policy = upsert_policy_record(
+            conn,
+            PolicyRecordInput {
+                memory_id: candidate.memory_id,
+                salience_score: candidate.new_salience_score,
+                retention_score: candidate.new_retention_score,
+                retrieval_priority: candidate.new_retrieval_priority,
+                policy_version: "heuristic-v1".to_string(),
+                policy_reason: candidate.reason.clone(),
+            },
+        )?;
+        emit_policy_event(conn, "memory_decay", &policy, false);
+        if candidates.len() < DECAY_CANDIDATE_PREVIEW_LIMIT as usize {
+            candidates.push(candidate);
+        }
     }
 
-    Ok(candidates)
+    Ok((count, candidates))
 }
 
 fn decay_score(score: f32) -> f32 {
@@ -655,5 +695,68 @@ mod tests {
             "retention score should decay, got {}",
             policy.retention_score
         );
+    }
+
+    #[test]
+    fn memory_decay_rejects_oversized_apply_without_writing_policy_or_events() {
+        let ctx = test_ctx();
+        let first = ctx
+            .storage
+            .with_transaction(|conn| {
+                conn.execute_batch(
+                    "WITH RECURSIVE numbers(n) AS (
+                         VALUES (1) UNION ALL SELECT n + 1 FROM numbers WHERE n < 1000
+                     )
+                     INSERT INTO memories (content, memory_type, workspace)
+                     SELECT 'decay memory ' || n, 'note', 'default' FROM numbers",
+                )?;
+                Ok(conn.query_row("SELECT MIN(id) FROM memories", [], |row| {
+                    row.get::<_, i64>(0)
+                })?)
+            })
+            .expect("seed exactly the synchronous decay limit");
+        let apply = || memory_decay(&ctx, json!({"workspace": "default", "dry_run": false}));
+        let preview_at_limit = memory_decay(&ctx, json!({"workspace": "default"}));
+        assert_eq!(preview_at_limit["can_apply"], true);
+        let at_limit = apply();
+        assert_eq!(at_limit["policy_updates"], 1000);
+        assert_eq!(at_limit["candidates"].as_array().unwrap().len(), 500);
+
+        let extra = ctx
+            .storage
+            .with_transaction(|conn| {
+                conn.execute(
+                    "INSERT INTO memories (content, memory_type, workspace)
+                     VALUES ('extra decay memory', 'note', 'default')",
+                    [],
+                )?;
+                Ok(conn.last_insert_rowid())
+            })
+            .expect("seed one memory above the limit");
+        let inspect = |id| {
+            let response = memory_explain(&ctx, json!({"id": id}));
+            assert!(response.get("error").is_none(), "{response}");
+            (response["policy"].clone(), response["audit"].clone())
+        };
+        let first_before = inspect(first);
+        let extra_before = inspect(extra);
+
+        let rejected = apply();
+        assert!(
+            rejected["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("synchronous decay limit of 1000")),
+            "expected an explicit refusal instead of updating the workspace"
+        );
+        assert_eq!(inspect(first), first_before);
+        assert_eq!(inspect(extra), extra_before);
+
+        let preview = memory_decay(&ctx, json!({"workspace": "default"}));
+        assert_eq!(preview["candidate_count"], 1001);
+        assert_eq!(preview["apply_limit"], 1000);
+        assert_eq!(preview["can_apply"], false);
+        assert_eq!(preview["candidates"].as_array().unwrap().len(), 500);
+        assert_eq!(inspect(first), first_before);
+        assert_eq!(inspect(extra), extra_before);
     }
 }

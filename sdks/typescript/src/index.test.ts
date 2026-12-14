@@ -644,6 +644,25 @@ describe("EngramClient", () => {
     });
   });
 
+  it("omits legacy lifecycle apply defaults and rejects unsafe flags before transport", async () => {
+    mockFetch.mockResolvedValue(okResponse({ updated: true }));
+    await client.lifecycleUpdate(42, {
+      action: "transition",
+      state: "archived",
+      dryRun: false,
+    });
+    expect(requestArguments()).toEqual({ id: 42, action: "transition", state: "archived" });
+    for (const flags of [
+      { action: "transition", dryRun: true },
+      { action: "decay", persist: false },
+      { action: "score", dryRun: false, persist: false },
+      { action: "score", dryRun: true, persist: true },
+    ] as const) {
+      await expect(client.admin.lifecycleUpdate(42, flags)).rejects.toThrow();
+    }
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
   describe("DreamResource", () => {
     it("should route all dream operations to MCP endpoints", async () => {
       mockFetch.mockResolvedValue(okResponse({ status: "success" }));

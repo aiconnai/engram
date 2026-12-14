@@ -1,0 +1,221 @@
+<?xml version='1.0' encoding='utf-8'?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Defs_P06" targetNamespace="https://aiconnai.com/engram/bpmn/P06" exporter="Engram | BPMN 2.0.2">
+  <bpmn:process id="P06" name="P06 | ATUAL • Nuvem e transferência" isExecutable="false">
+    <bpmn:documentation>AS-IS • SyncWorker::sync retorna o aceite da fila ou erro. sync aceita Bidirectional offline com validação remota e escrita condicional. Apenas para Push e Pull, sync_tracked devolve um ticket para o chamador acompanhar a operação. O worker informa transferência e registro local separadamente. Canal fechado sem resultado significa desfecho desconhecido; reconciliar antes de repetir. O canal é temporário. Para pedidos rastreados, tentar persistir a observação terminal por UUID na base local. Ausência não comprova falha. O backend S3 usa configuração do SDK; criptografia do conteúdo depende da configuração e da chave. A segunda entrada é o consumo assíncrono da fila. Pull protege a base viva. O push da base ativa usa snapshot. Erros ao gravar status geram aviso. Pedido explícito não tem retry automático. Evidência por elemento em ../rastreabilidade.md.</bpmn:documentation>
+    <bpmn:startEvent id="P06_start">
+      <bpmn:outgoing>P06_f0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:exclusiveGateway id="P06_dir" name="Direção aceita pela API?" gatewayDirection="Diverging" default="P06_f1">
+      <bpmn:incoming>P06_f0</bpmn:incoming>
+      <bpmn:outgoing>P06_f1</bpmn:outgoing>
+      <bpmn:outgoing>P06_f3</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P06_dir_act" name="Recusar ticket bidirecional">
+      <bpmn:incoming>P06_f1</bpmn:incoming>
+      <bpmn:outgoing>P06_f2</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P06_dir_stop" name="Não enfileirado">
+      <bpmn:incoming>P06_f2</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P06_send" name="Enfileirar pedido, com ticket se solicitado">
+      <bpmn:incoming>P06_f3</bpmn:incoming>
+      <bpmn:outgoing>P06_f5</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P06_send_err" attachedToRef="P06_send" cancelActivity="true">
+      <bpmn:outgoing>P06_f4</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P06_send_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P06_send_stop" name="Erro de envio">
+      <bpmn:incoming>P06_f4</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P06_queued" name="Aceite da fila, não transferência">
+      <bpmn:incoming>P06_f5</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P06_consume" name="Comando consumido">
+      <bpmn:outgoing>P06_f6</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P06_status" name="Tentar marcar início da operação">
+      <bpmn:incoming>P06_f6</bpmn:incoming>
+      <bpmn:outgoing>P06_f7</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P06_transfer" name="Enviar, baixar ou reconciliar snapshots offline">
+      <bpmn:incoming>P06_f7</bpmn:incoming>
+      <bpmn:outgoing>P06_f8</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P06_ok" name="Transferência OK?" gatewayDirection="Diverging" default="P06_f9">
+      <bpmn:incoming>P06_f8</bpmn:incoming>
+      <bpmn:outgoing>P06_f9</bpmn:outgoing>
+      <bpmn:outgoing>P06_f11</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P06_ok_act" name="Tentar registrar falha sem repetir pedido explícito">
+      <bpmn:incoming>P06_f9</bpmn:incoming>
+      <bpmn:outgoing>P06_f10</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P06_ok_stop" name="Sem sucesso informado; tentar registrar e avisar">
+      <bpmn:incoming>P06_f10</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P06_record" name="Tentar registrar sucesso limitado ao snapshot">
+      <bpmn:incoming>P06_f11</bpmn:incoming>
+      <bpmn:outgoing>P06_f12</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P06_end" name="Transferência concluída; tentar registrar e avisar">
+      <bpmn:incoming>P06_f12</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="P06_f0" sourceRef="P06_start" targetRef="P06_dir" />
+    <bpmn:sequenceFlow id="P06_f1" sourceRef="P06_dir" targetRef="P06_dir_act" name="Não" />
+    <bpmn:sequenceFlow id="P06_f2" sourceRef="P06_dir_act" targetRef="P06_dir_stop" />
+    <bpmn:sequenceFlow id="P06_f3" sourceRef="P06_dir" targetRef="P06_send" name="Sim" />
+    <bpmn:sequenceFlow id="P06_f4" sourceRef="P06_send_err" targetRef="P06_send_stop" name="Canal fechado" />
+    <bpmn:sequenceFlow id="P06_f5" sourceRef="P06_send" targetRef="P06_queued" />
+    <bpmn:sequenceFlow id="P06_f6" sourceRef="P06_consume" targetRef="P06_status" />
+    <bpmn:sequenceFlow id="P06_f7" sourceRef="P06_status" targetRef="P06_transfer" />
+    <bpmn:sequenceFlow id="P06_f8" sourceRef="P06_transfer" targetRef="P06_ok" />
+    <bpmn:sequenceFlow id="P06_f9" sourceRef="P06_ok" targetRef="P06_ok_act" name="Não" />
+    <bpmn:sequenceFlow id="P06_f10" sourceRef="P06_ok_act" targetRef="P06_ok_stop" />
+    <bpmn:sequenceFlow id="P06_f11" sourceRef="P06_ok" targetRef="P06_record" name="Sim" />
+    <bpmn:sequenceFlow id="P06_f12" sourceRef="P06_record" targetRef="P06_end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_P06" name="P06 | ATUAL • Nuvem e transferência">
+    <bpmndi:BPMNPlane id="Plane_P06" bpmnElement="P06">
+      <bpmndi:BPMNShape id="DI_P06_start" bpmnElement="P06_start">
+        <dc:Bounds x="238" y="29" width="32" height="32" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P06_dir" bpmnElement="P06_dir" isMarkerVisible="true">
+        <dc:Bounds x="231" y="136" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="22" y="138" width="195" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P06_dir_act" bpmnElement="P06_dir_act">
+        <dc:Bounds x="450" y="126" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P06_dir_stop" bpmnElement="P06_dir_stop">
+        <dc:Bounds x="768" y="143" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="137" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P06_send" bpmnElement="P06_send">
+        <dc:Bounds x="122" y="240" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P06_send_err" bpmnElement="P06_send_err">
+        <dc:Bounds x="371" y="258" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P06_send_stop" bpmnElement="P06_send_stop">
+        <dc:Bounds x="768" y="257" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="251" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P06_queued" bpmnElement="P06_queued">
+        <dc:Bounds x="238" y="371" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="365" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P06_consume" bpmnElement="P06_consume">
+        <dc:Bounds x="238" y="485" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="479" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P06_status" bpmnElement="P06_status">
+        <dc:Bounds x="122" y="582" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P06_transfer" bpmnElement="P06_transfer">
+        <dc:Bounds x="122" y="696" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P06_ok" bpmnElement="P06_ok" isMarkerVisible="true">
+        <dc:Bounds x="231" y="820" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="22" y="822" width="195" height="42" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P06_ok_act" bpmnElement="P06_ok_act">
+        <dc:Bounds x="450" y="810" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P06_ok_stop" bpmnElement="P06_ok_stop">
+        <dc:Bounds x="768" y="827" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="821" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P06_record" bpmnElement="P06_record">
+        <dc:Bounds x="122" y="924" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P06_end" bpmnElement="P06_end">
+        <dc:Bounds x="238" y="1055" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1049" width="216" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_P06_f0" bpmnElement="P06_f0">
+        <di:waypoint x="254" y="61" />
+        <di:waypoint x="254" y="136" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P06_f1" bpmnElement="P06_f1">
+        <di:waypoint x="277" y="159" />
+        <di:waypoint x="450" y="159" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="129" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P06_f2" bpmnElement="P06_f2">
+        <di:waypoint x="714" y="159" />
+        <di:waypoint x="768" y="159" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P06_f3" bpmnElement="P06_f3">
+        <di:waypoint x="254" y="182" />
+        <di:waypoint x="254" y="240" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="200" width="98" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P06_f4" bpmnElement="P06_f4">
+        <di:waypoint x="401" y="273" />
+        <di:waypoint x="768" y="273" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="243" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P06_f5" bpmnElement="P06_f5">
+        <di:waypoint x="254" y="306" />
+        <di:waypoint x="254" y="371" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P06_f6" bpmnElement="P06_f6">
+        <di:waypoint x="254" y="517" />
+        <di:waypoint x="254" y="582" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P06_f7" bpmnElement="P06_f7">
+        <di:waypoint x="254" y="648" />
+        <di:waypoint x="254" y="696" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P06_f8" bpmnElement="P06_f8">
+        <di:waypoint x="254" y="762" />
+        <di:waypoint x="254" y="820" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P06_f9" bpmnElement="P06_f9">
+        <di:waypoint x="277" y="843" />
+        <di:waypoint x="450" y="843" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="813" width="170" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P06_f10" bpmnElement="P06_f10">
+        <di:waypoint x="714" y="843" />
+        <di:waypoint x="768" y="843" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P06_f11" bpmnElement="P06_f11">
+        <di:waypoint x="254" y="866" />
+        <di:waypoint x="254" y="924" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="884" width="98" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P06_f12" bpmnElement="P06_f12">
+        <di:waypoint x="254" y="990" />
+        <di:waypoint x="254" y="1055" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

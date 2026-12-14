@@ -3,6 +3,7 @@
 use serde_json::{json, Value};
 
 use super::HandlerContext;
+use crate::mcp::workspace_guard::ensure_memory_access;
 
 // ── Stats / Versions ──────────────────────────────────────────────────────────
 
@@ -63,7 +64,6 @@ pub fn embedding_cache_clear(ctx: &HandlerContext, _params: Value) -> Value {
 
 pub fn memory_soft_trim(ctx: &HandlerContext, params: Value) -> Value {
     use crate::intelligence::{soft_trim, SoftTrimConfig};
-    use crate::storage::queries::get_memory;
 
     let id = match params.get("id").and_then(|v| v.as_i64()) {
         Some(id) => id,
@@ -100,8 +100,10 @@ pub fn memory_soft_trim(ctx: &HandlerContext, params: Value) -> Value {
         preserve_words,
     };
 
+    let get_memory = ctx.observational_memory_query(&params);
     ctx.storage
         .with_connection(|conn| {
+            ensure_memory_access(conn, ctx.principal.as_ref(), id)?;
             let memory = get_memory(conn, id)?;
             let result = soft_trim(&memory.content, &config);
             Ok(json!({
@@ -139,15 +141,16 @@ pub fn memory_list_compact(ctx: &HandlerContext, params: Value) -> Value {
 
 pub fn memory_content_stats(ctx: &HandlerContext, params: Value) -> Value {
     use crate::intelligence::content_stats;
-    use crate::storage::queries::get_memory;
 
     let id = match params.get("id").and_then(|v| v.as_i64()) {
         Some(id) => id,
         None => return json!({"error": "id is required"}),
     };
 
+    let get_memory = ctx.observational_memory_query(&params);
     ctx.storage
         .with_connection(|conn| {
+            ensure_memory_access(conn, ctx.principal.as_ref(), id)?;
             let memory = get_memory(conn, id)?;
             let stats = content_stats(&memory.content);
             Ok(json!({

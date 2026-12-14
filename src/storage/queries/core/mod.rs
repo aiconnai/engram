@@ -43,6 +43,7 @@ mod workspace;
 pub use compact::{list_memories_compact, CompactMemoryRow};
 pub use crossref::{create_crossref, delete_crossref, get_crossref, get_related};
 pub use dedup::{find_by_content_hash, find_similar_by_embedding};
+pub(crate) use dedup::{find_similar_by_embedding_for_model, reload_semantic_duplicate};
 #[cfg(feature = "dream-phase")]
 pub use dream::insert_dream_run;
 pub use dream::{acquire_dream_lock, release_dream_lock};
@@ -54,9 +55,13 @@ pub use hash::{compute_content_hash, compute_content_hash_raw, compute_dedup_has
 pub use identity::search_by_identity;
 pub use list::list_memories;
 pub use memory_create::create_memory;
+pub(crate) use memory_create::{
+    create_memory_guarded, merge_existing_memory, normalize_create_workspace, CreateMemoryOutcome,
+};
 pub use memory_delete::delete_memory;
 pub(crate) use memory_delete::delete_memory_if_active;
 pub use memory_read::{get_memory, get_memory_readonly, load_tags};
+pub(crate) use memory_update::requeue_changed_content;
 pub use memory_update::update_memory;
 pub(crate) use metadata::metadata_value_to_param;
 pub use procedure::{get_episodic_timeline, get_procedural_memories, record_procedure_outcome};
@@ -70,6 +75,31 @@ pub use versions::get_memory_versions;
 pub use workspace::{delete_workspace, get_workspace_stats, list_workspaces, move_to_workspace};
 
 use memory_read::get_memory_internal;
+
+/// A caller may continue after an individual item fails (notably batch
+/// deletion). Roll back the row and its side effects together, even inside
+/// the caller's transaction. The name is fixed, never derived from input.
+fn with_memory_savepoint<T>(conn: &Connection, write: impl FnOnce() -> Result<T>) -> Result<T> {
+    // An outermost SAVEPOINT starts deferred. Claim the writer before
+    // reading, so contention uses SQLite's busy handler instead of a
+    // snapshot upgrade that cannot wait. Never commit a caller's transaction.
+    if conn.is_autocommit() {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let value = write()?;
+        tx.commit()?;
+        return Ok(value);
+    }
+    conn.execute_batch("SAVEPOINT engram_memory_write")?;
+    let result = write().and_then(|value| {
+        conn.execute_batch("RELEASE engram_memory_write")?;
+        Ok(value)
+    });
+    if result.is_err() && !conn.is_autocommit() {
+        conn.execute_batch("ROLLBACK TO engram_memory_write; RELEASE engram_memory_write")?;
+    }
+    result
+}
 
 #[cfg(test)]
 mod policy_integration_tests {

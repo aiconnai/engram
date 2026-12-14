@@ -7,13 +7,11 @@ cd "$REPO_ROOT"
 CHECKER="docs/harness/bin/check-live-state.sh"
 REAL_PROGRESS="docs/harness/progress.md"
 TMP_DIR="$(mktemp -d)"
-PROGRESS="$TMP_DIR/progress-synced.md"
-DIRTY_PROBE="docs/harness/check-live-state-dirty-probe.untracked"
+SENSOR_REFERENCE="docs/harness/.sensors-last (verified by sensors.sh verify-current)"
 ASSERTIONS=0
 
 cleanup() {
   rm -rf "$TMP_DIR"
-  rm -f "$DIRTY_PROBE"
 }
 trap cleanup EXIT
 
@@ -75,49 +73,36 @@ run_expect_failure() {
   printf '%s' "$output"
 }
 
-# The suite also must not depend on telemetry freshness: every sensors.sh run rewrites the tracked
-# docs/harness/.sensors-last, and the real progress.md "Last sensors" row only matches it right after
-# the progress file was refreshed. $PROGRESS is therefore a copy of the live progress file whose
-# "Last sensors" row is synced to the current .sensors-last; all other rows are the real ones.
-python3 - "$REAL_PROGRESS" "$PROGRESS" docs/harness/.sensors-last <<'PY'
-import re
-import sys
-from pathlib import Path
-
-source = Path(sys.argv[1]).read_text()
-fields = dict(
-    line.split("=", 1) for line in Path(sys.argv[3]).read_text().splitlines() if "=" in line
-)
-row = "| Last sensors | `status={status} mode={mode} timestamp={timestamp} (fixture synced to .sensors-last)` |".format(
-    status=fields["status"], mode=fields["mode"], timestamp=fields["timestamp"]
-)
-synced, count = re.subn(r"(?m)^\| Last sensors \|.*\|$", lambda _m: row, source)
-assert count == 1, "Last sensors row not found exactly once"
-Path(sys.argv[2]).write_text(synced)
-PY
-
-# The regression suite must not depend on which commit docs/harness/progress.md currently names:
-# on a CI pull_request checkout HEAD is a synthetic merge commit. The happy path therefore runs on
-# a copy of the live progress file whose Last commit is the checked-out HEAD; every other
-# live-state row (reconciliation table, workflow names, sensors, review, plan) is the real one.
-CURRENT_FIXTURE="$TMP_DIR/current-progress.md"
-python3 - "$PROGRESS" "$CURRENT_FIXTURE" "$(git rev-parse --short HEAD)" <<'PY'
-import re
-import sys
-from pathlib import Path
-
-source = Path(sys.argv[1]).read_text()
-current = re.sub(r"(\| Last commit \| `)[^`]+(` \|)", rf"\g<1>{sys.argv[3]}\2", source)
-Path(sys.argv[2]).write_text(current)
-PY
-
-CURRENT_OUTPUT="$(run_expect_success "current progress passes" bash "$CHECKER" --progress "$CURRENT_FIXTURE")"
-assert_contains "$CURRENT_OUTPUT" "head=$(git rev-parse --short HEAD)" "happy path reports the current head"
-assert_contains "$CURRENT_OUTPUT" "PASS live state matches current repository facts" "happy path reports PASS"
-
-# The approved-baseline path (Last commit is neither HEAD nor its parent) is exercised on a hermetic
-# synthetic repository, so it no longer depends on which commit the live progress.md names.
+# Strict paths (including the approved baseline) run against the canonical progress file of a
+# hermetic repository. The suite never edits real progress or captures/requires a real receipt.
 FIXTURE_REPO="$TMP_DIR/baseline-repo"
+write_fixture_receipt() {
+  local repo="$1"
+  local head digest
+  mkdir -p "$repo/scripts"
+  printf 'CI_REQUIRED_FEATURES=watcher,pdf\n' >"$repo/scripts/ci-required-features.env"
+  read -r head digest < <(python3 -E -S -B "$repo/docs/harness/bin/sensors_provenance.py" "$repo")
+  cat >"$repo/docs/harness/.sensors-last" <<EOF
+status=pass
+ci_status=pass
+doctor_status=pass
+mode=full
+timestamp=2026-01-01T00:00:00Z
+duration_sec=0
+provenance_status=stable
+head_before=$head
+worktree_sha256_before=$digest
+head_after=$head
+worktree_sha256_after=$digest
+ci_features=watcher,pdf
+ci=synthetic fixture only
+EOF
+}
+
+run_fixture_strict() {
+  bash "$FIXTURE_REPO/$CHECKER" --progress "$REAL_PROGRESS"
+}
+
 build_approved_baseline_repo() {
   local repo="$1"
   local g=(git -C "$repo" -c user.name=fixture -c user.email=fixture@example.test -c commit.gpgsign=false -c core.hooksPath=/dev/null)
@@ -126,7 +111,8 @@ build_approved_baseline_repo() {
   mkdir -p "$repo/docs/harness/bin" "$repo/docs/harness/reviews" "$repo/docs/harness/canvas" \
     "$repo/docs/harness/progress" "$repo/.github/workflows"
   git -C "$repo" init -q -b main
-  cp "$REPO_ROOT/docs/harness/bin/check-live-state.sh" "$REPO_ROOT/docs/harness/bin/lib.sh" "$repo/docs/harness/bin/"
+  cp "$REPO_ROOT/docs/harness/bin/"{check-live-state.sh,lib.sh,sensors.sh,sensors_provenance.py,harness_git.py} \
+    "$repo/docs/harness/bin/"
   printf 'plan\n' >"$repo/docs/harness/progress/plan.md"
   printf 'REVIEW_VERDICT: PASS fixture\n' >"$repo/$review"
   printf 'status=pass\nmode=quick\ntimestamp=2026-01-01T00:00:00Z\n' >"$repo/docs/harness/.sensors-last"
@@ -153,7 +139,7 @@ build_approved_baseline_repo() {
   snapshot="$("${g[@]}" rev-parse HEAD)"
   cat >"$repo/docs/harness/progress.md" <<EOF
 | Last review | \`2026-07-10 - pass: $review\` |
-| Last sensors | \`status=pass mode=quick 2026-01-01T00:00:00Z\` |
+| Last sensors | \`$SENSOR_REFERENCE\` |
 | Last commit | \`$baseline\` |
 | Last live-state check | \`check-live-state.sh --progress docs/harness/progress.md\` |
 | Active plan | \`docs/harness/progress/plan.md\` |
@@ -175,7 +161,8 @@ EOF
 }
 mkdir -p "$FIXTURE_REPO"
 build_approved_baseline_repo "$FIXTURE_REPO"
-BASELINE_OUTPUT="$(cd "$FIXTURE_REPO" && run_expect_success "approved baseline fixture passes" bash docs/harness/bin/check-live-state.sh --progress docs/harness/progress.md)"
+write_fixture_receipt "$FIXTURE_REPO"
+BASELINE_OUTPUT="$(run_expect_success "approved baseline fixture passes" run_fixture_strict)"
 assert_contains "$BASELINE_OUTPUT" "approved_baseline=$FIXTURE_BASELINE" "approved baseline fixture reports the baseline"
 assert_contains "$BASELINE_OUTPUT" "snapshot_commit=$(git -C "$FIXTURE_REPO" rev-parse --short "$FIXTURE_SNAPSHOT")" "approved baseline fixture reports the snapshot commit"
 assert_contains "$BASELINE_OUTPUT" "PASS live state matches current repository facts" "approved baseline fixture reports PASS"
@@ -183,38 +170,43 @@ assert_contains "$BASELINE_OUTPUT" "PASS live state matches current repository f
 MISSING_OPERAND_OUTPUT="$(run_expect_failure "missing progress operand fails" bash "$CHECKER" --progress)"
 assert_contains "$MISSING_OPERAND_OUTPUT" "ERROR --progress requires PROGRESS_PATH" "missing operand is actionable"
 
-REPEAT_OUTPUT="$(run_expect_success "repeat check passes" bash "$CHECKER" --progress "$CURRENT_FIXTURE")"
+update_fixture_commit() {
+  local progress="$FIXTURE_REPO/$REAL_PROGRESS"
+  sed "s/| Last commit | .* |/| Last commit | \`$1\` |/" "$progress" >"$TMP_DIR/new-progress.md"
+  mv "$TMP_DIR/new-progress.md" "$progress"
+  write_fixture_receipt "$FIXTURE_REPO"
+}
+
+FIXTURE_HEAD="$(git -C "$FIXTURE_REPO" rev-parse --short HEAD)"
+update_fixture_commit "$FIXTURE_HEAD"
+CURRENT_OUTPUT="$(run_expect_success "current progress passes" run_fixture_strict)"
+assert_contains "$CURRENT_OUTPUT" "head=$FIXTURE_HEAD" "happy path reports the current head"
+assert_contains "$CURRENT_OUTPUT" "PASS live state matches current repository facts" "happy path reports PASS"
+
+REPEAT_OUTPUT="$(run_expect_success "repeat check passes" run_fixture_strict)"
 assert_contains "$REPEAT_OUTPUT" "PASS live state matches current repository facts" "repeat run reports PASS"
 
-PARENT_FIXTURE="$TMP_DIR/parent-progress.md"
-PARENT_HEAD="$(git rev-parse HEAD^)"
-python3 - "$PROGRESS" "$PARENT_FIXTURE" "$PARENT_HEAD" <<'PY'
-import re
-import sys
-from pathlib import Path
-
-source = Path(sys.argv[1]).read_text()
-parent = re.sub(r"(\| Last commit \| `)[^`]+(` \|)", rf"\g<1>{sys.argv[3]}\2", source)
-Path(sys.argv[2]).write_text(parent)
-PY
-
-PARENT_OUTPUT="$(run_expect_success "parent HEAD fixture passes" bash "$CHECKER" --progress "$PARENT_FIXTURE")"
+update_fixture_commit "$FIXTURE_SNAPSHOT"
+PARENT_OUTPUT="$(run_expect_success "parent HEAD fixture passes" run_fixture_strict)"
 assert_contains "$PARENT_OUTPUT" "PASS live state matches current repository facts" "parent fixture simulates post-commit pass"
 
-STALE_FIXTURE="$TMP_DIR/stale-progress.md"
-python3 - "$PROGRESS" "$STALE_FIXTURE" <<'PY'
-import re
-import sys
-from pathlib import Path
+# A closeout commit records its first parent using the repository abbreviation.
+update_fixture_commit "$(git -C "$FIXTURE_REPO" rev-parse --short HEAD^)"
+SHORT_PARENT_OUTPUT="$(run_expect_success "abbreviated first parent passes" run_fixture_strict)"
+assert_contains "$SHORT_PARENT_OUTPUT" "PASS live state matches current repository facts" "abbreviated parent closes the task"
 
-source = Path(sys.argv[1]).read_text()
-stale = re.sub(r"(\| Last commit \| `)[^`]+(` \|)", r"\g<1>1aa14e5\2", source)
-Path(sys.argv[2]).write_text(stale)
-PY
-
-STALE_OUTPUT="$(run_expect_failure "stale HEAD fixture fails" bash "$CHECKER" --progress "$STALE_FIXTURE")"
+# A different clone may use a different default abbreviation length.
+git -C "$FIXTURE_REPO" config core.abbrev 7
+update_fixture_commit "${FIXTURE_SNAPSHOT:0:8}"
+OTHER_CLONE="$(run_expect_success "eight-digit parent in seven-digit clone" run_fixture_strict)"
+assert_contains "$OTHER_CLONE" "PASS live state matches current repository facts" "parent identity is independent of core.abbrev"
+# A hexadecimal ref must not substitute for a missing object prefix.
+git -C "$FIXTURE_REPO" branch 1aa14e5 HEAD
+update_fixture_commit "1aa14e5"
+STALE_OUTPUT="$(run_expect_failure "stale HEAD fixture fails" run_fixture_strict)"
 assert_contains "$STALE_OUTPUT" "stale Last commit: found 1aa14e5" "stale fixture names stale SHA"
-assert_contains "$STALE_OUTPUT" "remediation: update Last commit in $STALE_FIXTURE" "stale fixture gives remediation"
+assert_contains "$STALE_OUTPUT" "remediation: update Last commit in $REAL_PROGRESS" "stale fixture gives remediation"
+assert_not_contains "$STALE_OUTPUT" "Last sensors verification failed" "stale commit fixture has a valid receipt"
 assert_not_contains "$STALE_OUTPUT" "PASS live state matches current repository facts" "failure does not print misleading PASS"
 
 # Review authority is derived from the Last review field (no task is hardcoded in the checker); the
@@ -230,16 +222,16 @@ assert_contains "$MALFORMED_OUTPUT" "missing required field: Last commit" "malfo
 assert_contains "$MALFORMED_OUTPUT" "remediation: restore the progress live-state field table" "malformed fixture gives remediation"
 assert_not_contains "$MALFORMED_OUTPUT" "PASS live state matches current repository facts" "malformed failure does not print misleading PASS"
 
-printf 'dirty probe\n' > "$DIRTY_PROBE"
-DIRTY_OUTPUT="$(run_expect_success "dirty worktree probe remains diagnostic" bash "$CHECKER" --progress "$CURRENT_FIXTURE")"
+printf 'dirty probe\n' > "$FIXTURE_REPO/untracked-probe"
+update_fixture_commit "$FIXTURE_HEAD"
+DIRTY_OUTPUT="$(run_expect_success "dirty worktree probe remains diagnostic" run_fixture_strict)"
 assert_contains "$DIRTY_OUTPUT" "worktree_status=dirty" "dirty worktree is reported explicitly"
-rm -f "$DIRTY_PROBE"
 
 # --- Structural mode (task H6) -------------------------------------------------------------------
 # `--structural` is what doctor.sh enforces on the real docs/harness/progress.md. It must fail closed on
 # real drift (missing fields/plan/reconciliation rows, a Last commit that is not an ancestor of HEAD) and
 # must NOT depend on per-commit or per-sensors-run churn (Last commit == HEAD/parent, .sensors-last
-# timestamp). The strict mode above stays unchanged and is the one that closes tasks.
+# timestamp). Only the strict mode above closes tasks.
 STRUCT_REPO="$TMP_DIR/structural-repo"
 STRUCT_REVIEW="docs/harness/reviews/2026-07-10-engram-10-of-10-live-state-v4-post.md"
 build_structural_repo() {
@@ -247,7 +239,8 @@ build_structural_repo() {
   local g=(git -C "$repo" -c user.name=fixture -c user.email=fixture@example.test -c commit.gpgsign=false -c core.hooksPath=/dev/null)
   mkdir -p "$repo/docs/harness/bin" "$repo/docs/harness/reviews" "$repo/docs/harness/progress" "$repo/.github/workflows"
   git -C "$repo" init -q -b main
-  cp "$REPO_ROOT/docs/harness/bin/check-live-state.sh" "$REPO_ROOT/docs/harness/bin/lib.sh" "$repo/docs/harness/bin/"
+  cp "$REPO_ROOT/docs/harness/bin/"{check-live-state.sh,lib.sh,sensors.sh,sensors_provenance.py,harness_git.py} \
+    "$repo/docs/harness/bin/"
   printf 'plan\n' >"$repo/docs/harness/progress/plan.md"
   printf 'REVIEW_VERDICT: PASS fixture\n' >"$repo/$STRUCT_REVIEW"
   printf 'status=pass\nmode=quick\ntimestamp=2026-01-01T00:00:00Z\n' >"$repo/docs/harness/.sensors-last"
@@ -298,12 +291,16 @@ assert_contains "$REAL_STRUCT_OUTPUT" "PASS live state structure is consistent (
 assert_not_contains "$REAL_STRUCT_OUTPUT" "PASS live state matches current repository facts" "structural PASS cannot be mistaken for the strict PASS"
 
 # An older ancestor is fine: no per-commit churn.
-STRUCT_PROGRESS="$TMP_DIR/struct-ancestor.md"
-write_structural_progress "$STRUCT_PROGRESS" "$STRUCT_C1" "$SENSORS_OK"
+STRUCT_PROGRESS="$STRUCT_REPO/$REAL_PROGRESS"
+write_structural_progress "$STRUCT_PROGRESS" "$STRUCT_C1" "$SENSOR_REFERENCE"
+git -C "$STRUCT_REPO" add "$REAL_PROGRESS"
+write_fixture_receipt "$STRUCT_REPO"
 OUT="$(run_expect_success "older ancestor passes structurally" bash -c "cd '$STRUCT_REPO' && bash docs/harness/bin/check-live-state.sh --progress '$STRUCT_PROGRESS' --structural")"
 assert_contains "$OUT" "ancestor_check=ancestor" "ancestor verdict is reported"
 OUT="$(run_expect_failure "the same older ancestor is stale in strict mode" bash -c "cd '$STRUCT_REPO' && bash docs/harness/bin/check-live-state.sh --progress '$STRUCT_PROGRESS'")"
 assert_contains "$OUT" "stale Last commit: found" "strict mode keeps rejecting non-HEAD/parent commits"
+assert_not_contains "$OUT" "Last sensors verification failed" "ancestor fixture has a valid receipt"
+git -C "$STRUCT_REPO" rm -f "$REAL_PROGRESS" >/dev/null
 
 # Sensors telemetry drift does not matter structurally (it changes on every sensors run) but does strictly.
 STRUCT_PROGRESS="$TMP_DIR/struct-sensors.md"

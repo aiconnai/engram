@@ -184,9 +184,23 @@ pub fn memory_suggest_acquisitions(ctx: &HandlerContext, params: Value) -> Value
 
 // ── memory_garden ─────────────────────────────────────────────────────────────
 
+pub(super) fn refresh_garden_vectors(ctx: &HandlerContext, ids: &[i64]) {
+    if ctx.search_config.hnsw_enabled {
+        crate::search::hnsw_sync::refresh_hnsw_ids_logged(
+            &ctx.storage,
+            &ctx.hnsw_index,
+            ctx.embedder.model_name(),
+            ids,
+        );
+    } else {
+        // Disabled means no new publications, not that the graph is empty.
+        super::memory_crud::drop_from_vector_index(ctx, ids);
+    }
+}
+
 /// Run full garden maintenance on a workspace.
 pub fn memory_garden(ctx: &HandlerContext, params: Value) -> Value {
-    use crate::intelligence::gardening::{GardenConfig, MemoryGardener};
+    use crate::intelligence::gardening::{GardenAction, GardenConfig, MemoryGardener};
     use crate::storage::enrichment_events::{emit_best_effort, EnrichmentEvent};
 
     let workspace = params
@@ -199,14 +213,37 @@ pub fn memory_garden(ctx: &HandlerContext, params: Value) -> Value {
         ..GardenConfig::default()
     };
 
-    let garden_result = ctx.storage.with_transaction(|conn| {
-        let gardener = MemoryGardener::new(config);
-        let report = gardener.garden(conn, workspace)?;
-        Ok(report)
-    });
+    let garden_result = MemoryGardener::new(config).garden_in_storage(&ctx.storage, workspace);
 
     match garden_result {
         Ok(report) => {
+            let mut stale_ids = Vec::new();
+            let mut deleted = false;
+            for action in &report.actions {
+                match action {
+                    GardenAction::Prune { memory_id, .. } => {
+                        stale_ids.push(*memory_id);
+                        deleted = true;
+                    }
+                    GardenAction::Merge { source_ids, .. } => {
+                        // The survivor's old vector is stale too.
+                        stale_ids.extend_from_slice(source_ids);
+                        deleted = true;
+                    }
+                    GardenAction::Compress { memory_id } => stale_ids.push(*memory_id),
+                    _ => {}
+                }
+            }
+            if !stale_ids.is_empty() {
+                refresh_garden_vectors(ctx, &stale_ids);
+            }
+            if deleted {
+                // ON DELETE SET NULL also changes summaries outside the garden's
+                // workspace. The action list only names the deleted sources.
+                ctx.search_cache.clear();
+            } else if !report.actions.is_empty() {
+                ctx.search_cache.invalidate_for_workspace(Some(workspace));
+            }
             // Emit SUCCESS event in a separate connection, outside the now-committed transaction.
             let operation_id = uuid::Uuid::new_v4().to_string();
             ctx.storage
@@ -293,11 +330,10 @@ pub fn memory_garden_preview(ctx: &HandlerContext, params: Value) -> Value {
         ..GardenConfig::default()
     };
 
-    ctx.storage
-        .with_connection(|conn| {
-            let gardener = MemoryGardener::new(config);
-            let report = gardener.garden(conn, workspace)?;
-            Ok(json!({
+    MemoryGardener::new(config)
+        .garden_in_storage(&ctx.storage, workspace)
+        .map(|report| {
+            json!({
                 "workspace": workspace,
                 "dry_run": true,
                 "memories_would_prune": report.memories_pruned,
@@ -306,7 +342,7 @@ pub fn memory_garden_preview(ctx: &HandlerContext, params: Value) -> Value {
                 "memories_would_compress": report.memories_compressed,
                 "tokens_would_free": report.tokens_freed,
                 "actions": report.actions,
-            }))
+            })
         })
         .unwrap_or_else(|e| json!({"error": e.to_string()}))
 }
@@ -501,6 +537,55 @@ mod tests {
             progress_reporter: None,
             principal: None,
         }
+    }
+
+    #[test]
+    fn garden_drops_cached_summary_references_in_other_workspaces() {
+        use crate::mcp::handlers::search::memory_search;
+        use crate::storage::create_memory;
+        use crate::types::{CreateMemoryInput, MemoryType};
+
+        let ctx = test_ctx();
+        let (source, summary) = ctx
+            .storage
+            .with_transaction(|conn| {
+                let source = create_memory(
+                    conn,
+                    &CreateMemoryInput {
+                        content: "garden source".into(),
+                        memory_type: MemoryType::Note,
+                        importance: Some(0.01),
+                        ..Default::default()
+                    },
+                )?;
+                let summary = create_memory(
+                    conn,
+                    &CreateMemoryInput {
+                        content: "siblinggarden summary".into(),
+                        memory_type: MemoryType::Summary,
+                        workspace: Some("sibling".into()),
+                        summary_of_id: Some(source.id),
+                        ..Default::default()
+                    },
+                )?;
+                Ok((source.id, summary.id))
+            })
+            .unwrap();
+        let lookup = |skip_cache| {
+            let hits = memory_search(
+                &ctx,
+                json!({"workspace":"sibling", "query":"siblinggarden", "strategy":"keyword",
+                       "rerank":false, "skip_cache":skip_cache}),
+            );
+            assert_eq!(hits[0]["memory"]["id"], summary, "{hits}");
+            hits[0]["memory"]["summary_of_id"].clone()
+        };
+        assert_eq!(lookup(false), source);
+        assert_eq!(lookup(false), source);
+        let result = memory_garden(&ctx, json!({"workspace":"default"}));
+        assert_eq!(result["memories_pruned"], 1, "{result}");
+        assert_eq!(lookup(false), Value::Null);
+        assert_eq!(lookup(true), Value::Null);
     }
 
     #[test]

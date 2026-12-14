@@ -335,6 +335,219 @@ fn row_state(ctx: &HandlerContext, id: i64) -> String {
         .expect("read row state")
 }
 
+#[test]
+fn read_only_memory_getters_leave_access_and_reinforcement_unchanged() {
+    let mut ctx = test_ctx();
+    let id = seed_memory(&ctx, OWN_CONTENT, OWN_WS);
+    let before = row_state(&ctx, id);
+
+    for tool in ["memory_get", "memory_get_public", "memory_get_full"] {
+        for key in ["_permission_mode", "permission_mode"] {
+            let mut args = json!({"id": id, "workspace": OWN_WS});
+            args[key] = json!("read_only");
+            let result = dispatch(&ctx, tool, args);
+            assert_eq!(result["content"], OWN_CONTENT, "{key}: {result}");
+            assert_eq!(row_state(&ctx, id), before, "{tool}: {key}");
+        }
+    }
+    let explained = dispatch(
+        &ctx,
+        "memory_search",
+        json!({
+            "query": OWN_CONTENT,
+            "workspace": OWN_WS,
+            "explain": true,
+            "_permission_mode": "read_only"
+        }),
+    );
+    assert!(
+        explained["results"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["memory"]["id"] == id)),
+        "{explained}"
+    );
+    assert_eq!(row_state(&ctx, id), before, "explained search");
+
+    ctx.principal = Some(create_principal(
+        "reader",
+        Some(OWN_WS),
+        PermissionSet::read_only(),
+    ));
+    for tool in ["memory_get", "memory_get_public"] {
+        let result = dispatch(&ctx, tool, json!({"id": id, "workspace": OWN_WS}));
+        assert_eq!(result["content"], OWN_CONTENT, "{result}");
+        assert_eq!(row_state(&ctx, id), before, "{tool}: read-only token");
+    }
+}
+
+#[test]
+fn observational_reads_respect_the_write_ceiling() {
+    let mut ctx = test_ctx();
+    let id = seed_memory(&ctx, OWN_CONTENT, OWN_WS);
+    let linked = seed_memory(&ctx, "linked sprint planning note", OWN_WS);
+    let link = dispatch(
+        &ctx,
+        "memory_link",
+        json!({"from_id": id, "to_id": linked, "edge_type": "related_to"}),
+    );
+    assert!(!ToolError::is_error_response(&link), "{link}");
+
+    let total_changes = || {
+        ctx.storage
+            .with_connection(|conn| {
+                Ok(conn.query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0))?)
+            })
+            .unwrap()
+    };
+    let before = total_changes();
+    let mut writers = Vec::new();
+    let calls = [
+        ("memory_stats", json!({}), "total_memories"),
+        ("memory_soft_trim", json!({"id": id}), "trimmed_content"),
+        ("memory_content_stats", json!({"id": id}), "stats"),
+        ("drawer_open", json!({"id": id}), "content"),
+        ("memory_compress", json!({"id": id}), "compressed_tokens"),
+        ("memory_decompress", json!({"id": id}), "content"),
+        (
+            "memory_compress_for_context",
+            json!({"ids": [id, linked]}),
+            "entries",
+        ),
+        (
+            "memory_compress_aaak",
+            json!({"memory_id": id}),
+            "compressed",
+        ),
+        (
+            "memory_get_archived_output",
+            json!({"archive_id": id}),
+            "content",
+        ),
+        (
+            "memory_build_context",
+            json!({"query": "zebracorn", "workspace": OWN_WS, "depth": 2}),
+            "prompt",
+        ),
+    ];
+    for (tool, mut args, response_key) in calls {
+        args["_permission_mode"] = json!("read_only");
+        let before_call = total_changes();
+        let result = dispatch(&ctx, tool, args);
+        assert!(result.get(response_key).is_some(), "{tool}: {result}");
+        if tool == "memory_build_context" {
+            assert_eq!(result["memories_used"], 2, "{result}");
+        }
+        if total_changes() != before_call {
+            writers.push(tool);
+        }
+    }
+    assert!(
+        writers.is_empty(),
+        "observational calls wrote rows: {writers:?}"
+    );
+    assert_eq!(total_changes(), before);
+
+    let before = row_state(&ctx, id);
+    ctx.principal = Some(create_principal("reader", None, PermissionSet::read_only()));
+    let args = json!({"id": id, "permission_mode": "scoped_write"});
+    let result = dispatch(&ctx, "drawer_open", args.clone());
+    assert_eq!(result["content"], OWN_CONTENT, "{result}");
+    assert_eq!(row_state(&ctx, id), before, "read-only credential");
+
+    ctx.principal = Some(create_principal(
+        "writer",
+        None,
+        PermissionSet::standard_user(),
+    ));
+    let result = dispatch(&ctx, "drawer_open", args.clone());
+    assert_eq!(result["content"], OWN_CONTENT, "{result}");
+    let tracked = engram::storage::queries::get_memory_readonly;
+    let memory = ctx
+        .storage
+        .with_connection(|conn| tracked(conn, id))
+        .unwrap();
+    assert_eq!(memory.access_count, 1);
+    assert!(memory.last_accessed_at.is_some());
+
+    let result = dispatch(&ctx, "memory_get", args);
+    assert_eq!(result["content"], OWN_CONTENT, "{result}");
+    let reinforced = ctx
+        .storage
+        .with_connection(|conn| tracked(conn, id))
+        .unwrap();
+    assert_eq!(reinforced.access_count, 2);
+    assert!(reinforced.stability > memory.stability);
+}
+
+#[test]
+fn palace_visualization_export_requires_write_permission() {
+    use engram::mcp::permission::{required_mode_for_call, PermissionMode};
+
+    // Exercise both filesystem policies without changing the environment of
+    // concurrent tests. Each child writes exclusively inside the test directory.
+    const CHILD: &str = "ENGRAM_TEST_PALACE_EXPORT_DIR";
+    let Some(test_dir) = std::env::var_os(CHILD) else {
+        let dir = tempfile::tempdir().unwrap();
+        for confined in [false, true] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "palace_visualization_export_requires_write_permission",
+                ])
+                .env(CHILD, dir.path())
+                .env_remove("ENGRAM_EXPORT_BASE_DIR");
+            if confined {
+                child.env("ENGRAM_EXPORT_BASE_DIR", dir.path());
+            }
+            assert!(child.status().unwrap().success(), "confined={confined}");
+        }
+        return;
+    };
+    let ctx = test_ctx();
+    let confined = std::env::var_os("ENGRAM_EXPORT_BASE_DIR").is_some();
+    let path = std::path::PathBuf::from(test_dir).join(if confined {
+        "confined.txt"
+    } else {
+        "unconfined.txt"
+    });
+    let render = json!({"workspace": OWN_WS, "format": "ascii", "_permission_mode": "read_only"});
+    let mut export = render.clone();
+    export["output_path"] = json!(path);
+
+    assert_eq!(
+        required_mode_for_call("palace_visualize", &render),
+        PermissionMode::ReadOnly
+    );
+    assert_eq!(
+        required_mode_for_call("palace_visualize", &export),
+        if confined {
+            PermissionMode::ScopedWrite
+        } else {
+            PermissionMode::Maintenance
+        }
+    );
+    let rendered = dispatch(&ctx, "palace_visualize", render);
+    assert!(rendered["rendered"].is_string(), "{rendered}");
+    let denied = dispatch(&ctx, "palace_visualize", export.clone());
+    assert_eq!(denied["error"]["code"], "permission_denied", "{denied}");
+    assert!(!path.exists());
+
+    export["_permission_mode"] = json!("scoped_write");
+    if !confined {
+        let denied = dispatch(&ctx, "palace_visualize", export.clone());
+        assert_eq!(denied["error"]["code"], "permission_denied", "{denied}");
+        assert!(!path.exists());
+        export["_permission_mode"] = json!("maintenance");
+    }
+    let written = dispatch(&ctx, "palace_visualize", export);
+    assert_eq!(written["rendered"], rendered["rendered"], "{written}");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        rendered["rendered"]
+    );
+}
+
 fn memory_count(ctx: &HandlerContext) -> i64 {
     ctx.storage
         .with_connection(|conn| {
@@ -1473,4 +1686,354 @@ fn test_lifecycle_and_policy_id_scoped_tools_prevent_foreign_idor() {
         policy_state(&ctx, foreign_id),
         "memory_decay must stay scoped to OWN_WS"
     );
+}
+
+#[test]
+fn persisted_sibling_scope_requires_its_own_grant_before_dedup() {
+    for semantic in [true, false] {
+        let mut ctx = test_ctx();
+        let original = "alpha beta gamma delta epsilon";
+        let target = dispatch(
+            &ctx,
+            "memory_create",
+            json!({
+                "content":original, "workspace":"team", "tags":["private"],
+                "metadata":{"scope_path":"global/org:a/restricted"}
+            }),
+        );
+        let id = target["id"].as_i64().unwrap();
+        ctx.storage
+            .with_connection(|conn| {
+                grant_scope_access(
+                    conn,
+                    "agent-a",
+                    "global/org:a/public",
+                    "write",
+                    Some("admin"),
+                )?;
+                grant_scope_access(conn, "agent-b", "global/org:a", "write", Some("admin"))?;
+                Ok(())
+            })
+            .unwrap();
+        ctx.principal = Some(create_principal(
+            "agent-a",
+            Some("team"),
+            PermissionSet::standard_user(),
+        ));
+        let mut input = json!({
+            "content":original, "workspace":"team", "tags":["injected"],
+            "metadata":{"scope_path":"global/org:a/public"}, "agent_id":"agent-b",
+            "dedup_mode":"merge"
+        });
+        if semantic {
+            input["content"] = json!("alpha beta gamma delta epsilon zeta");
+            input["dedup_threshold"] = json!(0.5);
+        }
+        for mode in ["merge", "skip", "reject"] {
+            input["dedup_mode"] = json!(mode);
+            let denied = dispatch(&ctx, "memory_create", input.clone());
+            assert_eq!(
+                denied["error"]["code"], "permission_denied",
+                "{mode}: {denied}"
+            );
+            assert!(denied.get("id").is_none());
+        }
+        input["dedup_mode"] = json!("merge");
+        if !semantic {
+            let batch = dispatch(
+                &ctx,
+                "memory_create_batch",
+                json!({"memories":[input.clone()]}),
+            );
+            assert_eq!(batch["total_failed"], 1, "{batch}");
+            assert_eq!(batch["total_created"], 0, "{batch}");
+            assert!(!batch.to_string().contains("private"), "{batch}");
+        }
+        assert_eq!(
+            ctx.storage
+                .connection()
+                .query_row("SELECT version FROM memories WHERE id=?", [id], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        ctx.principal = Some(create_principal(
+            "agent-b",
+            Some("team"),
+            PermissionSet::standard_user(),
+        ));
+        input["metadata"] = json!({"scope_path":"global/org:a/restricted"});
+        let merged = dispatch(&ctx, "memory_create", input);
+        assert_eq!(merged["id"], id, "{merged}");
+        assert_eq!(merged["version"], 2);
+    }
+}
+
+/// Stdio-owned target in `team` whose persisted scope only `agent-b` may write.
+fn restricted_dedup_target(ctx: &HandlerContext) -> i64 {
+    let target = dispatch(
+        ctx,
+        "memory_create",
+        json!({
+            "content":"alpha beta gamma delta epsilon", "workspace":"team", "tags":["private"],
+            "metadata":{"scope_path":"global/org:a/restricted"}
+        }),
+    );
+    ctx.storage
+        .with_connection(|conn| {
+            grant_scope_access(conn, "agent-a", "global/org:a/public", "write", None)?;
+            grant_scope_access(conn, "agent-b", "global/org:a", "write", None)?;
+            Ok(())
+        })
+        .unwrap();
+    target["id"].as_i64().unwrap()
+}
+
+/// Request matching the restricted target exactly, or only by similarity.
+fn dedup_request(
+    semantic: bool,
+    mode: &str,
+    agent_id: Option<&str>,
+    scope_path: Option<&str>,
+) -> serde_json::Value {
+    let mut input = json!({
+        "content":"alpha beta gamma delta epsilon", "workspace":"team", "tags":["injected"],
+        "dedup_mode":mode
+    });
+    if semantic {
+        input["content"] = json!("alpha beta gamma delta epsilon zeta");
+        input["dedup_threshold"] = json!(0.5);
+    }
+    if let Some(agent_id) = agent_id {
+        input["agent_id"] = json!(agent_id);
+    }
+    if let Some(scope_path) = scope_path {
+        input["metadata"] = json!({ "scope_path": scope_path });
+    }
+    input
+}
+
+/// Version of the dedup target and number of stored memories.
+fn dedup_state(ctx: &HandlerContext, id: i64) -> (i64, i64) {
+    ctx.storage
+        .with_connection(|conn| {
+            let sql = "SELECT version FROM memories WHERE id = ?1";
+            let version: i64 = conn.query_row(sql, [id], |r| r.get(0))?;
+            let total: i64 = conn.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))?;
+            Ok((version, total))
+        })
+        .unwrap()
+}
+
+/// Refused before the target's ID or contents are returned.
+fn assert_dedup_denied(res: &serde_json::Value, case: &str) {
+    assert_eq!(res["error"]["code"], "permission_denied", "{case}: {res}");
+    assert!(res.get("id").is_none(), "{case}: {res}");
+    assert!(!res.to_string().contains("private"), "{case}: {res}");
+    assert!(!res.to_string().contains("existing_id"), "{case}: {res}");
+}
+
+#[test]
+fn stored_token_without_agent_identity_cannot_dedup_against_restricted_targets() {
+    let restricted = Some("global/org:a/restricted");
+    for user_id in ["system", "anonymous", "", "  "] {
+        for semantic in [true, false] {
+            let label = format!("{user_id:?} semantic={semantic}");
+            let mut ctx = test_ctx();
+            let id = restricted_dedup_target(&ctx);
+            let before = dedup_state(&ctx, id);
+            let token = create_principal(user_id, Some("team"), PermissionSet::standard_user());
+            ctx.principal = Some(token);
+            for (spoof, scope_path) in [
+                (None, None),
+                (Some("agent-b"), None),
+                (None, restricted),
+                (Some("agent-b"), restricted),
+            ] {
+                let case = format!("{label} agent_id={spoof:?} scope_path={scope_path:?}");
+                for mode in ["merge", "skip", "reject"] {
+                    let input = dedup_request(semantic, mode, spoof, scope_path);
+                    let res = dispatch(&ctx, "memory_create", input);
+                    assert_dedup_denied(&res, &format!("{case} {mode}"));
+                }
+                if semantic {
+                    continue; // Batch creation only deduplicates by hash.
+                }
+                let item = dedup_request(false, "merge", spoof, scope_path);
+                let mut requests = vec![json!({ "memories": [item] })];
+                if let Some(agent_id) = spoof {
+                    let item = dedup_request(false, "merge", None, scope_path);
+                    requests.push(json!({ "agent_id": agent_id, "memories": [item] }));
+                }
+                for request in requests {
+                    let res = dispatch(&ctx, "memory_create_batch", request);
+                    if scope_path.is_some() {
+                        assert_dedup_denied(&res, &case);
+                    } else {
+                        assert_eq!(res["total_failed"], 1, "{case}: {res}");
+                        assert_eq!(res["total_created"], 0, "{case}: {res}");
+                        assert!(!res.to_string().contains("private"), "{case}: {res}");
+                    }
+                }
+            }
+            assert_eq!(dedup_state(&ctx, id), before, "{label}");
+        }
+    }
+}
+
+#[test]
+fn local_admin_and_valid_identities_keep_their_dedup_outcomes() {
+    let restricted = Some("global/org:a/restricted");
+    for semantic in [true, false] {
+        let mut ctx = test_ctx();
+        let id = restricted_dedup_target(&ctx);
+        let skip = |agent_id: Option<&str>, scope_path: Option<&str>| {
+            dedup_request(semantic, "skip", agent_id, scope_path)
+        };
+        // Local stdio: without agent_id it is the owner; with one, that agent's grant decides.
+        let owner = dispatch(&ctx, "memory_create", skip(None, None));
+        assert_eq!(owner["id"], id, "{owner}");
+        let granted = dispatch(&ctx, "memory_create", skip(Some("agent-b"), restricted));
+        assert_eq!(granted["id"], id, "{granted}");
+        let denied = dispatch(&ctx, "memory_create", skip(Some("agent-a"), None));
+        assert_dedup_denied(&denied, "stdio agent-a");
+        // Administrators keep bypassing grants, with or without agent_id.
+        let bearer =
+            TransportPrincipal::from_process_bearer(Some("Bearer fixture"), "fixture").unwrap();
+        let admin = create_principal("system", Some("team"), PermissionSet::admin());
+        for principal in [bearer, admin] {
+            ctx.principal = Some(principal);
+            for spoof in [None, Some("agent-a")] {
+                let res = dispatch(&ctx, "memory_create", skip(spoof, restricted));
+                assert_eq!(res["id"], id, "{res}");
+            }
+        }
+        // A valid agent token uses its own grant, never the supplied agent_id.
+        let agent_a = create_principal("agent-a", Some("team"), PermissionSet::standard_user());
+        ctx.principal = Some(agent_a);
+        let res = dispatch(&ctx, "memory_create", skip(Some("agent-b"), None));
+        assert_dedup_denied(&res, "agent-a token");
+        let agent_b = create_principal("agent-b", Some("team"), PermissionSet::standard_user());
+        ctx.principal = Some(agent_b);
+        let merge = dedup_request(semantic, "merge", Some("agent-a"), restricted);
+        let merged = dispatch(&ctx, "memory_create", merge);
+        assert_eq!(merged["id"], id, "{merged}");
+        assert_eq!(merged["version"], 2, "{merged}");
+    }
+}
+
+/// Consumer contract advertised by the `memory_create_batch` description: an
+/// unauthorized duplicate fails only its own item while `memory_create` denies
+/// the whole call, and a top-level `agent_id` is used before a per-item one.
+#[test]
+fn batch_dedup_denial_is_per_item_and_top_level_agent_id_takes_precedence() {
+    let ctx = test_ctx();
+    let id = restricted_dedup_target(&ctx);
+    let before = dedup_state(&ctx, id);
+
+    let single = dispatch(
+        &ctx,
+        "memory_create",
+        dedup_request(false, "merge", Some("agent-a"), None),
+    );
+    assert_dedup_denied(&single, "single agent-a");
+    assert_eq!(dedup_state(&ctx, id), before);
+
+    let batch = dispatch(
+        &ctx,
+        "memory_create_batch",
+        json!({
+            "agent_id": "agent-a",
+            "memories": [
+                dedup_request(false, "merge", None, None),
+                {"content": "unrelated batch note", "workspace": "team"}
+            ]
+        }),
+    );
+    assert_eq!(batch["total_failed"], 1, "{batch}");
+    assert_eq!(batch["total_created"], 1, "{batch}");
+    assert_eq!(batch["failed"][0]["index"], 0, "{batch}");
+    assert!(batch["failed"][0]["id"].is_null(), "{batch}");
+    assert_eq!(
+        batch["created"][0]["content"], "unrelated batch note",
+        "{batch}"
+    );
+    // A successful item may have visibility "private". Check the denied
+    // payload itself, not a substring shared with unrelated records.
+    assert_eq!(
+        batch["failed"],
+        json!([{"index": 0, "id": null, "error": "Unauthorized: Duplicate target not authorized"}])
+    );
+    assert_eq!(batch["created"][0]["tags"], json!([]));
+    assert!(!batch.to_string().contains("global/org:a/restricted"));
+    assert_eq!(dedup_state(&ctx, id), (before.0, before.1 + 1));
+
+    // `skip` leaves the target unchanged, so only authorization varies below.
+    let skip_as = |top_level: Option<&str>, item: Option<&str>| {
+        let mut request = json!({ "memories": [dedup_request(false, "skip", item, None)] });
+        if let Some(agent_id) = top_level {
+            request["agent_id"] = json!(agent_id);
+        }
+        let res = dispatch(&ctx, "memory_create_batch", request);
+        (res["total_created"].as_i64(), res["total_failed"].as_i64())
+    };
+    let (returned, denied) = ((Some(1), Some(0)), (Some(0), Some(1)));
+    assert_eq!(skip_as(None, None), returned, "local owner");
+    assert_eq!(skip_as(None, Some("agent-b")), returned, "item agent");
+    assert_eq!(skip_as(None, Some("agent-a")), denied, "item agent");
+    assert_eq!(
+        skip_as(Some("agent-b"), Some("agent-a")),
+        returned,
+        "the top-level agent_id wins"
+    );
+    assert_eq!(
+        skip_as(Some("agent-a"), Some("agent-b")),
+        denied,
+        "the top-level agent_id wins"
+    );
+    assert_eq!(dedup_state(&ctx, id), (before.0, before.1 + 1));
+}
+
+/// A memory stored without a scope lives in `global`. A named agent needs a
+/// write grant on `global` itself to deduplicate against it; the local owner
+/// (stdio without `agent_id`) needs none.
+#[test]
+fn dedup_against_an_unscoped_memory_requires_a_global_write_grant_for_named_agents() {
+    let ctx = test_ctx();
+    let content = "plain note stored without a scope";
+    let created = dispatch(
+        &ctx,
+        "memory_create",
+        json!({"content": content, "workspace": "team"}),
+    );
+    let id = created["id"].as_i64().unwrap();
+    let stored_scope: String = ctx
+        .storage
+        .with_connection(|conn| {
+            grant_scope_access(conn, "agent-a", "global/org:a", "write", None)?;
+            grant_scope_access(conn, "agent-b", "global", "read", None)?;
+            grant_scope_access(conn, "agent-c", "global", "write", None)?;
+            Ok(
+                conn.query_row("SELECT scope_path FROM memories WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(stored_scope, "global");
+
+    let skip = |agent_id: Option<&str>| {
+        let mut input = json!({"content": content, "workspace": "team", "dedup_mode": "skip"});
+        if let Some(agent_id) = agent_id {
+            input["agent_id"] = json!(agent_id);
+        }
+        dispatch(&ctx, "memory_create", input)
+    };
+    // A descendant grant does not cover the ancestor, and read is not write.
+    for agent_id in ["agent-a", "agent-b", "agent-without-grants"] {
+        assert_dedup_denied(&skip(Some(agent_id)), agent_id);
+    }
+    assert_eq!(skip(Some("agent-c"))["id"], id);
+    assert_eq!(skip(None)["id"], id);
+    assert_eq!(dedup_state(&ctx, id), (1, 1));
 }

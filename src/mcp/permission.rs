@@ -58,8 +58,8 @@ const DISPATCH_ALIASES: &[(&str, &str)] = &[
 ];
 
 /// Parameters that make an otherwise read-only tool write. A call carrying a
-/// truthy value requires `scoped_write` (or `markdown_required_mode` for
-/// server-filesystem exports such as `palace_visualize.output_path`).
+/// non-null value other than `false` requires at least `scoped_write`. File
+/// exports additionally require the mode determined by `markdown_required_mode`.
 const WRITE_FLAG_PARAMS: &[(&str, &str)] = &[
     ("memory_predict_links", "auto_apply"),
     ("palace_visualize", "output_path"),
@@ -108,7 +108,9 @@ pub fn required_mode(tool_name: &str) -> Option<PermissionMode> {
     if MAINTENANCE_TOOLS.contains(&tool_name) {
         return Some(PermissionMode::Maintenance);
     }
-    if tool.annotations.read_only_hint == Some(true) {
+    // sync_state advertises that it can mutate, but its baseline operation
+    // reads. required_mode_for_call raises the mode only when an update is requested.
+    if tool_name == "sync_state" || tool.annotations.read_only_hint == Some(true) {
         return Some(PermissionMode::ReadOnly);
     }
     if tool.annotations.destructive_hint == Some(true) {
@@ -215,6 +217,34 @@ pub fn active_permission_mode() -> Option<PermissionMode> {
     std::env::var(MODE_ENV)
         .ok()
         .and_then(|raw| PermissionMode::parse(&raw))
+}
+
+/// Whether the caller permits optional memory writes (e.g. access tracking
+/// and lifecycle hooks) as part of a request that may succeed without them.
+/// A per-call mode can only narrow the environment and principal permissions.
+pub fn allows_implicit_memory_write(
+    params: &Value,
+    principal: Option<&TransportPrincipal>,
+) -> bool {
+    let mode_allows_write = |raw: &str| {
+        PermissionMode::parse(raw).is_some_and(|mode| mode.allows(PermissionMode::ScopedWrite))
+    };
+    if let Some(raw) = params
+        .get("_permission_mode")
+        .or_else(|| params.get("permission_mode"))
+        .filter(|value| !value.is_null())
+    {
+        if !raw.as_str().is_some_and(mode_allows_write) {
+            return false;
+        }
+    }
+    let env_allows_write = match std::env::var(MODE_ENV) {
+        Ok(raw) => raw.trim().is_empty() || mode_allows_write(&raw),
+        Err(std::env::VarError::NotPresent) => true,
+        Err(std::env::VarError::NotUnicode(_)) => false,
+    };
+    env_allows_write
+        && principal.is_none_or(|p| principal_allows_mode(p, PermissionMode::ScopedWrite))
 }
 
 /// Inspect permission modes and tool requirements report (RFC 0010).
@@ -369,24 +399,46 @@ fn collect_requested_scopes<'a>(value: &'a Value, scopes: &mut Vec<&'a str>) {
     }
 }
 
+/// Sentinel user IDs of `UserId::system()` and `UserId::anonymous()`. They
+/// name a transport, never an agent that can hold scope grants.
+const RESERVED_AGENT_IDS: [&str; 2] = ["system", "anonymous"];
+
+/// Identity whose scope grants authorize a call.
+///
+/// A stored token is bound to its own verified user ID and never falls back to
+/// a caller-supplied `agent_id`. A blank, padded or reserved stored-token ID
+/// yields `None`, which must fail closed (see [`requires_agent_identity`]).
+/// Only local transports (stdio, anonymous loopback) and the admin process
+/// bearer name their agent in the request.
 pub fn extract_agent_id<'a>(
     params: &'a Value,
     principal: Option<&'a TransportPrincipal>,
 ) -> Option<&'a str> {
-    // Always prefer the verified transport principal identity to prevent spoofing
-    if let Some(p) = principal {
-        let user_str = p.auth_context().user_id.as_str();
-        if !user_str.is_empty() && user_str != "system" && user_str != "anonymous" {
-            return Some(user_str);
+    match principal {
+        Some(TransportPrincipal::StoredToken(context)) => {
+            let user_id = context.user_id.as_str();
+            let usable = !user_id.trim().is_empty()
+                && user_id.trim() == user_id
+                && !RESERVED_AGENT_IDS.contains(&user_id);
+            usable.then_some(user_id)
         }
+        Some(TransportPrincipal::ProcessBearer(_) | TransportPrincipal::AnonymousLoopback(_))
+        | None => params
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty()),
     }
-    // Fallback to params only when no authenticated principal (e.g., stdio transport)
-    if let Some(id) = params.get("agent_id").and_then(|v| v.as_str()) {
-        if !id.trim().is_empty() {
-            return Some(id);
-        }
-    }
-    None
+}
+
+/// Whether a call without an agent identity must be denied instead of being
+/// treated as unscoped: true only for a non-admin stored token, whose identity
+/// cannot be replaced by a supplied `agent_id`. Local callers keep their
+/// owner semantics and administrators bypass scope grants.
+pub fn requires_agent_identity(principal: &TransportPrincipal) -> bool {
+    matches!(
+        principal,
+        TransportPrincipal::StoredToken(context) if !context.permissions.is_admin()
+    )
 }
 
 pub fn required_scope_permission(tool_name: &str) -> &'static str {
@@ -406,61 +458,140 @@ pub fn check_scope_authorization(
     params: &Value,
     principal: Option<&TransportPrincipal>,
 ) -> Option<Value> {
-    // Admins bypass granular scope grant checks
-    if principal
-        .map(|p| p.auth_context().permissions.is_admin())
-        .unwrap_or(false)
-    {
-        return None;
-    }
-
-    let agent_id = extract_agent_id(params, principal)?;
-    let scopes = extract_requested_scopes(params);
-    if scopes.is_empty() {
-        return None;
-    }
-
-    let required_perm = required_scope_permission(tool_name);
-    for scope in scopes {
-        match crate::storage::scope_grants::check_scope_access(conn, agent_id, scope, required_perm)
-        {
-            Ok(true) => continue,
-            Ok(false) => {
-                let current_mode = principal
-                    .map(|p| principal_permission_mode(&p.auth_context().permissions).as_str())
-                    .unwrap_or("unauthorized_scope");
-                record_permission_denied(PermissionDeniedReason::ScopeGrantMissing);
-                return Some(
-                    crate::mcp::error::ToolError::permission_denied(
-                        tool_name,
-                        current_mode,
-                        required_perm,
-                    )
-                    .with_details(json!({
-                        "agent_id": agent_id,
-                        "scope": scope,
-                        "required_permission": required_perm,
-                        "reason": format!("Agent '{agent_id}' does not have '{required_perm}' access to scope '{scope}'")
-                    }))
-                    .into_value(),
-                );
-            }
-            Err(e) => {
-                record_permission_denied(PermissionDeniedReason::AuthorizationCheckFailed);
-                return Some(crate::mcp::error::ToolError::from(e).into_value());
-            }
-        }
-    }
-
-    None
+    let check = ScopeGrantCheck::for_call(tool_name, params, principal)?;
+    check
+        .identity_denial()
+        .or_else(|| scope_lookup_denial(tool_name, check.verify(conn)))
 }
 
-/// Transport pre-check (HTTP): the same verdict as [`check_tool_authorization`]
-/// except the caller's per-call `_permission_mode` / `permission_mode`
-/// self-restriction (RFC 0010). The dispatcher applies that override, so its
-/// denial travels in the tool result (HTTP 200) on every transport instead of
-/// becoming a transport-level error. Skipping it here can only remove a denial
-/// the dispatcher still issues; it never authorizes anything extra.
+struct ScopeGrantCheck<'a> {
+    tool_name: &'a str,
+    principal: Option<&'a TransportPrincipal>,
+    /// `None` only for a non-admin stored token without a usable identity.
+    agent_id: Option<&'a str>,
+    scopes: Vec<&'a str>,
+    required_permission: &'static str,
+}
+
+impl<'a> ScopeGrantCheck<'a> {
+    fn for_call(
+        tool_name: &'a str,
+        params: &'a Value,
+        principal: Option<&'a TransportPrincipal>,
+    ) -> Option<Self> {
+        // Admins bypass granular scope grant checks
+        if principal
+            .map(|p| p.auth_context().permissions.is_admin())
+            .unwrap_or(false)
+        {
+            return None;
+        }
+
+        let scopes = extract_requested_scopes(params);
+        if scopes.is_empty() {
+            return None;
+        }
+        let agent_id = extract_agent_id(params, principal);
+        // Without an agent a local call stays unscoped; a stored token must
+        // prove its own identity and is refused by `identity_denial`.
+        if agent_id.is_none() && !principal.is_some_and(requires_agent_identity) {
+            return None;
+        }
+        // A read grant is not enough for sync_state's optional mutation.
+        let required_permission = if tool_name == "sync_state"
+            && required_mode_for_call(tool_name, params) == PermissionMode::ScopedWrite
+        {
+            "write"
+        } else {
+            required_scope_permission(tool_name)
+        };
+        Some(Self {
+            tool_name,
+            principal,
+            agent_id,
+            scopes,
+            required_permission,
+        })
+    }
+
+    /// A stored token without its own identity holds no grant, so it is
+    /// refused before grant storage is consulted; the supplied `agent_id` is
+    /// neither used nor echoed.
+    fn identity_denial(&self) -> Option<Value> {
+        if self.agent_id.is_some() {
+            return None;
+        }
+        record_permission_denied(PermissionDeniedReason::ScopeGrantMissing);
+        let required_perm = self.required_permission;
+        Some(self.denial(json!({
+            "scope": self.scopes.first().copied().unwrap_or_default(),
+            "required_permission": required_perm,
+            "reason": format!("Stored token has no agent identity with '{required_perm}' scope grants")
+        })))
+    }
+
+    fn verify(self, conn: &rusqlite::Connection) -> crate::error::Result<Option<Value>> {
+        let Some(agent_id) = self.agent_id else {
+            return Ok(self.identity_denial());
+        };
+        let required_perm = self.required_permission;
+        for scope in &self.scopes {
+            if !crate::storage::scope_grants::check_scope_access(
+                conn,
+                agent_id,
+                scope,
+                required_perm,
+            )? {
+                record_permission_denied(PermissionDeniedReason::ScopeGrantMissing);
+                return Ok(Some(self.denial(json!({
+                    "agent_id": agent_id,
+                    "scope": scope,
+                    "required_permission": required_perm,
+                    "reason": format!("Agent '{agent_id}' does not have '{required_perm}' access to scope '{scope}'")
+                }))));
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn denial(&self, details: Value) -> Value {
+        let current_mode = self
+            .principal
+            .map(|p| principal_permission_mode(&p.auth_context().permissions).as_str())
+            .unwrap_or("unauthorized_scope");
+        crate::mcp::error::ToolError::permission_denied(
+            self.tool_name,
+            current_mode,
+            self.required_permission,
+        )
+        .with_details(details)
+        .into_value()
+    }
+}
+
+fn scope_lookup_denial(
+    tool_name: &str,
+    result: crate::error::Result<Option<Value>>,
+) -> Option<Value> {
+    result.unwrap_or_else(|_| {
+        record_permission_denied(PermissionDeniedReason::AuthorizationCheckFailed);
+        tracing::warn!(
+            tool = crate::mcp::log_labels::known_tool(tool_name),
+            reason = "scope_grant_lookup_failed",
+            "scope authorization check failed; denying"
+        );
+        Some(
+            crate::mcp::error::ToolError::internal("scope authorization check failed").into_value(),
+        )
+    })
+}
+
+/// Preliminary transport check. With no connection it only applies the shared
+/// static policy; it does not authorize execution. The dispatcher is responsible
+/// for checking all required grants and the per-call `_permission_mode` /
+/// `permission_mode` self-restriction (RFC 0010). Self-restriction denials stay
+/// in the tool result (HTTP 200) rather than becoming transport-level errors.
 pub fn check_transport_authorization(
     conn: Option<&rusqlite::Connection>,
     tool_name: &str,
@@ -481,12 +612,47 @@ pub fn check_transport_authorization(
     check_tool_authorization(conn, tool_name, &without_override, principal)
 }
 
-/// Central authorization guard checking:
-/// 1. Environment permission modes (ENGRAM_PERMISSION_MODE)
-/// 2. Transport principal modes and workspace boundaries
-/// 3. Hierarchical scope access grants (when connection and scope parameters are available)
+/// Check per-call and environment modes, principal and workspace policies, and
+/// (with a connection) hierarchical scope grants. Passing `None` for the
+/// connection is only a preliminary static check, never an execution verdict.
 pub fn check_tool_authorization(
     conn: Option<&rusqlite::Connection>,
+    tool_name: &str,
+    params: &Value,
+    principal: Option<&TransportPrincipal>,
+) -> Option<Value> {
+    check_static_authorization(tool_name, params, principal)
+        .or_else(|| check_scope_authorization(conn?, tool_name, params, principal))
+}
+
+/// Check the shared static policy and verify all required scope grants before
+/// dispatch. Calls not requiring grants do not consult grant storage.
+pub(crate) fn check_dispatch_authorization(
+    storage: &crate::storage::Storage,
+    tool_name: &str,
+    params: &Value,
+    principal: Option<&TransportPrincipal>,
+) -> Option<Value> {
+    check_dispatch_authorization_with(tool_name, params, principal, |check| {
+        storage.with_connection(|conn| check.verify(conn))
+    })
+}
+
+fn check_dispatch_authorization_with<'a>(
+    tool_name: &'a str,
+    params: &'a Value,
+    principal: Option<&'a TransportPrincipal>,
+    read_grants: impl FnOnce(ScopeGrantCheck<'a>) -> crate::error::Result<Option<Value>>,
+) -> Option<Value> {
+    check_static_authorization(tool_name, params, principal).or_else(|| {
+        let check = ScopeGrantCheck::for_call(tool_name, params, principal)?;
+        check
+            .identity_denial()
+            .or_else(|| scope_lookup_denial(tool_name, read_grants(check)))
+    })
+}
+
+fn check_static_authorization(
     tool_name: &str,
     params: &Value,
     principal: Option<&TransportPrincipal>,
@@ -573,13 +739,6 @@ pub fn check_tool_authorization(
                     return Some(denial);
                 }
             }
-        }
-    }
-
-    // 3. Hierarchical scope access grant verification
-    if let Some(connection) = conn {
-        if let Some(denial) = check_scope_authorization(connection, tool_name, params, principal) {
-            return Some(denial);
         }
     }
 
@@ -853,6 +1012,31 @@ mod tests {
     }
 
     #[test]
+    fn read_only_process_ceiling_disables_implicit_writes() {
+        // Isolate environment configuration from the other concurrently running tests.
+        const CHILD: &str = "ENGRAM_IMPLICIT_WRITE_MODE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let writer = alpha_writer();
+            assert!(!allows_implicit_memory_write(&Value::Null, None));
+            assert!(!allows_implicit_memory_write(
+                &json!({"_permission_mode": "admin"}),
+                Some(&writer)
+            ));
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mcp::permission::tests::read_only_process_ceiling_disables_implicit_writes",
+            ])
+            .env(CHILD, "1")
+            .env(MODE_ENV, "read_only")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
     fn scoped_write_mode_denies_maintenance_tool() {
         let denial =
             permission_denial_for_mode("lifecycle_run", PermissionMode::ScopedWrite).unwrap();
@@ -943,6 +1127,151 @@ mod tests {
 
     fn alpha_writer() -> TransportPrincipal {
         principal(Some("alpha"), PermissionSet::standard_user())
+    }
+
+    #[test]
+    fn dispatch_authorization_denies_when_required_scope_grants_are_unavailable() {
+        let writer = alpha_writer();
+        let params = json!({"workspace": "alpha", "scope_path": "global/project:fixture"});
+        let denial =
+            check_dispatch_authorization_with("memory_list", &params, Some(&writer), |_| {
+                Err(crate::error::EngramError::Storage(
+                    "unavailable fixture".into(),
+                ))
+            })
+            .expect("a required scope lookup must not authorize when unavailable");
+        assert_eq!(denial["error"]["code"], "internal_error");
+        assert_eq!(
+            denial["error"]["message"],
+            "scope authorization check failed"
+        );
+    }
+
+    #[test]
+    fn sync_state_advertises_mutation_and_keeps_unflagged_calls_read_only() {
+        let tool = crate::mcp::tools::get_tool_definitions()
+            .into_iter()
+            .find(|tool| tool.name == "sync_state")
+            .expect("sync_state is advertised");
+        let wire_tool = serde_json::to_value(tool).unwrap();
+        assert_ne!(wire_tool["annotations"]["readOnlyHint"], json!(true));
+
+        let reader = principal(None, PermissionSet::read_only());
+        let writer = principal(None, PermissionSet::standard_user());
+        let args = json!({"agent_id": "agent-fixture"});
+        let update = json!({"agent_id": "agent-fixture", "update_version": 0});
+        assert_eq!(
+            required_mode_for_call("sync_state", &args),
+            PermissionMode::ReadOnly
+        );
+        assert_eq!(
+            required_mode_for_call("sync_state", &update),
+            PermissionMode::ScopedWrite
+        );
+        assert!(check_tool_authorization(None, "sync_state", &args, Some(&reader)).is_none());
+        let denial = check_tool_authorization(None, "sync_state", &update, Some(&reader))
+            .expect("update requires scoped_write");
+        assert_eq!(denial["error"]["required_mode"], "scoped_write");
+        assert!(check_tool_authorization(None, "sync_state", &update, Some(&writer)).is_none());
+        let report = status_report_for(Some(PermissionMode::ReadOnly), Some("sync_state"));
+        assert_eq!(report["allowed"], json!(true));
+        assert_eq!(report["allowed_with_write_flags"], json!(false));
+    }
+
+    #[test]
+    fn sync_state_write_requires_a_write_grant_when_a_scope_is_requested() {
+        use crate::storage::scope_grants::grant_scope_access;
+        let storage = crate::storage::Storage::open_in_memory().unwrap();
+        let read = json!({"agent_id": "agent-fixture", "scope_path": "global/project:fixture"});
+        let mut write = read.clone();
+        write["update_version"] = json!(0);
+        let grant = |mode| {
+            storage
+                .with_connection(|conn| {
+                    grant_scope_access(conn, "agent-fixture", "global", mode, None)
+                })
+                .unwrap();
+        };
+        grant("read");
+        assert!(check_dispatch_authorization(&storage, "sync_state", &read, None).is_none());
+        let denial = check_dispatch_authorization(&storage, "sync_state", &write, None)
+            .expect("read grant is insufficient for an update");
+        assert_eq!(denial["error"]["details"]["required_permission"], "write");
+        grant("write");
+        assert!(check_dispatch_authorization(&storage, "sync_state", &write, None).is_none());
+    }
+
+    #[test]
+    fn dispatch_authorization_skips_grant_storage_only_when_no_grant_is_required() {
+        let writer = alpha_writer();
+        let bearer =
+            TransportPrincipal::from_process_bearer(Some("Bearer fixture"), "fixture").unwrap();
+        let anonymous = TransportPrincipal::anonymous_loopback();
+        let scoped = json!({"workspace": "default", "scope_path": "global/project:fixture"});
+        let unscoped = json!({"workspace": "alpha"});
+        for (params, principal) in [
+            (&scoped, None), // stdio owner, not an identified agent
+            (&scoped, Some(&bearer)),
+            (&scoped, Some(&anonymous)),
+            (&unscoped, Some(&writer)),
+        ] {
+            assert!(
+                check_dispatch_authorization_with("memory_list", params, principal, |_| {
+                    panic!("this call does not require a scope grant lookup")
+                })
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn dispatch_requires_a_verified_grant_and_does_not_write_if_the_lookup_fails() {
+        use crate::mcp::handlers::dispatch;
+        use crate::mcp::redaction_tests::{ctx_with, LeakyProvider};
+        use crate::storage::scope_grants::grant_scope_access;
+        use std::sync::Arc;
+
+        let ctx = ctx_with(Arc::new(LeakyProvider { body: "unused" }))
+            .with_principal(Some(alpha_writer()));
+        let scoped = json!({
+            "workspace": "alpha",
+            "scope_path": "global/project:fixture",
+            "content": "local test fixture",
+            "defer_embedding": true
+        });
+        let denied = dispatch(&ctx, "memory_create", scoped.clone());
+        assert_eq!(denied["error"]["code"], "permission_denied");
+
+        ctx.storage
+            .with_connection(|conn| {
+                grant_scope_access(conn, "user-1", "global", "write", None)?;
+                Ok(())
+            })
+            .unwrap();
+        let created = dispatch(&ctx, "memory_create", scoped.clone());
+        assert!(created["id"].is_number(), "{created}");
+
+        ctx.storage
+            .with_connection(|conn| {
+                conn.execute_batch("DROP TABLE scope_grants")?;
+                Ok(())
+            })
+            .unwrap();
+        let mut unavailable = scoped;
+        unavailable["content"] = json!("must not be persisted");
+        let denied = dispatch(&ctx, "memory_create", unavailable);
+        assert_eq!(denied["error"]["code"], "internal_error");
+        assert_eq!(
+            denied["error"]["message"],
+            "scope authorization check failed"
+        );
+        let count: i64 = ctx
+            .storage
+            .with_connection(|conn| {
+                Ok(conn.query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
     }
 
     #[test]
@@ -1133,5 +1462,51 @@ mod tests {
 
         let result_none = extract_agent_id(&params, None);
         assert_eq!(result_none, Some("spoofed_agent"));
+    }
+
+    #[test]
+    fn stored_token_without_agent_identity_never_borrows_a_supplied_agent_grant() {
+        use crate::storage::scope_grants::grant_scope_access;
+        let storage = crate::storage::Storage::open_in_memory().unwrap();
+        storage
+            .with_connection(|conn| grant_scope_access(conn, "agent-b", "global", "write", None))
+            .unwrap();
+        let token = |user: &str, permissions| {
+            TransportPrincipal::from_token_claims(TokenClaims {
+                user_id: UserId::from_string(user),
+                key_id: "key-fixture".to_string(),
+                permissions,
+                namespace: None,
+                issued_at: Utc::now(),
+                expires_at: None,
+            })
+            .unwrap()
+        };
+        let lookup = |params: &Value, principal: Option<&TransportPrincipal>| {
+            check_dispatch_authorization(&storage, "memory_list", params, principal)
+        };
+        let scoped = json!({"scope_path": "global/project:fixture"});
+        let spoofed = json!({"scope_path": "global/project:fixture", "agent_id": "agent-b"});
+        for user in ["system", "anonymous", "", " "] {
+            let reserved = token(user, PermissionSet::standard_user());
+            let identified = extract_agent_id(&spoofed, Some(&reserved));
+            assert_eq!(identified, None, "{user:?}");
+            for params in [&scoped, &spoofed] {
+                let denial = lookup(params, Some(&reserved)).expect("reserved identity");
+                assert_eq!(denial["error"]["code"], "permission_denied", "{user:?}");
+            }
+            let admin = token(user, PermissionSet::admin());
+            assert!(lookup(&spoofed, Some(&admin)).is_none(), "{user:?}");
+        }
+        // Local transports keep the supplied agent; a valid token keeps its own.
+        let anonymous = TransportPrincipal::anonymous_loopback();
+        let loopback = extract_agent_id(&spoofed, Some(&anonymous));
+        assert_eq!(loopback, Some("agent-b"));
+        assert_eq!(extract_agent_id(&spoofed, None), Some("agent-b"));
+        assert!(lookup(&spoofed, None).is_none());
+        assert!(lookup(&scoped, None).is_none());
+        let agent_a = token("agent-a", PermissionSet::standard_user());
+        assert_eq!(extract_agent_id(&spoofed, Some(&agent_a)), Some("agent-a"));
+        assert!(lookup(&spoofed, Some(&agent_a)).is_some());
     }
 }

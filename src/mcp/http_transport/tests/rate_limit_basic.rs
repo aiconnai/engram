@@ -9,7 +9,7 @@ use super::support::{
 
 #[tokio::test]
 async fn test_post_mcp_rate_limit_rejects_after_burst() {
-    let app = test_app_with_rate_limits(Some("secret-key"), 100, 1, None);
+    let app = test_app_with_rate_limits(Some("secret-key"), 1, 1, None);
     let first = app
         .clone()
         .oneshot(json_rpc_request_with_headers(
@@ -53,7 +53,7 @@ async fn test_post_mcp_rate_limit_rejects_after_burst() {
 
 #[tokio::test]
 async fn test_post_mcp_auth_failure_does_not_consume_rate_limit_bucket() {
-    let app = test_app_with_rate_limits(Some("secret-key"), 100, 1, None);
+    let app = test_app_with_rate_limits(Some("secret-key"), 1, 1, None);
 
     let unauthorized = app
         .clone()
@@ -78,7 +78,7 @@ async fn test_post_mcp_auth_failure_does_not_consume_rate_limit_bucket() {
 
 #[tokio::test]
 async fn test_post_mcp_auth_failure_stays_unauthorized_when_bucket_exhausted() {
-    let app = test_app_with_rate_limits(Some("secret-key"), 100, 1, None);
+    let app = test_app_with_rate_limits(Some("secret-key"), 1, 1, None);
 
     let authorized = app
         .clone()
@@ -96,7 +96,7 @@ async fn test_post_mcp_auth_failure_stays_unauthorized_when_bucket_exhausted() {
 
 #[tokio::test]
 async fn test_post_mcp_notification_rate_limit_returns_accepted_without_payload() {
-    let app = test_app_with_rate_limits(Some("secret-key"), 100, 1, None);
+    let app = test_app_with_rate_limits(Some("secret-key"), 1, 1, None);
     let first = app
         .clone()
         .oneshot(json_rpc_request_with_headers(
@@ -132,7 +132,7 @@ async fn test_post_mcp_notification_rate_limit_returns_accepted_without_payload(
 
 #[tokio::test]
 async fn test_post_v1_mcp_rate_limit_rejects_after_burst() {
-    let app = test_app_with_rate_limits(Some("secret-key"), 100, 1, None);
+    let app = test_app_with_rate_limits(Some("secret-key"), 1, 1, None);
     let first = app
         .clone()
         .oneshot(json_rpc_request_with_headers(

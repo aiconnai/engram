@@ -30,13 +30,7 @@ clippy:
 
 .PHONY: test
 test:
-	@if command -v cargo-nextest >/dev/null 2>&1; then \
-		cargo nextest run --cargo-profile ci --no-default-features --features $(CI_REQUIRED_FEATURES) --lib --tests --bin engram-server --bin engram-watcher; \
-	else \
-		cargo test --profile ci --no-default-features --features $(CI_REQUIRED_FEATURES) --lib --tests; \
-		cargo test --profile ci --no-default-features --features $(CI_REQUIRED_FEATURES) --bin engram-server; \
-		cargo test --profile ci --no-default-features --features $(CI_REQUIRED_FEATURES) --bin engram-watcher; \
-	fi
+	@./scripts/ci.sh core-tests
 
 .PHONY: full-feature-check
 full-feature-check:
