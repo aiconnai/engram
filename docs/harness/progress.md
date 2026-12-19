@@ -6,10 +6,10 @@
 | Active sprint | `Remediação pós-levantamento 2026-10-26` |
 | Active task | `remediation-2026-10-26` |
 | Active plan | `docs/harness/progress/2026-10-26-remediation.md` |
-| Last review | `2026-12-19 — post-review independente cross-CLI Wave 3A+3C (claude-opus-5-5 xhigh via claude-consultores, REVIEW_VERDICT PASS): docs/harness/reviews/2026-12-19-remediation-2026-10-26-v2-post.md (cobre 2cda17b1..2cb07798; seguido de ajuste documental 720208a sem mudança de código/lock). Parecer técnico independente, NÃO substitui receipts humanos H1 pendentes.` |
+| Last review | `2026-12-19 — post-review independente pré-tag v0.24.1 (CHANGELOG + channel-matrix + readiness + SPEC; subagente read-only, REVIEW_VERDICT PASS): docs/harness/reviews/2026-12-19-remediation-2026-10-26-v3-post.md (cobre e97b6551..62fd5192 na branch chore/prepare-v0241-notes-and-matrix). Parecer técnico independente, NÃO substitui receipts humanos H1 pendentes.` |
 | Last sensors | `docs/harness/.sensors-last (verified by sensors.sh verify-current)` |
-| Last commit | `720208a66a2b1ea130c840ad3b31322c9cf0fb05` |
-| Last live-state check | `2026-12-19 — Wave 3A+3C sobre 2cda17b1 (higiene chrono/duckdb e renovação RUSTSEC-2026-0543 até 2027-03-19). Após sensores completos: check-live-state.sh --progress docs/harness/progress.md. Recibo humano H1 pendente.` |
+| Last commit | `62fd51928f9d2386c081ac6793d79010167d11c6` |
+| Last live-state check | `2026-12-19 — pré-tag v0.24.1 sobre e97b6551 (CHANGELOG 0.24.1 + channel-matrix observed_utc). Após sensores completos: check-live-state.sh --progress docs/harness/progress.md. Recibo humano H1 pendente.` |
 
 > Resumo vivo, **≤150 linhas** (task H6). Orçamentos, medição e regras de retenção:
 > [`context-budget.md`](./context-budget.md). O texto anterior deste arquivo foi movido
@@ -23,9 +23,9 @@
   pipeline, claims públicos). [SPEC](./SPEC.md); [plano](./plans/2026-10-26-remediation-plan.md);
   log ativo [`progress/2026-10-26-remediation.md`](./progress/2026-10-26-remediation.md).
 - **Handoff (2026-10-27), ler antes de agir**: [`progress/2026-10-27-remediation-handoff.md`](./progress/2026-10-27-remediation-handoff.md).
-- **Autorização atual** (owner, chat, 2026-12-19): sobre `main` `2cda17b1` (`#290`), executar **Wave 3A+3C** (`chrono`/`duckdb` feature hygiene + renovação governada `RUSTSEC-2026-0543` até `2027-03-19`, zero quebra de API pública), validar com `sensors.sh` + review independente, abrir PR contra `main` e **parar antes do merge**.
+- **Autorização atual** (owner, chat, 2026-12-19): sobre `main` `e97b6551` (`#291`), abrir PR pré-tag `v0.24.1` movendo `#290`/`#291` para `## [0.24.1] - 2026-12-19` em `CHANGELOG.md` e atualizando `observed_utc` em `channel-matrix.toml` (mantendo `engram-types` em `0.24.0`), validar e **parar antes do merge**.
 - **Limites**: merge do PR em `main` exige todos os checks obrigatórios verdes no `HEAD` exato (nunca `--admin`); sem push de novas tags, criação de GitHub Release ou publicação externa em `crates.io`, `PyPI`, `npm` e `Homebrew` sem aprovação humana separada; receipts humanos `H1` permanecem pendentes (nunca fabricados); sem remoção de branches/worktrees, dados reais ou inferência paga. [Negativo do harness](./WHAT_WE_DONT_DO.md); [Gates](./GATES.md); [SPEC](./SPEC.md).
-- **Última evidência**: PR `#290` (`2cda17b1`) + dry-runs `v0.24.1` (`49192275583`/`49192278151`/`49192281054`) + [`Wave 3A+3C`](./progress/2026-10-26-remediation.md#wave-3a3c--chronoduckdb-feature-hygiene--rustsec-2026-0543-renewal-2026-12-19) (`720208a`, [post-review v2 PASS](./reviews/2026-12-19-remediation-2026-10-26-v2-post.md)).
+- **Última evidência**: PR `#291` (`e97b6551`) + dry-runs `v0.24.1` (`50526643444`/`50526645972`) + [`Pré-tag v0.24.1`](./progress/2026-10-26-remediation.md#pre-tag-v0241-release-hygiene-2026-12-19) (`62fd519`, [post-review v3 PASS](./reviews/2026-12-19-remediation-2026-10-26-v3-post.md)).
 - **Como retomar**: `bash docs/harness/bin/bootstrap.sh` → leitura obrigatória na ordem de
   `AGENTS.md`/`CLAUDE.md` (inalterada) → este arquivo → active plan →
   `bash docs/harness/bin/doctor.sh`. Seção histórica inteira, sem cortar parágrafo:
