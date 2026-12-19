@@ -6,10 +6,10 @@
 | Active sprint | `Remediação pós-levantamento 2026-10-26` |
 | Active task | `remediation-2026-10-26` |
 | Active plan | `docs/harness/progress/2026-10-26-remediation.md` |
-| Last review | `2026-12-08 — post-review independente serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650) + watcher_integration FSEvents predicate hardening (subagente read-only com inputs obrigatórios de CODE_REVIEW_POLICY.md, REVIEW_VERDICT PASS): docs/harness/reviews/2026-12-08-remediation-2026-10-26-post.md (cobre b5c66d83..25a47a62 na branch fix/serde-json-rustsec-2026-0649-0650). Parecer técnico independente, NÃO substitui receipts humanos H1 pendentes.` |
+| Last review | `2026-12-19 — post-review independente Wave 3A+3C (higiene de features chrono/duckdb + renovação governada RUSTSEC-2026-0543 até 2027-03-19; subagente read-only com inputs obrigatórios de CODE_REVIEW_POLICY.md, REVIEW_VERDICT PASS): docs/harness/reviews/2026-12-19-remediation-2026-10-26-post.md (cobre 2cda17b1..d03252c2 na branch fix/w3ac-chrono-hygiene-and-renewal). Parecer técnico independente, NÃO substitui receipts humanos H1 pendentes.` |
 | Last sensors | `docs/harness/.sensors-last (verified by sensors.sh verify-current)` |
-| Last commit | `324ecceff78a5596375b8092cf4c011d54c0385b` |
-| Last live-state check | `2026-12-13 — PR #290 sobre f37722d9. Integração: contratos MCP, regressões de autorização e jardinagem, cache de instruções SQLite. Após sensores completos: check-live-state.sh --progress docs/harness/progress.md. Revisão integral e recibo humano pendentes.` |
+| Last commit | `d03252c2611c13c0d963eb45e4645c174b9a8d27` |
+| Last live-state check | `2026-12-19 — Wave 3A+3C sobre 2cda17b1 (higiene chrono/duckdb e renovação RUSTSEC-2026-0543 até 2027-03-19). Após sensores completos: check-live-state.sh --progress docs/harness/progress.md. Recibo humano H1 pendente.` |
 
 > Resumo vivo, **≤150 linhas** (task H6). Orçamentos, medição e regras de retenção:
 > [`context-budget.md`](./context-budget.md). O texto anterior deste arquivo foi movido
@@ -23,9 +23,9 @@
   pipeline, claims públicos). [SPEC](./SPEC.md); [plano](./plans/2026-10-26-remediation-plan.md);
   log ativo [`progress/2026-10-26-remediation.md`](./progress/2026-10-26-remediation.md).
 - **Handoff (2026-10-27), ler antes de agir**: [`progress/2026-10-27-remediation-handoff.md`](./progress/2026-10-27-remediation-handoff.md).
-- **Autorização atual** (owner, chat, 2026-12-08 `1`): sobre `main` `b5c66d83` (`#288`), atualizar `serde_json` `1.0.149` → `1.0.157` em `Cargo.lock` e `fuzz/Cargo.lock` (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, zero novas exceções), validar `sensors.sh` + review independente, abrir/mesclar o PR na `main` com CI verde e disparar dry-runs `release.yml` (`v0.24.1`, `dry_run=true`) + `sdk-release.yml` (`channel=all`, `dry_run=true`).
+- **Autorização atual** (owner, chat, 2026-12-19): sobre `main` `2cda17b1` (`#290`), executar **Wave 3A+3C** (`chrono`/`duckdb` feature hygiene + renovação governada `RUSTSEC-2026-0543` até `2027-03-19`, zero quebra de API pública), validar com `sensors.sh` + review independente, abrir PR contra `main` e **parar antes do merge**.
 - **Limites**: merge do PR em `main` exige todos os checks obrigatórios verdes no `HEAD` exato (nunca `--admin`); sem push de novas tags, criação de GitHub Release ou publicação externa em `crates.io`, `PyPI`, `npm` e `Homebrew` sem aprovação humana separada; receipts humanos `H1` permanecem pendentes (nunca fabricados); sem remoção de branches/worktrees, dados reais ou inferência paga. [Negativo do harness](./WHAT_WE_DONT_DO.md); [Gates](./GATES.md); [SPEC](./SPEC.md).
-- **Última evidência**: `#287` (`7ca53b8b`) + `#288` (`b5c66d83`) mesclados em `main` + [`serde_json 1.0.157` supply-chain remediation](./progress/2026-10-26-remediation.md#serde_json-10157-supply-chain-remediation-rustsec-2026-0649-rustsec-2026-0650-2026-12-08) (`25a47a62`, [post-review PASS](./reviews/2026-12-08-remediation-2026-10-26-post.md)).
+- **Última evidência**: PR `#290` (`2cda17b1`) + dry-runs `v0.24.1` (`49192275583`/`49192278151`/`49192281054`) + [`Wave 3A+3C`](./progress/2026-10-26-remediation.md#wave-3a3c--chronoduckdb-feature-hygiene--rustsec-2026-0543-renewal-2026-12-19) (`d03252c2`, [post-review PASS](./reviews/2026-12-19-remediation-2026-10-26-post.md)).
 - **Como retomar**: `bash docs/harness/bin/bootstrap.sh` → leitura obrigatória na ordem de
   `AGENTS.md`/`CLAUDE.md` (inalterada) → este arquivo → active plan →
   `bash docs/harness/bin/doctor.sh`. Seção histórica inteira, sem cortar parágrafo:
