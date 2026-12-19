@@ -24,7 +24,7 @@ Scope: Execute the `v0.24.1`-compatible portion of Wave 3 from `docs/harness/pla
 | Path | Time impact | Space impact | Notes |
 |---|---|---|---|
 | Timestamp parsing/formatting (`chrono` `std`, `clock`, `serde`) | Unchanged (`O(1)`) | Unchanged | Only `oldtime` and `wasmbind` default features were removed; runtime UTC/local clock and RFC3339 serde paths remain enabled |
-| Optional `duckdb-graph` queries (`src/graph/duckdb_graph/`) | Unchanged | Unchanged | `duckdb-graph` never imported `chrono` types; dropping `duckdb`'s `chrono` feature removes only an unused compile-time edge |
+| Optional `duckdb-graph` queries (`src/graph/duckdb_graph/`) | Unchanged | Unchanged | `duckdb-graph` reads only `TEXT`-declared columns (`VARCHAR`) as `&str`/`String` and never imports `chrono` types; note that `duckdb/chrono` also gates `DATE`/`TIME`/`TIMESTAMP` arms in `impl FromSql for String`, so future non-`TEXT` temporal columns would need explicit handling |
 
 ## Edge Cases
 
@@ -39,7 +39,7 @@ Scope: Execute the `v0.24.1`-compatible portion of Wave 3 from `docs/harness/pla
 | Risk | Impact | Mitigation | Verification |
 |---|---|---|---|
 | Public Rust API drift (`19908`-line baseline) | High | Keep all `chrono::DateTime<Utc>` types and serde derives intact | `scripts/check-advertised-contracts.py --inventory docs/contracts/advertised-surfaces.toml` (`PASS`, `19908` lines) |
-| Unintended lockfile churn or new advisory waivers | Medium | Verify `git diff Cargo.lock` and `git diff fuzz/Cargo.lock` drop only `js-sys`, `wasm-bindgen`, and `duckdb -> chrono`; keep `.cargo/audit.toml` `ignore = []` and `deny.toml` `ignore = ["RUSTSEC-2026-0543"]` | `cargo audit --no-fetch` (root + fuzz), `cargo deny check --disable-fetch advisories bans licenses sources`, `git diff Cargo.lock fuzz/Cargo.lock` |
+| Unintended lockfile churn or new advisory waivers | Medium | Verify `git diff Cargo.lock` and `git diff fuzz/Cargo.lock` drop only `chrono -> js-sys`, `chrono -> wasm-bindgen`, and `duckdb -> chrono` edges; keep `.cargo/audit.toml` `ignore = []` and `deny.toml` `ignore = ["RUSTSEC-2026-0543"]` | `cargo audit --no-fetch` (root + fuzz), `cargo deny check --disable-fetch advisories bans licenses sources`, `git diff Cargo.lock fuzz/Cargo.lock` |
 | Governance record out of sync with live `advisory-db` | Low | Pin observed `2026-12-19` commit `5b2b7853b76ff541d8c5af72de0f8b919abed179` (`1662` advisories) and verified `dependency_path` entries | `check-security-exceptions.py` (`PASS (1 governed records)`) |
 
 ## Decision
