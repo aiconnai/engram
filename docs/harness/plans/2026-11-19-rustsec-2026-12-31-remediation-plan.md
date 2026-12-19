@@ -58,11 +58,11 @@ Every dependency path and upstream crate version below was verified directly via
 
 Because `chrono` sits in **two distinct layers** — (1) Engram's own public/internal Rust types (`default_graph = true`) and (2) Apache `arrow-array`'s non-optional dependency inside optional `duckdb-graph` — conflating them into one big-bang PR would either break semver or fail to remove `chrono` from `Cargo.lock`. Split into three explicit sub-phases:
 
-#### Phase `W3A` — Immediate Feature Hygiene & Internal Time Seam (Pre-`2026-12-18`, Non-Breaking `v0.24.x`)
-1. **Trim `chrono` default features:** change `Cargo.toml` and `crates/engram-types/Cargo.toml` from `chrono = { version = "0.4", features = ["serde"] }` (which enables `oldtime` and `wasmbind` -> `wasm-bindgen`/`js-sys`!) to `chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }`.
-2. **Audit `duckdb` feature list (`Cargo.toml:302`):** verify whether `src/graph/` uses `duckdb`'s `"chrono"` feature directly; if not, trim `duckdb` to `features = ["bundled"]` so only `arrow-array` retains the transitive link.
-3. **Introduce `src/time_util.rs` (or `engram_types::time`):** add `jiff = { version = "1", features = ["serde"] }` (MIT/Apache-2.0, maintained by BurntSushi, RustSec-recommended replacement) and golden compatibility tests proving byte-for-byte / instant-equivalent RFC3339 parsing and formatting against existing SQLite `TEXT` timestamps (`+00:00` / `Z`, fractional nanoseconds, `CURRENT_TIMESTAMP` `"YYYY-MM-DD HH:MM:SS"` fallback!).
-   > **Critical Storage Pitfall to Test:** SQLite `DEFAULT CURRENT_TIMESTAMP` writes `"YYYY-MM-DD HH:MM:SS"` (space separator, no offset), whereas `to_rfc3339()` writes `"YYYY-MM-DDTHH:MM:SS.ffffff+00:00"` or `"...Z"`. Every parser seam in `src/storage/queries/core/row.rs` MUST preserve both formats with property + golden tests before migrating types!
+#### Phase `W3A` — Feature Hygiene (Completed `2026-12-19`, Non-Breaking `v0.24.x`)
+1. **Trim `chrono` default features (Done `2026-12-19`):** changed `Cargo.toml` and `crates/engram-types/Cargo.toml` from `chrono = { version = "0.4", features = ["serde"] }` to `chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }`, disabling no-op `oldtime` and `wasmbind` and removing `chrono`'s `js-sys`/`wasm-bindgen` dependency edges in both `Cargo.lock` and `fuzz/Cargo.lock` (other crates retain their own `js-sys`/`wasm-bindgen` package entries).
+2. **Trim `duckdb` feature list (Done `2026-12-19`):** audited `src/graph/duckdb_graph/` (all timestamps are `String`/`&str`) and trimmed `duckdb` in `Cargo.toml` from `features = ["bundled", "chrono"]` to `features = ["bundled"]` so only `arrow-array` retains the transitive link.
+3. **Deferred to `W3B` (`v0.25.0`):** introducing `jiff` and `src/time_util.rs` RFC3339 / SQLite `CURRENT_TIMESTAMP` oracle tests is deferred to the `W3B` migration PR so `v0.24.1` does not carry an unused new dependency.
+   > **Critical Storage Pitfall to Test in `W3B`:** SQLite `DEFAULT CURRENT_TIMESTAMP` writes `"YYYY-MM-DD HH:MM:SS"` (space separator, no offset), whereas `to_rfc3339()` writes `"YYYY-MM-DDTHH:MM:SS.ffffff+00:00"` or `"...Z"`. Every parser seam in `src/storage/queries/core/row.rs` MUST preserve both formats with property + golden tests before migrating types!
 
 #### Phase `W3B` — Migrate Direct Workspace Usage Off `chrono` (`v0.25.0` Minor Release)
 1. Migrate `crates/engram-types` (`Memory`, `CrossRef`, `Stats`, `Config` — `20` sites) from `chrono::DateTime<Utc>` to `jiff::Timestamp` (with custom/standard RFC3339 `serde` ensuring **zero JSON wire change** for MCP tools, HTTP REST, Python SDK, and TypeScript SDK).
@@ -70,9 +70,9 @@ Because `chrono` sits in **two distinct layers** — (1) Engram's own public/int
 3. Remove direct `chrono` dependencies from `Cargo.toml`, `crates/engram-types/Cargo.toml`, and `fuzz/Cargo.toml`.
 4. **Result:** `cargo tree --no-default-features` and `cargo tree` (default + `CI_REQUIRED_FEATURES`) contain **zero `chrono`**! `RUSTSEC-2026-0543` in `advisory-exceptions.toml` flips to `default_graph = false`, `feature_gated = true` (`duckdb-graph` optional analytics only).
 
-#### Phase `W3C` — Pre-`2026-12-31` Governance Checkpoint (Target: `2026-12-20`)
-- Re-check upstream `arrow-rs` / `duckdb` for `chrono` removal (or optional `duckdb-graph` workspace separation if desired).
-- For any exception still blocked upstream (`arrow-array -> chrono`, and `W3B` direct `chrono` if `v0.25.0` is scheduled for Q1 2027), perform a fresh human-approved review updating `[metadata].as_of` and `expires` (`<= 90` days) in `docs/security/advisory-exceptions.toml` — compliant with `GATES.md` because `RUSTSEC-2026-0543` has `patched = []` (no semver-compatible fix exists).
+#### Phase `W3C` — Pre-`2026-12-31` Governance Checkpoint (Completed `2026-12-19`, Renewed to `2027-03-19`)
+- Re-checked upstream on `2026-12-19` (`advisory-db` `5b2b7853b76ff541d8c5af72de0f8b919abed179`, `1662` advisories): `RUSTSEC-2026-0543` remains `patched = []` through `chrono 0.4.46`, and `duckdb 1.20001.0` → `arrow-array 60.2.0` (`58.4.1` locked) still has a mandatory (`optional = false`) dependency on `chrono ^0.4.40`.
+- Renewed `docs/security/advisory-exceptions.toml` within the 90-day policy window (`as_of = 2026-12-19`, `expires = 2027-03-19`) and dropped the removed `duckdb -> chrono` edge from `dependency_path` — compliant with `GATES.md` because no semver-compatible fix exists. Next checkpoint before `2027-03-19`.
 
 ---
 
@@ -83,6 +83,6 @@ Because `chrono` sits in **two distinct layers** — (1) Engram's own public/int
 | **Wave 0 (Done here)** | `metadata.as_of` anchor in `check-security-exceptions.py` + `test_check_security_exceptions.py` | No | Prevents CI horizon test trap | Small (`3` files) |
 | **Wave 1 (`W1-PDF`, Done `2026-11-29`)** | `lopdf 0.42 -> 0.47`, drop `pdf-extract` (`document_ingest.rs` + `/MediaBox` validation) | No (`v0.24.x` safe) | **Yes — deleted `RUSTSEC-2026-0192` (`ttf-parser`)** | Small–Medium (`~4` files + lockfile) |
 | **Wave 2 (`W2-ONNX`, Done `2026-11-29`)** | `tokenizers 0.23 -> 1.0.0-rc.5` in `src/embedding/onnx.rs` | No (`v0.24.x` safe) | **Yes — deleted `RUSTSEC-2024-0436` (`paste`), emptied `.cargo/audit.toml`** | Small (`~5` files + lockfile) |
-| **Wave 3A (`W3A`)** | Trim `chrono` `oldtime`/`wasmbind` features + RFC3339/SQLite `CURRENT_TIMESTAMP` oracle tests | No (`v0.24.x` safe) | Reduces attack/build surface & de-risks `W3B` | Small (`~4` files) |
-| **Wave 3B (`W3B`)** | Migrate `engram-types` + `engram-core` off `chrono` to `jiff 1` | **Yes (`v0.25.0` Rust API; 0 MCP/SDK/SQLite wire change)** | Moves `RUSTSEC-2026-0543` out of default graph (`duckdb-graph` only) | Large (multi-PR wave across `195` `.rs` files) |
-| **Wave 3C (`2026-12-20`)** | Pre-expiry review of upstream `arrow-array -> chrono` | No | Keeps `Security Gate` green across `2027-01-01` | Small (`1` governance PR) |
+| **Wave 3A (`W3A`, Done `2026-12-19`)** | Trim `chrono` `oldtime`/`wasmbind` features + drop unused `duckdb` `chrono` feature (`jiff` oracle deferred to `W3B`) | No (`v0.24.x` safe) | Reduces feature/lockfile edges | Small (`4` manifests/locks) |
+| **Wave 3B (`W3B`)** | Add `jiff` oracle tests + migrate `engram-types` + `engram-core` off `chrono` to `jiff 1` | **Yes (`v0.25.0` Rust API; 0 MCP/SDK/SQLite wire change)** | Moves `RUSTSEC-2026-0543` out of default graph (`duckdb-graph` only) | Large (multi-PR wave across `196` `.rs` files) |
+| **Wave 3C (`W3C`, Done `2026-12-19`)** | Governance checkpoint & 90-day renewal (`as_of = 2026-12-19`, `expires = 2027-03-19`) | No | Keeps `Security Gate` green across `2027-01-01` | Small (`1` governance PR) |

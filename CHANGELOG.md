@@ -14,6 +14,7 @@ package registries, and dated external sources.
 
 ### Security
 
+- **Wave 3A+3C `chrono`/`duckdb` feature hygiene and governed `RUSTSEC-2026-0543` renewal (`2026-12-19`)** — Trimmed default `chrono` features (disabling no-op `oldtime` and `wasmbind`, removing `chrono`'s `js-sys`/`wasm-bindgen` dependency edges in `Cargo.lock` and `fuzz/Cargo.lock`) in `engram-core` and `engram-types`, removed the unused `chrono` feature from optional `duckdb`, and renewed the single governed `cargo-deny` exception for `RUSTSEC-2026-0543` (`patched = []`, `arrow-array` mandatory dependency) through `2027-03-19` (`advisory-db` `5b2b785`, `1662` advisories). No public Rust API change; `W3B` (`chrono -> jiff`, `v0.25.0`) remains deferred.
 - **Deduplication (#290):** Named agents need a write grant on the duplicate's stored scope (default `global`) or an ancestor. Stored tokens cannot borrow an `agent_id`. Unauthorized matches are neither disclosed nor merged. `memory_create` denies the call; exact-only `memory_create_batch` reports the denied item in `failed[]` and continues.
 - **Global checkpoints (#290):** `sync_state` requires access to all workspaces, even for your own checkpoint. Stored tokens cannot access another agent's checkpoint without system administration permission. `update_version` requires write permission.
 
