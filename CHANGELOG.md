@@ -12,24 +12,15 @@ package registries, and dated external sources.
 
 ## [Unreleased]
 
-### Security
+## [0.24.1] - 2026-12-19
 
-- **Wave 3A+3C `chrono`/`duckdb` feature hygiene and governed `RUSTSEC-2026-0543` renewal (`2026-12-19`)** — Trimmed default `chrono` features (disabling no-op `oldtime` and `wasmbind`, removing `chrono`'s `js-sys`/`wasm-bindgen` dependency edges in `Cargo.lock` and `fuzz/Cargo.lock`) in `engram-core` and `engram-types`, removed the unused `chrono` feature from optional `duckdb`, and renewed the single governed `cargo-deny` exception for `RUSTSEC-2026-0543` (`patched = []`, `arrow-array` mandatory dependency) through `2027-03-19` (`advisory-db` `5b2b785`, `1662` advisories). No public Rust API change; `W3B` (`chrono -> jiff`, `v0.25.0`) remains deferred.
-- **Deduplication (#290):** Named agents need a write grant on the duplicate's stored scope (default `global`) or an ancestor. Stored tokens cannot borrow an `agent_id`. Unauthorized matches are neither disclosed nor merged. `memory_create` denies the call; exact-only `memory_create_batch` reports the denied item in `failed[]` and continues.
-- **Global checkpoints (#290):** `sync_state` requires access to all workspaces, even for your own checkpoint. Stored tokens cannot access another agent's checkpoint without system administration permission. `update_version` requires write permission.
-
-### Changed
-
-- **Delta sync (#290):** Apply each page idempotently and persist `to_version` with the replica, even for empty pages. Continue until the cursor stops advancing. Rebuild from a consistent snapshot after a restore, history gap, unrecoverable deletion ID or cursor ahead of the head. Fetching does not acknowledge a page. `sync_state` permits explicit rewinds within `0..=head`.
-- **Decay (#290):** `memory_decay` previews up to 500 candidates by default and refuses to apply more than 1,000. `memory_lifecycle_update` decay affects only the target ID. Both update policy scores, not lifecycle state.
-- **Maintenance (#290):** TTL, retention and garden deletions publish per-ID tombstones transactionally. Retention preview rolls back the same stages as apply. A tracked read can invalidate a garden plan by changing the access timestamp; retry explicitly after a conflict.
-
-## [0.24.1]
-
-Prepared patch candidate over `v0.24.0` (`f4be2c401789917c0bb1d27469ac0d992d8d712d`); tag signing, GitHub Release creation, and external registry publication (`crates.io`, PyPI, npm, Homebrew) remain separate release-owner decisions.
+Patch release over `v0.24.0` (`f4be2c401789917c0bb1d27469ac0d992d8d712d`) covering security advisories, `StorageLock` and runtime lifecycle hardening, watcher/sync/deduplication/decay/maintenance reliability, and `chrono`/`duckdb` feature hygiene. External registry publication (`crates.io`, PyPI, npm, Homebrew) remains a separate per-channel release-owner decision.
 
 ### Security
 
+- **Wave 3A+3C `chrono`/`duckdb` feature hygiene and governed `RUSTSEC-2026-0543` renewal (`#291`, `2026-12-19`)** — Trimmed default `chrono` features (disabling no-op `oldtime` and `wasmbind`, removing `chrono`'s `js-sys`/`wasm-bindgen` dependency edges in `Cargo.lock` and `fuzz/Cargo.lock`) in `engram-core` and `engram-types`, removed the unused `chrono` feature from optional `duckdb`, and renewed the single governed `cargo-deny` exception for `RUSTSEC-2026-0543` (`patched = []`, `arrow-array` mandatory dependency) through `2027-03-19` (`advisory-db` `5b2b785`, `1662` advisories). No public Rust API change; `W3B` (`chrono -> jiff`, `v0.25.0`) remains deferred.
+- **Deduplication (`#290`)** — Named agents need a write grant on the duplicate's stored scope (default `global`) or an ancestor. Stored tokens cannot borrow an `agent_id`. Unauthorized matches are neither disclosed nor merged. `memory_create` denies the call; exact-only `memory_create_batch` reports the denied item in `failed[]` and continues.
+- **Global checkpoints (`#290`)** — `sync_state` requires access to all workspaces, even for your own checkpoint. Stored tokens cannot access another agent's checkpoint without system administration permission. `update_version` requires write permission.
 - **`serde_json` advisory remediation (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`)** — Updated `serde_json` `1.0.149` → `1.0.157` in `Cargo.lock` and `fuzz/Cargo.lock` without adding advisory exceptions, closing `RawValue` map validation bypass (`RUSTSEC-2026-0649`) and untrusted `Value` parsing stack overflow (`RUSTSEC-2026-0650`).
 - **Isolated `engram-pdf-worker` subprocess environment and bounded worker concurrency (`Etapa B`)** — `pdf_worker::build_worker_command` now clears inherited parent environment variables (`env_clear()` with `LLVM_PROFILE_FILE=/dev/null` for coverage builds) so API keys and cloud credentials never enter PDF parser child processes, and `extract_with_command` bounds concurrent worker subprocesses (`MAX_CONCURRENT_PDF_WORKERS = 4`) while creating missing `StorageLock` parent directories as `0700` and lock files with `0600` (`O_NOFOLLOW | O_CLOEXEC`).
 - **Wave 2 ONNX tokenizer upgrade and `RUSTSEC-2024-0436` retirement (`#286`)** — Upgraded optional `tokenizers` `0.23.1` → `1.0.0-rc.5` (pure-Rust `normalizers`, `bpe`, `unigram`, `wordpiece`, `wordlevel`, `unicode-scripts`, and `regex`) in `onnx-embed` / `local-embeddings` (`canonicalize_file` + `from_json` preserving legacy `"1.0"` and canonical `"2.0"` HuggingFace `tokenizer.json` compatibility), removed `paste` (`1.0.15`), `macro_rules_attribute`, and C `onig`/`onig_sys` from `Cargo.lock`, emptied `.cargo/audit.toml` (`ignore = []`), retired `RUSTSEC-2024-0436` from `docs/security/advisory-exceptions.toml` (`2` → `1` governed record), and made `scripts/check-security-exceptions.py` fail closed if `paste` re-enters `Cargo.lock`.
@@ -41,6 +32,9 @@ Prepared patch candidate over `v0.24.0` (`f4be2c401789917c0bb1d27469ac0d992d8d71
 
 ### Changed
 
+- **Delta sync (`#290`)** — Apply each page idempotently and persist `to_version` with the replica, even for empty pages. Continue until the cursor stops advancing. Rebuild from a consistent snapshot after a restore, history gap, unrecoverable deletion ID or cursor ahead of the head. Fetching does not acknowledge a page. `sync_state` permits explicit rewinds within `0..=head`.
+- **Decay (`#290`)** — `memory_decay` previews up to 500 candidates by default and refuses to apply more than 1,000. `memory_lifecycle_update` decay affects only the target ID. Both update policy scores, not lifecycle state.
+- **Maintenance (`#290`)** — TTL, retention and garden deletions publish per-ID tombstones transactionally. Retention preview rolls back the same stages as apply. A tracked read can invalidate a garden plan by changing the access timestamp; retry explicitly after a conflict.
 - **SDK canonical source directory metadata (`#280`)** — Updated `sdks/python/pyproject.toml` (`Repository = "https://github.com/aiconnai/engram/tree/main/sdks/python"`) and `sdks/typescript/package.json` (`repository.directory = "sdks/typescript"`) so `engram-client` `0.7.0` packages point directly to their canonical monorepo subdirectories.
 
 ### Fixed
@@ -1099,6 +1093,7 @@ This release brings Engram to full feature parity with [Memora](https://github.c
 
 ## Version History
 
+- **0.24.1** - Patch release over 0.24.0: security advisories (`serde_json`, `lopdf`/`ttf-parser`, `tokenizers`/`paste`, `ed25519-dalek`, `url`, `chrono`/`duckdb` hygiene & governed renewal), `StorageLock` & runtime lifecycle hardening, watcher/sync reliability, and deduplication/global-checkpoint/decay/maintenance fixes
 - **0.24.0** - Comprehensive improvement program (Waves 0–6): WAL/SQLite hardening, workspace authorization, zero-drift Python & TypeScript SDKs (0.7.0), RFCs 0009–0011, and read-path/entity extraction performance
 - **0.23.0** - Dream Phase memory consolidation (RFC 0007), actionable retrieval digest (RFC 0008), MCP resource subscriptions, SSE streaming, and WebAssembly engine
 - **0.22.0** - SDK/client consistency cleanup, release hygiene hardening, and
