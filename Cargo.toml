@@ -241,7 +241,7 @@ thiserror = "1.0"
 
 # Utilities
 dirs = "6.0"
-chrono = { version = "0.4", features = ["serde"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
 uuid = { version = "1.6", features = ["v4", "serde"] }
 parking_lot = "0.12"
 dashmap = "5.5"
@@ -306,7 +306,7 @@ notify = { version = "8.2", optional = true }
 tempfile = { version = "3.9", optional = true }
 
 # DuckDB for distributed graph analysis (Phase M)
-duckdb = { version = "1.10506.1", features = ["bundled", "chrono"], optional = true }
+duckdb = { version = "1.10506.1", features = ["bundled"], optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 # Explicit POSIX fsync (macOS std::File::sync_all uses a stronger device flush).

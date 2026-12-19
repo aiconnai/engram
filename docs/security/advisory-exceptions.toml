@@ -6,10 +6,11 @@
 # feature-gated warnings out of global ignore lists, and rejects any expiry more
 # than 90 days ahead.
 #
-# Last advisory-db verification: 2026-11-29, commit ab9242e (2026-11-29,
-# 1589 advisories). The retained records were checked with `cargo audit` against a
-# freshly fetched database and `cargo tree --all-features -i`, and expire on
-# 2026-12-31 because no semver-compatible dependency update fixes them. A fixable
+# Last advisory-db verification: 2026-12-19, commit 5b2b785 (2026-12-19,
+# 1662 advisories). The retained record was checked with `cargo audit` against a
+# freshly fetched database and `cargo tree --workspace --all-features -i chrono`,
+# and renewed for 90 days (expires 2027-03-19) because no semver-compatible
+# dependency update fixes it (`patched = []` across all chrono versions). A fixable
 # advisory must be resolved through the dependency update task rather than an
 # exception renewal (for example, RUSTSEC-2026-0592 resolved via url 2.5.9 and
 # RUSTSEC-2026-0620 resolved via ed25519-dalek 3.0.0 / curve25519-dalek 5.1.0).
@@ -40,12 +41,21 @@
 # via `tokenizers -> tk-encode -> ptr_hash`) remain non-blocking informational
 # warnings in `cargo audit` and outside `deny.toml`'s `unmaintained = "workspace"`.
 
+# Wave 3A+3C chrono hygiene & renewal (W3A/W3C, 2026-12-19): trimmed default
+# features on chrono (`oldtime`, `wasmbind`/`wasm-bindgen`/`js-sys`) in both
+# `engram-core` and `engram-types`, and dropped the unused `chrono` feature on
+# optional `duckdb`. Re-verified upstream: `RUSTSEC-2026-0543` remains
+# `patched = []` across all chrono versions (including `0.4.46`), and
+# `arrow-array` (`58.4.1` locked; `60.2.0` on crates.io) retains a mandatory
+# (`optional = false`) dependency on `chrono ^0.4.40`. Renewed within the 90-day
+# governance horizon through `2027-03-19` without adding any ignore entries.
+
 [metadata]
 schema_version = 1
-as_of = 2026-11-29
+as_of = 2026-12-19
 owner = "Ronaldo"
-advisory_db_commit = "ab9242e9d6f90f5921c88571c444e89fe3c190fe"
-advisory_db_date = 2026-11-29
+advisory_db_commit = "5b2b7853b76ff541d8c5af72de0f8b919abed179"
+advisory_db_date = 2026-12-19
 
 [[exceptions]]
 advisory = "RUSTSEC-2026-0543"
@@ -56,13 +66,12 @@ url = "https://rustsec.org/advisories/RUSTSEC-2026-0543"
 dependency_path = [
   "engram-core 0.24.1 -> chrono 0.4.43",
   "engram-types 0.24.0 -> chrono 0.4.43",
-  "engram-core 0.24.1 -> duckdb 1.10506.1 -> chrono 0.4.43",
   "engram-core 0.24.1 -> duckdb 1.10506.1 -> arrow 58.4.1 -> arrow-array 58.4.1 -> chrono 0.4.43",
 ]
 feature = "Default workspace dependencies and optional duckdb-graph analytics"
-exposure = "The default runtime and domain types rely on chrono for timestamps and serialization. DuckDB and Arrow also use it for analytics. The upstream maintenance advisory covers all chrono versions."
+exposure = "The default runtime and domain types rely on chrono (trimmed to std/clock/serde) for timestamps and serialization. Arrow/DuckDB also require chrono for analytics. The upstream maintenance advisory covers all chrono versions."
 owner = "Ronaldo"
-expires = 2026-12-31
-remediation = "Migrate direct timestamp usage to jiff or time, verify serialized timestamp compatibility, and reassess the DuckDB/Arrow dependency paths before removing this exception."
+expires = 2027-03-19
+remediation = "W3A feature trimming complete (2026-12-19); schedule W3B (chrono -> jiff migration, semver-minor v0.25.0) and re-evaluate upstream duckdb/arrow-array chrono removal before 2027-03-19."
 feature_gated = false
 default_graph = true
