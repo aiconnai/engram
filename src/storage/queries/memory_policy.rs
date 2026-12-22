@@ -1,5 +1,7 @@
 //! Database queries for durable memory policy records.
 
+use std::collections::HashMap;
+
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
@@ -68,6 +70,30 @@ fn policy_record_from_row(row: &Row<'_>) -> rusqlite::Result<PolicyRecord> {
         policy_reason: row.get("policy_reason")?,
         updated_at: row.get("updated_at")?,
     })
+}
+
+/// Load stored policies for the already selected search candidates. Missing
+/// records stay absent so the caller can compute its usual heuristic score.
+pub(crate) fn get_policy_records(
+    conn: &Connection,
+    ids: &[MemoryId],
+) -> Result<HashMap<MemoryId, PolicyRecord>> {
+    let mut policies = HashMap::new();
+    for chunk in ids.chunks(400) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT memory_id, salience_score, retention_score, retrieval_priority,
+                    last_reinforced_at, reinforcement_count, contradiction_count,
+                    policy_version, policy_reason, updated_at
+             FROM memory_policy WHERE memory_id IN ({placeholders})"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk), policy_record_from_row)?;
+        for row in rows {
+            let record = row?;
+            policies.insert(record.memory_id, record);
+        }
+    }
+    Ok(policies)
 }
 
 pub fn get_policy_record(conn: &Connection, memory_id: MemoryId) -> Result<Option<PolicyRecord>> {

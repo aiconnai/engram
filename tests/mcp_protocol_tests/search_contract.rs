@@ -320,6 +320,157 @@ fn keyword_search_never_calls_the_provider_and_stays_cacheable() {
     assert_eq!(embedder.calls(), calls, "keyword search needs no embedding");
 }
 
+// ---------------------------------------------------------------------------
+// Pagination across similar queries that share the semantic cache.
+// ---------------------------------------------------------------------------
+
+const QUERY_A: &str = "pagination corpus alpha";
+const QUERY_B: &str = "pagination corpus beta";
+const SHARED_CORPUS: usize = 3 * PAGE;
+
+/// Every text has the same vector, so all queries are semantic neighbors, but
+/// only even memories match `QUERY_A` by keyword and only odd ones `QUERY_B`.
+fn similar_queries_handler() -> (TestHandler, Arc<FlakyEmbedder>) {
+    let embedder = FlakyEmbedder::new();
+    let handler = TestHandler::with_embedder(embedder.clone());
+    for index in 0..SHARED_CORPUS {
+        let word = if index % 2 == 0 { "alpha" } else { "beta" };
+        let filler = " filler".repeat(index % 5);
+        call_tool_json(
+            &handler,
+            1,
+            "memory_create",
+            json!({
+                "content": format!("pagination corpus {word} entry {index}{filler}"),
+                "workspace": WORKSPACE,
+            }),
+        );
+    }
+    (handler, embedder)
+}
+
+fn sharing_modes() -> [Value; 4] {
+    [
+        json!({"strategy": "hybrid"}),
+        json!({"strategy": "hybrid", "rerank_strategy": "multi_signal"}),
+        json!({"strategy": "hybrid", "rerank": false}),
+        json!({"strategy": "hybrid", "rerank": false, "policy_rerank": true}),
+    ]
+}
+
+/// Page `number` (from 0) of `query`. The first one relies on the defaults, as
+/// clients do, and must still belong with the explicit pages after it.
+fn numbered_page(handler: &TestHandler, mode: &Value, query: &str, number: usize) -> Vec<i64> {
+    let position = if number == 0 {
+        json!({})
+    } else {
+        json!({"limit": PAGE, "offset": number * PAGE})
+    };
+    ids(&search(
+        handler,
+        &[mode, &json!({"query": query}), &position],
+    ))
+}
+
+/// The whole ordering of `query`, computed without the cache.
+fn uncached_order(handler: &TestHandler, mode: &Value, query: &str) -> Vec<i64> {
+    let args = json!({"query": query, "limit": SHARED_CORPUS, "skip_cache": true});
+    let order = ids(&search(handler, &[mode, &args]));
+    assert_eq!(order.len(), SHARED_CORPUS, "{mode} {query}: coverage");
+    order
+}
+
+fn nth_page(order: &[i64], number: usize) -> &[i64] {
+    &order[number * PAGE..(number + 1) * PAGE]
+}
+
+#[test]
+fn a_query_that_started_its_own_listing_never_continues_with_another() {
+    let (handler, _) = similar_queries_handler();
+    for mode in sharing_modes() {
+        let order_a = uncached_order(&handler, &mode, QUERY_A);
+        let order_b = uncached_order(&handler, &mode, QUERY_B);
+        let page = |query, number| numbered_page(&handler, &mode, query, number);
+        // Otherwise mixing the listings would go unnoticed.
+        assert_ne!(nth_page(&order_a, 1), nth_page(&order_b, 1), "{mode}");
+
+        // Starting B at a partial offset cannot adopt A's ranking either.
+        let partial = json!({"query":QUERY_B,"limit":PAGE,"offset":1});
+        assert_eq!(page(QUERY_A, 0), nth_page(&order_a, 0));
+        assert_eq!(
+            ids(&search(&handler, &[&mode, &partial])),
+            order_b[1..1 + PAGE]
+        );
+        handler.ctx.search_cache.clear();
+
+        // A1, B2, A2.
+        assert_eq!(page(QUERY_A, 0), nth_page(&order_a, 0), "{mode}: A1");
+        assert_eq!(page(QUERY_B, 1), nth_page(&order_b, 1), "{mode}: B2");
+        assert_eq!(page(QUERY_A, 1), nth_page(&order_a, 1), "{mode}: A2");
+        // B started at page 2 with its own ordering, so page 1 matches it.
+        assert_eq!(page(QUERY_B, 0), nth_page(&order_b, 0), "{mode}: B1");
+        for number in 0..3 {
+            assert_eq!(page(QUERY_A, number), nth_page(&order_a, number), "{mode}");
+            assert_eq!(page(QUERY_B, number), nth_page(&order_b, number), "{mode}");
+        }
+    }
+}
+
+#[test]
+fn a_query_served_by_a_similar_one_keeps_following_its_listing() {
+    let (handler, embedder) = similar_queries_handler();
+    for mode in sharing_modes() {
+        let order_a = uncached_order(&handler, &mode, QUERY_A);
+        let order_b = uncached_order(&handler, &mode, QUERY_B);
+        let page = |query, number| numbered_page(&handler, &mode, query, number);
+        assert_ne!(nth_page(&order_a, 1), nth_page(&order_b, 1), "{mode}");
+
+        // A1, B1, B2: the semantic tier still answers B1, with A's ordering.
+        assert_eq!(page(QUERY_A, 0), nth_page(&order_a, 0), "{mode}: A1");
+        let before = handler.ctx.search_cache.stats();
+        assert_eq!(page(QUERY_B, 0), nth_page(&order_a, 0), "{mode}: B1");
+        let adopted = handler.ctx.search_cache.stats();
+        assert_eq!(adopted.semantic_hits, before.semantic_hits + 1, "{mode}");
+
+        // Another neighbor fills the cache with its own ordering in between.
+        page("pagination corpus entry", 1);
+
+        // B's pages together are one uncached ordering: no repeats, no gaps.
+        let calls = embedder.calls();
+        for number in 1..3 {
+            let expected = nth_page(&order_a, number);
+            assert_eq!(page(QUERY_B, number), expected, "{mode}: B{}", number + 1);
+        }
+        assert_eq!(page(QUERY_B, 0), nth_page(&order_a, 0), "{mode}: B1 again");
+        assert_eq!(embedder.calls(), calls, "{mode}: exact hits need no vector");
+
+        // `skip_cache` always gives B its own ordering.
+        assert_eq!(uncached_order(&handler, &mode, QUERY_B), order_b, "{mode}");
+    }
+}
+
+#[test]
+fn uncached_pages_without_rerank_match_the_equivalent_large_page() {
+    let (handler, created) = seeded_handler();
+    for strategy in ["keyword", "semantic", "hybrid"] {
+        // TF-IDF similarity can be negative: keep every memory eligible.
+        let args = json!({
+            "strategy": strategy, "rerank": false, "skip_cache": true, "min_score": -1.0,
+        });
+        // The largest page inside the window: always the full depth.
+        let whole = ids(&search(&handler, &[&args, &json!({"limit": 200})]));
+        assert_eq!(sorted(whole.clone()), created, "{strategy}: coverage");
+        for limit in [1, 7, PAGE] {
+            for offset in [0, limit, 5 * limit, ELIGIBLE - 1] {
+                let position = json!({"limit": limit, "offset": offset});
+                let page = ids(&search(&handler, &[&args, &position]));
+                let end = (offset + limit).min(ELIGIBLE);
+                assert_eq!(page, whole[offset..end], "{strategy}: {position}");
+            }
+        }
+    }
+}
+
 #[test]
 fn scope_search_limits_matching_ids_and_count() {
     let handler = TestHandler::new();

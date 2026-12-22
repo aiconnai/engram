@@ -1015,3 +1015,5 @@ Following PR `#291` merge into `main` (`e97b6551ebd58fccad023f622c707546bac9a462
 ## search-sdk-fixes
 
 Em 2026-12-21, sobre `e7c2a50f`, o owner solicitou revisão independente Sonnet 5.6 medium e CI antes de commit, push e PR. O [canvas](../canvas/2026-12-21-search-sdk-fixes.md) cobre ranking, paginação, cache, varredura vetorial, contratos dos SDKs e simulação de garden. O primeiro parecer estático aprovou a árvore `551392df` com observações. A revisão motivou registro no changelog, compatibilidade de limite nulo e eliminação de leituras de conteúdo e tags descartadas durante a ampliação de candidatos HNSW. Revalidar a árvore final antes de publicar. Sem merge ou release.
+
+Em 2026-12-22 o responsável pediu correções no PR #294 após a revisão comercial, com benchmarks e CI completa antes de commit e push na mesma branch. A revisão abrange também as advertências do SDK Python e os limites inválidos de scope_search. Sem merge ou release.

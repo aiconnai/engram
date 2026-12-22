@@ -254,6 +254,17 @@ impl SearchResultCache {
     /// Checks for a cached result with exact query hash match without
     /// requiring an embedding vector.
     pub fn get_exact(&self, query: &str, filters: &CacheFilterParams) -> Option<Vec<SearchResult>> {
+        self.get_exact_page(query, filters, 0, usize::MAX)
+    }
+
+    /// Read just the requested portion without cloning the rest of a listing.
+    pub(crate) fn get_exact_page(
+        &self,
+        query: &str,
+        filters: &CacheFilterParams,
+        offset: usize,
+        limit: usize,
+    ) -> Option<Vec<SearchResult>> {
         let query_hash = Self::hash_query(query);
         let cache_key = Self::cache_key(query_hash, filters);
 
@@ -262,7 +273,15 @@ impl SearchResultCache {
                 entry.record_hit();
                 self.stats.hits.fetch_add(1, Ordering::Relaxed);
                 self.stats.exact_hits.fetch_add(1, Ordering::Relaxed);
-                return Some(entry.results.clone());
+                return Some(
+                    entry
+                        .results
+                        .iter()
+                        .skip(offset)
+                        .take(limit)
+                        .cloned()
+                        .collect(),
+                );
             } else {
                 drop(entry);
                 self.entries.remove(&cache_key);

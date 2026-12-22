@@ -477,3 +477,5 @@ Após o merge da PR `#291` (`e97b6551`) em `main` e dry-runs verdes de `v0.24.1`
 ## Busca e SDKs (2026-12-21)
 
 O owner solicitou correções no ranking, paginação, cache, seleção vetorial e contratos MCP e SDK, incluindo a simulação de manutenção. O [canvas de busca](./canvas/2026-12-21-search-sdk-fixes.md) registra os limites de paginação e o custo da busca filtrada. Commit, push da branch e abertura de PR dependem de revisão independente Sonnet 5.6 medium e CI verde. Merge, tag e release ficam fora do escopo.
+
+A paginação até 200 resultados deve manter a ordem para a mesma consulta, filtros e limite enquanto a listagem estiver no cache. Somente a primeira página pode adotar a ordem de uma consulta semelhante. Validar também deslocamentos que não sejam múltiplos do limite.

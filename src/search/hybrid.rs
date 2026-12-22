@@ -6,8 +6,9 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 
+use super::with_read_snapshot;
 use chrono::Utc;
-use rusqlite::{params_from_iter, Connection, Transaction, TransactionBehavior};
+use rusqlite::{params_from_iter, Connection};
 
 use super::bm25::bm25_search_complete_with_options;
 use super::{select_search_strategy, SearchConfig};
@@ -222,6 +223,33 @@ fn initial_candidate_k(limit: usize) -> usize {
     limit.saturating_mul(3).clamp(16, HNSW_MAX_CANDIDATES)
 }
 
+/// Decide whether HNSW rounds can pay off, or the exact scan should run directly.
+///
+/// The first round already scores `initial_candidate_k` rows from SQLite. With
+/// fewer eligible rows than that, the exact scan scores no more vectors than
+/// that single round and is complete, so the graph would only add cost.
+///
+/// The answer picks a path, never a result: the exact scan is always correct,
+/// so the probe does not need to share the snapshot of the scoring phase.
+fn ann_is_worthwhile(
+    conn: &Connection,
+    live: usize,
+    wanted: usize,
+    query: QueryVector<'_>,
+    options: &SearchOptions,
+) -> Result<bool> {
+    let first_round = initial_candidate_k(wanted);
+    // Nothing to rank, or one round can examine the whole index: do not probe.
+    if wanted == 0 || live <= first_round {
+        return Ok(true);
+    }
+    // No round can return more than the ceiling, nor examine all of `live`.
+    if wanted > HNSW_MAX_CANDIDATES {
+        return Ok(false);
+    }
+    Ok(count_eligible(conn, query, options, first_round)? >= first_round)
+}
+
 /// Vector and optional model identity travel together through ANN and fallback.
 #[derive(Clone, Copy)]
 struct QueryVector<'a> {
@@ -248,63 +276,65 @@ fn semantic_only_search_with_hnsw(
                 scan_metric = hnsw.config().metric;
                 let live = hnsw.len();
                 let wanted = limit_as_count(limit);
-                let mut candidate_k = initial_candidate_k(wanted);
-                let mut previous_eligible: Option<usize> = None;
-                // Post-filtering (workspace, tags, expiry, min_score...) can
-                // discard most candidates: widen the fetch (bounded) until
-                // `limit` eligible results exist or no wider fetch can help.
-                loop {
-                    let candidates = hnsw.search(
-                        query_embedding.values,
-                        candidate_k,
-                        Some(config.hnsw_ef_search),
-                    );
-                    if candidates.is_empty() {
-                        break;
+                if ann_is_worthwhile(conn, live, wanted, query_embedding, options)? {
+                    let mut candidate_k = initial_candidate_k(wanted);
+                    let mut previous_eligible: Option<usize> = None;
+                    // Post-filtering (workspace, tags, expiry, min_score...) can
+                    // discard most candidates: widen the fetch (bounded) until
+                    // `limit` eligible results exist or no wider fetch can help.
+                    loop {
+                        let candidates = hnsw.search(
+                            query_embedding.values,
+                            candidate_k,
+                            Some(config.hnsw_ef_search),
+                        );
+                        if candidates.is_empty() {
+                            break;
+                        }
+                        // The graph can return fewer than asked while live vectors
+                        // remain (unreachable nodes), so count what was examined.
+                        let examined_all = candidates.len() >= live;
+                        let last_round = examined_all
+                            || candidates.len() < candidate_k
+                            || candidate_k >= HNSW_MAX_CANDIDATES;
+                        // Keep scoring and final hydration on the same snapshot. A
+                        // partial ANN round only needs a count to decide whether to
+                        // widen or fall back, never its discarded content or tags.
+                        let (eligible, hits) = with_read_snapshot(conn, || {
+                            let ranked = select_current_vectors(
+                                conn,
+                                Some(candidates),
+                                (query_embedding, hnsw.config().metric),
+                                limit,
+                                min_score,
+                                options,
+                                config,
+                            )?;
+                            let count = ranked.len();
+                            let hits = if count >= wanted || (examined_all && count > 0) {
+                                Some(hydrate_ranked(conn, ranked)?)
+                            } else {
+                                None
+                            };
+                            Ok((count, hits))
+                        })?;
+                        if let Some(hits) = hits {
+                            return Ok(hits);
+                        }
+                        // Two consecutive rounds with zero eligible results mean the
+                        // filters reject (almost) everything: stop instead of paying
+                        // the remaining IN(...) scoring rounds under the storage
+                        // lock. Nothing is lost: an empty result falls back to the
+                        // exact SQLite scan below.
+                        let stagnated = eligible == 0 && previous_eligible == Some(0);
+                        previous_eligible = Some(eligible);
+                        if last_round || stagnated {
+                            break;
+                        }
+                        candidate_k = candidate_k
+                            .saturating_mul(HNSW_WIDEN_FACTOR)
+                            .min(HNSW_MAX_CANDIDATES);
                     }
-                    // The graph can return fewer than asked while live vectors
-                    // remain (unreachable nodes), so count what was examined.
-                    let examined_all = candidates.len() >= live;
-                    let last_round = examined_all
-                        || candidates.len() < candidate_k
-                        || candidate_k >= HNSW_MAX_CANDIDATES;
-                    // Keep scoring and final hydration on the same snapshot. A
-                    // partial ANN round only needs a count to decide whether to
-                    // widen or fall back, never its discarded content or tags.
-                    let (eligible, hits) = with_read_snapshot(conn, || {
-                        let ranked = select_current_vectors(
-                            conn,
-                            Some(candidates),
-                            (query_embedding, hnsw.config().metric),
-                            limit,
-                            min_score,
-                            options,
-                            config,
-                        )?;
-                        let count = ranked.len();
-                        let hits = if count >= wanted || (examined_all && count > 0) {
-                            Some(hydrate_ranked(conn, ranked)?)
-                        } else {
-                            None
-                        };
-                        Ok((count, hits))
-                    })?;
-                    if let Some(hits) = hits {
-                        return Ok(hits);
-                    }
-                    // Two consecutive rounds with zero eligible results mean the
-                    // filters reject (almost) everything: stop instead of paying
-                    // the remaining IN(...) scoring rounds under the storage
-                    // lock. Nothing is lost: an empty result falls back to the
-                    // exact SQLite scan below.
-                    let stagnated = eligible == 0 && previous_eligible == Some(0);
-                    previous_eligible = Some(eligible);
-                    if last_round || stagnated {
-                        break;
-                    }
-                    candidate_k = candidate_k
-                        .saturating_mul(HNSW_WIDEN_FACTOR)
-                        .min(HNSW_MAX_CANDIDATES);
                 }
             }
         }
@@ -398,19 +428,6 @@ fn select_current_vectors(
     rank_current_vectors(conn, &scan, (query, metric), limit, min_score, config)
 }
 
-/// Run several reads against one SQLite snapshot. An open transaction already
-/// provides it and stays under the caller's control. DEFERRED never takes the
-/// write lock, so searches do not contend with writers.
-fn with_read_snapshot<T>(conn: &Connection, read: impl FnOnce() -> Result<T>) -> Result<T> {
-    if !conn.is_autocommit() {
-        return read();
-    }
-    let snapshot = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
-    let output = read()?;
-    snapshot.commit()?;
-    Ok(output)
-}
-
 /// A vector scan with every search filter applied, ready to run.
 struct VectorScan {
     sql: String,
@@ -423,6 +440,11 @@ impl VectorScan {
     }
 }
 
+/// The embedding of `m` that is valid for the query model (?1) and dimension (?2).
+const CURRENT_VECTOR_SOURCE: &str = "FROM embeddings e WHERE e.memory_id=m.id
+                 AND (?1 IS NULL OR e.model = ?1)
+                 AND e.dimensions = ?2 AND length(e.embedding)=4*e.dimensions";
+
 /// Build the scan that selects `columns` plus `current_vector`.
 ///
 /// The row order breaks score ties. It does not depend on `columns`: no index
@@ -434,12 +456,47 @@ fn build_vector_scan(
     query: QueryVector<'_>,
     options: &SearchOptions,
 ) -> Result<VectorScan> {
+    let select = format!(
+        "{columns},
+                (SELECT e.embedding {CURRENT_VECTOR_SOURCE}) AS current_vector"
+    );
+    build_filtered_select(&select, candidate_ids, query, options)
+}
+
+/// Count the memories the exact scan would score, stopping at `cap`.
+///
+/// Rows without a valid vector for this model and dimension do not count: they
+/// can never be results, and after a model change they would hide a selective
+/// search. EXISTS checks that without returning or decoding any vector.
+fn count_eligible(
+    conn: &Connection,
+    query: QueryVector<'_>,
+    options: &SearchOptions,
+    cap: usize,
+) -> Result<usize> {
+    let VectorScan { sql, mut params } = build_filtered_select("1", None, query, options)?;
+    let sql = format!(
+        "SELECT COUNT(*) FROM ({sql} AND EXISTS (SELECT 1 {CURRENT_VECTOR_SOURCE}) LIMIT ?)"
+    );
+    params.push(Box::new(i64::try_from(cap).unwrap_or(i64::MAX)));
+    let probe = VectorScan { sql, params };
+    let bound = probe.param_refs();
+    let count: i64 = conn.query_row(&probe.sql, bound.as_slice(), |row| row.get(0))?;
+    Ok(limit_as_count(count))
+}
+
+/// Select `select` from the memories that pass every search filter. The one
+/// source of eligibility for scan and probe. It binds ?1 (model) and ?2
+/// (dimension) for [`CURRENT_VECTOR_SOURCE`], which the caller must include.
+fn build_filtered_select(
+    select: &str,
+    candidate_ids: Option<&[MemoryId]>,
+    query: QueryVector<'_>,
+    options: &SearchOptions,
+) -> Result<VectorScan> {
     let now = Utc::now().to_rfc3339();
     let mut sql = format!(
-        "SELECT {columns},
-                (SELECT e.embedding FROM embeddings e WHERE e.memory_id=m.id
-                 AND (?1 IS NULL OR e.model = ?1)
-                 AND e.dimensions = ?2 AND length(e.embedding)=4*e.dimensions) AS current_vector
+        "SELECT {select}
          FROM memories m
          WHERE m.valid_to IS NULL AND m.has_embedding = 1
            AND (m.expires_at IS NULL OR m.expires_at > ?3)"
@@ -736,7 +793,7 @@ fn rrf_hybrid_search_with_hnsw(
         conn,
         query,
         fusion_limit,
-        options.explain,
+        false, // Generate explanations only for the fused finalists.
         options.scope.as_ref(),
         options.filter.as_ref(),
         options.include_transcripts,
@@ -781,113 +838,59 @@ fn rrf_hybrid_search_with_hnsw(
         hnsw_index,
     )?;
 
-    // Build rank maps
-    let mut keyword_ranks: HashMap<MemoryId, usize> = HashMap::new();
-    let mut keyword_scores: HashMap<MemoryId, f32> = HashMap::new();
-    for (rank, result) in keyword_results.iter().enumerate() {
-        keyword_ranks.insert(result.memory.id, rank + 1);
-        keyword_scores.insert(result.memory.id, result.score);
-    }
-
-    let mut semantic_ranks: HashMap<MemoryId, usize> = HashMap::new();
-    let mut semantic_scores: HashMap<MemoryId, f32> = HashMap::new();
-    for (rank, result) in semantic_results.iter().enumerate() {
-        semantic_ranks.insert(result.memory.id, rank + 1);
-        semantic_scores.insert(result.memory.id, result.score);
-    }
-
-    // Collect all unique memory IDs
-    let mut all_ids: Vec<MemoryId> = keyword_ranks
-        .keys()
-        .chain(semantic_ranks.keys())
-        .cloned()
+    // Keep ownership of each hit in its rank map. Avoid searching both
+    // candidate lists and cloning a full memory for each fused result.
+    let mut keywords: HashMap<_, _> = keyword_results
+        .into_iter()
+        .enumerate()
+        .map(|(i, hit)| (hit.memory.id, (i + 1, hit)))
         .collect();
-    all_ids.sort();
-    all_ids.dedup();
+    let mut vectors: HashMap<_, _> = semantic_results
+        .into_iter()
+        .enumerate()
+        .map(|(i, hit)| (hit.memory.id, (i + 1, hit)))
+        .collect();
+    let mut ids: Vec<_> = keywords.keys().chain(vectors.keys()).copied().collect();
+    ids.sort_unstable();
+    ids.dedup();
 
-    // Calculate RRF scores
-    let k = config.rrf_k;
-    let mut rrf_scores: Vec<(MemoryId, f32, Option<f32>, Option<f32>)> = Vec::new();
-
-    for id in all_ids {
-        let keyword_contribution = keyword_ranks
-            .get(&id)
-            .map(|&rank| config.keyword_weight / (k + rank as f32))
-            .unwrap_or(0.0);
-
-        let semantic_contribution = semantic_ranks
-            .get(&id)
-            .map(|&rank| config.semantic_weight / (k + rank as f32))
-            .unwrap_or(0.0);
-
-        let rrf_score = keyword_contribution + semantic_contribution;
-
-        if rrf_score >= min_score * 0.01 {
-            // Adjusted threshold for RRF
-            rrf_scores.push((
-                id,
-                rrf_score,
-                keyword_scores.get(&id).copied(),
-                semantic_scores.get(&id).copied(),
-            ));
+    let mut results = Vec::with_capacity(ids.len());
+    for id in ids {
+        let keyword = keywords.remove(&id);
+        let vector = vectors.remove(&id);
+        let contribution = |rank: usize, weight: f32| weight / (config.rrf_k + rank as f32);
+        let score = keyword
+            .as_ref()
+            .map_or(0.0, |(rank, _)| contribution(*rank, config.keyword_weight))
+            + vector
+                .as_ref()
+                .map_or(0.0, |(rank, _)| contribution(*rank, config.semantic_weight));
+        if score.is_nan() || min_score.is_nan() || score < min_score * 0.01 {
+            continue;
         }
+        let keyword_score = keyword.as_ref().map(|(_, hit)| hit.score);
+        let semantic_score = vector.as_ref().map(|(_, hit)| hit.score);
+        let memory = match (keyword, vector) {
+            (Some((_, hit)), _) => hit.memory,
+            (None, Some((_, hit))) => hit.memory,
+            (None, None) => continue,
+        };
+        results.push(SearchResult {
+            memory,
+            score,
+            match_info: MatchInfo {
+                strategy: SearchStrategy::Hybrid,
+                matched_terms: vec![],
+                highlights: vec![],
+                semantic_score,
+                keyword_score,
+            },
+        });
     }
-
-    // Sort by RRF score descending
-    rrf_scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-    // Build final results with project context boost
-    let mut results: Vec<SearchResult> = Vec::new();
-
-    for (id, rrf_score, keyword_score, semantic_score) in rrf_scores.into_iter() {
-        // Find memory from either result set
-        let memory = keyword_results
-            .iter()
-            .find(|r| r.memory.id == id)
-            .map(|r| r.memory.clone())
-            .or_else(|| {
-                semantic_results
-                    .iter()
-                    .find(|r| r.memory.id == id)
-                    .map(|r| r.memory.clone())
-            });
-
-        if let Some(memory) = memory {
-            // Apply project context boost to final RRF score
-            let boosted_score = apply_project_context_boost(&memory, rrf_score, config);
-
-            let matched_terms = if options.explain {
-                keyword_results
-                    .iter()
-                    .find(|r| r.memory.id == id)
-                    .map(|r| r.matched_terms.clone())
-                    .unwrap_or_default()
-            } else {
-                vec![]
-            };
-
-            let highlights = if options.explain {
-                keyword_results
-                    .iter()
-                    .find(|r| r.memory.id == id)
-                    .map(|r| r.highlights.clone())
-                    .unwrap_or_default()
-            } else {
-                vec![]
-            };
-
-            results.push(SearchResult {
-                memory,
-                score: boosted_score,
-                match_info: MatchInfo {
-                    strategy: SearchStrategy::Hybrid,
-                    matched_terms,
-                    highlights,
-                    semantic_score,
-                    keyword_score,
-                },
-            });
-        }
+    // Preserve the original tie-break order: raw RRF, then ascending ID.
+    results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(Ordering::Equal));
+    for hit in &mut results {
+        hit.score = apply_project_context_boost(&hit.memory, hit.score, config);
     }
 
     // Re-sort after applying project context boost and truncate to requested limit
@@ -898,6 +901,16 @@ fn rrf_hybrid_search_with_hnsw(
     });
     results.truncate(limit as usize);
 
+    if options.explain {
+        for hit in &mut results {
+            if hit.match_info.keyword_score.is_some() {
+                hit.match_info.matched_terms =
+                    super::bm25::extract_matched_terms(query, &hit.memory.content);
+                hit.match_info.highlights =
+                    super::bm25::generate_highlights(query, &hit.memory.content);
+            }
+        }
+    }
     Ok(results)
 }
 
@@ -1877,6 +1890,342 @@ mod tests {
             });
             assert_eq!(ids_of(&hits), mine);
             assert_eq!(exact_scans(&statements), 0);
+        }
+
+        /// Every ANN round with candidates scores them in one such statement.
+        fn ann_rounds(statements: &[String]) -> usize {
+            statements
+                .iter()
+                .filter(|sql| sql.contains("current_vector") && sql.contains("m.id IN (?"))
+                .count()
+        }
+
+        fn eligibility_probes(statements: &[String]) -> usize {
+            statements
+                .iter()
+                .filter(|sql| sql.contains("SELECT COUNT(*)") && sql.contains("embeddings e"))
+                .count()
+        }
+
+        fn hnsw_config() -> SearchConfig {
+            SearchConfig {
+                hnsw_enabled: true,
+                ..Default::default()
+            }
+        }
+
+        fn in_workspace(name: &str) -> SearchOptions {
+            SearchOptions {
+                workspace: Some(name.to_string()),
+                ..Default::default()
+            }
+        }
+
+        /// A sparse graph keeps large corpora fast; points on an arc need no more.
+        fn sparse_index(metric: VectorMetric) -> HnswIndex<i64> {
+            HnswIndex::new(HnswConfig {
+                m: 8,
+                m_max0: 16,
+                ef_construction: 16,
+                ..HnswConfig::new(2, metric)
+            })
+        }
+
+        /// Embed one memory per slot along an arc, nearest to [1, 0] first.
+        fn seed_arc(
+            storage: &Storage,
+            index: &mut HnswIndex<i64>,
+            total: usize,
+            workspace_of: impl Fn(usize) -> &'static str,
+        ) -> Vec<MemoryId> {
+            storage
+                .with_transaction(|conn| {
+                    Ok((0..total)
+                        .map(|slot| {
+                            let vector = unit_vector(3.0 * slot as f32 / total as f32);
+                            let id = insert_embedded(conn, workspace_of(slot), &vector);
+                            index.insert(id, &vector);
+                            id
+                        })
+                        .collect())
+                })
+                .unwrap()
+        }
+
+        #[test]
+        fn selective_workspace_goes_straight_to_the_exact_scan_and_broad_search_keeps_ann() {
+            // 5000 vectors: 300 in "small", 450 in "medium" (just above the
+            // fused window of 400), the rest in "large".
+            let storage = Storage::open_in_memory().unwrap();
+            let mut index = sparse_index(VectorMetric::Euclidean);
+            seed_arc(&storage, &mut index, 5000, |slot| match slot % 100 {
+                0..=5 => "small",
+                10..=18 => "medium",
+                _ => "large",
+            });
+            let query = [1.0, 0.0];
+            let config = hnsw_config();
+            let semantic = |options: &SearchOptions, depth: i64| {
+                traced(&storage, |conn| {
+                    semantic_only_search_with_hnsw(
+                        conn,
+                        anonymous(&query),
+                        depth,
+                        0.0,
+                        options,
+                        &config,
+                        Some(&index),
+                    )
+                    .unwrap()
+                })
+            };
+            let exact = |options: &SearchOptions, metric, depth: i64| {
+                score_current_vectors(
+                    &storage.connection(),
+                    None,
+                    (anonymous(&query), metric),
+                    depth,
+                    0.0,
+                    options,
+                    &config,
+                )
+                .unwrap()
+            };
+
+            for (workspace, eligible) in [("small", 300_usize), ("medium", 450)] {
+                let options = in_workspace(workspace);
+                // 200 is the semantic window, 400 the doubled hybrid one.
+                for depth in [200_i64, 400] {
+                    let (hits, statements) = semantic(&options, depth);
+                    assert_eq!(hits.len(), eligible.min(depth as usize), "{workspace}");
+                    assert_eq!(ann_rounds(&statements), 0, "{workspace}, {depth}");
+                    assert_eq!(eligibility_probes(&statements), 1, "{workspace}, {depth}");
+                    assert_eq!(exact_scans(&statements), 1, "{workspace}, {depth}");
+                    // The direct path keeps the scale of the index.
+                    let euclidean = exact(&options, VectorMetric::Euclidean, depth);
+                    assert_eq!(as_json(&hits), as_json(&euclidean), "{workspace}, {depth}");
+                    let cosine = exact(&options, VectorMetric::Cosine, depth);
+                    assert_ne!(as_json(&hits), as_json(&cosine), "{workspace}, {depth}");
+                }
+
+                let hybrid_options = SearchOptions {
+                    limit: Some(200),
+                    min_score: Some(0.0),
+                    strategy: Some(SearchStrategy::Hybrid),
+                    ..in_workspace(workspace)
+                };
+                let (hits, statements) = traced(&storage, |conn| {
+                    hybrid_search_with_hnsw(
+                        conn,
+                        "bulk memory",
+                        Some(&query),
+                        &hybrid_options,
+                        &config,
+                        Some(&index),
+                    )
+                    .unwrap()
+                });
+                assert_eq!(hits.len(), 200, "{workspace}");
+                assert!(hits.iter().all(|hit| hit.memory.workspace == workspace));
+                assert_eq!(ann_rounds(&statements), 0, "{workspace}");
+                assert_eq!(exact_scans(&statements), 1, "{workspace}");
+            }
+
+            // Unfiltered and barely selective searches still finish in the graph.
+            for options in [SearchOptions::default(), in_workspace("large")] {
+                let (hits, statements) = semantic(&options, 400);
+                assert_eq!(hits.len(), 400);
+                assert_eq!(ann_rounds(&statements), 1);
+                assert_eq!(exact_scans(&statements), 0);
+            }
+        }
+
+        #[test]
+        fn eligibility_probe_counts_what_the_exact_scan_scores_for_every_filter() {
+            let storage = Storage::open_in_memory().unwrap();
+            storage
+                .with_transaction(|conn| {
+                    seed_corpus(conn);
+                    // Never eligible, whatever the filters.
+                    conn.execute(
+                        "UPDATE memories SET expires_at = ?1 WHERE id % 13 = 0",
+                        [TIMESTAMP],
+                    )?;
+                    conn.execute(
+                        "UPDATE memories SET valid_to = ?1 WHERE id % 17 = 0",
+                        [TIMESTAMP],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let conn = storage.connection();
+            let values = [1.0, 0.1, 0.0];
+            for (name, options) in filter_cases() {
+                for model in [None, Some("default"), Some("absent")] {
+                    let query = QueryVector {
+                        values: &values,
+                        model,
+                    };
+                    let scored = score_current_vectors(
+                        &conn,
+                        None,
+                        (query, VectorMetric::Cosine),
+                        1000,
+                        f32::NEG_INFINITY,
+                        &options,
+                        &SearchConfig::default(),
+                    )
+                    .unwrap()
+                    .len();
+                    assert_eq!(scored == 0, model == Some("absent"), "{name}, {model:?}");
+                    for cap in [1, 3, 1000] {
+                        let counted = count_eligible(&conn, query, &options, cap).unwrap();
+                        assert_eq!(counted, scored.min(cap), "{name}, {model:?}, cap {cap}");
+                    }
+                }
+                // Vectors of another dimension are not eligible either.
+                let other_dimension = anonymous(&[1.0, 0.0]);
+                let counted = count_eligible(&conn, other_dimension, &options, 1000).unwrap();
+                assert_eq!(counted, 0, "{name}");
+            }
+        }
+
+        #[test]
+        fn eligibility_is_probed_only_when_the_answer_can_change_the_path() {
+            let storage = Storage::open_in_memory().unwrap();
+            let decide = |live, wanted| {
+                traced(&storage, |conn| {
+                    ann_is_worthwhile(
+                        conn,
+                        live,
+                        wanted,
+                        anonymous(&[1.0, 0.0]),
+                        &SearchOptions::default(),
+                    )
+                    .unwrap()
+                })
+            };
+            for (live, wanted, expected) in [
+                (5000, 0, true),
+                (30, 10, true),
+                (HNSW_MAX_CANDIDATES, usize::MAX, true),
+                (HNSW_MAX_CANDIDATES + 1, HNSW_MAX_CANDIDATES + 1, false),
+            ] {
+                let (worthwhile, statements) = decide(live, wanted);
+                assert_eq!(worthwhile, expected, "live {live}, wanted {wanted}");
+                assert!(statements.is_empty(), "live {live}, wanted {wanted}");
+            }
+            // One vector more than the first round examines: now it matters.
+            let (worthwhile, statements) = decide(31, 10);
+            assert!(!worthwhile, "the database holds no eligible memory");
+            assert_eq!(eligibility_probes(&statements), 1);
+        }
+
+        #[test]
+        fn ann_widens_when_enough_eligible_memories_sit_behind_foreign_ones() {
+            let storage = Storage::open_in_memory().unwrap();
+            let mut index = HnswIndex::new(HnswConfig::new(2, VectorMetric::Cosine));
+            let ids = seed_arc(&storage, &mut index, 50, |slot| match slot {
+                0..=29 => "other",
+                _ => "mine",
+            });
+            let (hits, statements) = traced(&storage, |conn| {
+                semantic_only_search_with_hnsw(
+                    conn,
+                    anonymous(&[1.0, 0.0]),
+                    2,
+                    -1.0,
+                    &in_workspace("mine"),
+                    &hnsw_config(),
+                    Some(&index),
+                )
+                .unwrap()
+            });
+            assert_eq!(ids_of(&hits), ids[30..32]);
+            assert_eq!(ann_rounds(&statements), 2);
+            assert_eq!(exact_scans(&statements), 0);
+        }
+
+        #[test]
+        fn ann_stopped_at_the_ceiling_still_falls_back_on_the_index_metric() {
+            // Enough eligible memories to try the graph, but all except one sit
+            // behind more foreign neighbours than the ceiling.
+            let foreign = HNSW_MAX_CANDIDATES + 8;
+            let is_mine = |slot: usize| slot == 0 || slot > foreign;
+            let storage = Storage::open_in_memory().unwrap();
+            let mut index = sparse_index(VectorMetric::Euclidean);
+            let ids = seed_arc(&storage, &mut index, foreign + 21, |slot| {
+                let owners = ["other", "mine"];
+                owners[usize::from(is_mine(slot))]
+            });
+            let mine: Vec<MemoryId> = ids
+                .iter()
+                .enumerate()
+                .filter(|(slot, _)| is_mine(*slot))
+                .map(|(_, &id)| id)
+                .collect();
+            let query = [1.0, 0.0];
+            let options = in_workspace("mine");
+            let config = hnsw_config();
+            let exact = score_current_vectors(
+                &storage.connection(),
+                None,
+                (anonymous(&query), VectorMetric::Euclidean),
+                5,
+                0.0,
+                &options,
+                &config,
+            )
+            .unwrap();
+            let (hits, statements) = traced(&storage, |conn| {
+                semantic_only_search_with_hnsw(
+                    conn,
+                    anonymous(&query),
+                    5,
+                    0.0,
+                    &options,
+                    &config,
+                    Some(&index),
+                )
+                .unwrap()
+            });
+            assert_eq!(ids_of(&hits), mine[..5]);
+            assert_eq!(as_json(&hits), as_json(&exact));
+            assert!(ann_rounds(&statements) > 1, "the graph must be tried first");
+            assert_eq!(exact_scans(&statements), 1);
+            assert_eq!(count_containing(&statements, "m.content"), 1);
+        }
+
+        #[test]
+        fn min_score_rejecting_every_candidate_still_falls_back_to_the_exact_scan() {
+            // The probe ignores `min_score`, so the graph is tried. It lags the
+            // database: the only memory above the threshold is not indexed yet.
+            let storage = Storage::open_in_memory().unwrap();
+            let mut index = HnswIndex::new(HnswConfig::new(2, VectorMetric::Cosine));
+            let unindexed = storage
+                .with_transaction(|conn| {
+                    for slot in 0..40_usize {
+                        let vector = unit_vector(1.2 + slot as f32 * 0.005);
+                        index.insert(insert_embedded(conn, "default", &vector), &vector);
+                    }
+                    Ok(insert_embedded(conn, "default", &[1.0, 0.0]))
+                })
+                .unwrap();
+            let (hits, statements) = traced(&storage, |conn| {
+                semantic_only_search_with_hnsw(
+                    conn,
+                    anonymous(&[1.0, 0.0]),
+                    10,
+                    0.9,
+                    &SearchOptions::default(),
+                    &hnsw_config(),
+                    Some(&index),
+                )
+                .unwrap()
+            });
+            assert_eq!(ids_of(&hits), [unindexed]);
+            assert_eq!(ann_rounds(&statements), 2);
+            assert_eq!(exact_scans(&statements), 1);
         }
 
         #[test]

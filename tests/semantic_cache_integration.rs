@@ -450,6 +450,94 @@ fn search_cache_is_not_a_side_channel_between_principals() {
     assert!(!own.to_string().contains("roadmap"), "{own}");
 }
 
+fn hit_ids(response: &Value) -> Vec<i64> {
+    response
+        .as_array()
+        .unwrap_or_else(|| panic!("results array expected: {response}"))
+        .iter()
+        .map(|hit| hit["memory"]["id"].as_i64().expect("memory id"))
+        .collect()
+}
+
+#[test]
+fn a_write_also_evicts_the_listing_adopted_from_a_similar_query() {
+    let mut ctx = test_ctx();
+    ctx.embedder = Arc::new(CountingEmbedder {
+        dimensions: ctx.embedder.dimensions(),
+        calls: 0.into(),
+    });
+    let created: Vec<i64> = (0..6)
+        .map(|i| create_sample_memory(&ctx, &format!("adopted listing entry {i}"), "adopted"))
+        .collect();
+    let search = |query: &str, offset: i64| {
+        let params = json!({
+            "query": query, "strategy": "hybrid", "workspace": "default",
+            "limit": 2, "offset": offset,
+        });
+        search::memory_search(&ctx, params)
+    };
+
+    let first = search("adopted listing", 0);
+    let semantic_hits = ctx.search_cache.stats().semantic_hits;
+    assert_eq!(search("entry listing", 0), first, "adopted page");
+    assert_eq!(ctx.search_cache.stats().semantic_hits, semantic_hits + 1);
+    assert_eq!(ctx.search_cache.stats().entries, 2);
+
+    // Each cached listing holds the whole window, so the write is noticed even
+    // when the changed memory was not on the page that was served.
+    let shown = hit_ids(&first);
+    let hidden = created.iter().find(|id| !shown.contains(id)).unwrap();
+    let updated = memory_crud::memory_update(
+        &ctx,
+        json!({"id": hidden, "content": "rewritten without those words"}),
+    );
+    assert_eq!(updated["id"], *hidden, "{updated}");
+    assert_eq!(ctx.search_cache.stats().entries, 0);
+}
+
+#[test]
+fn shallow_pages_without_rerank_match_the_full_window_and_keep_the_project_boost() {
+    let ctx = test_ctx();
+    for i in 0..30 {
+        create_sample_memory(&ctx, &format!("boostprobe {i}"), "plain");
+    }
+    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+    // The longest content has the lowest BM25 rank: only the boost lifts it.
+    let boosted = memory_crud::memory_create(
+        &ctx,
+        json!({
+            "content": format!("boostprobe{}", " filler".repeat(60)),
+            "tags": ["project-context"],
+            "metadata": {"project_path": cwd.to_string_lossy()},
+            "workspace": "default",
+        }),
+    );
+    let page = |strategy: &str, limit: usize, offset: usize| {
+        // HNSW is off here, so uncached semantic pages use the exact scan.
+        // TF-IDF similarity can be negative: keep every memory eligible.
+        let params = json!({
+            "query": "boostprobe", "strategy": strategy, "rerank": false,
+            "workspace": "default", "min_score": -1.0, "skip_cache": true,
+            "limit": limit, "offset": offset,
+        });
+        hit_ids(&search::memory_search(&ctx, params))
+    };
+
+    let boosted_id = boosted["id"].as_i64().expect("boosted id");
+    assert_eq!(page("keyword", 1, 0), [boosted_id]);
+    for strategy in ["keyword", "semantic"] {
+        let whole = page(strategy, 200, 0);
+        assert_eq!(whole.len(), 31, "{strategy}");
+        for offset in 0..whole.len() {
+            assert_eq!(
+                page(strategy, 1, offset),
+                whole[offset..=offset],
+                "{strategy}: offset {offset}"
+            );
+        }
+    }
+}
+
 struct CountingEmbedder {
     dimensions: usize,
     calls: std::sync::atomic::AtomicUsize,
@@ -521,7 +609,7 @@ fn search_cache_hit_wire_compatibility() {
         // semantic cache tier.
         let mut params = json!({
             "query": "cachecompat", "global": global, "strategy": "hybrid",
-            "rerank": global, "policy_rerank": true, "tags": ["roadmap"], "offset": 1, "limit": 2,
+            "rerank": global, "policy_rerank": true, "tags": ["roadmap"], "offset": 0, "limit": 2,
         });
         if !global {
             params["workspace"] = json!("tenant-a");
@@ -565,7 +653,7 @@ fn search_cache_hit_wire_compatibility() {
         let hits = ctx.search_cache.stats();
         assert_eq!(hits.exact_hits, before.exact_hits + 1);
         assert_eq!(hits.semantic_hits, before.semantic_hits + 1);
-        assert_eq!(hits.entries, before.entries + 1);
+        assert_eq!(hits.entries, before.entries + 2);
 
         let mut bypass = params.clone();
         bypass["skip_cache"] = json!(true);
@@ -594,8 +682,14 @@ fn search_cache_hit_wire_compatibility() {
 
         let mut other_tag = params;
         other_tag["tags"] = json!(["private"]);
-        assert_eq!(search::memory_search(&ctx, other_tag), json!([]));
-        assert_eq!(embedder.calls(), calls + 7);
-        assert_eq!(ctx.search_cache.stats().hits, hits.hits);
+        let private = search::memory_search(&ctx, other_tag);
+        assert_eq!(private.as_array().unwrap().len(), 1);
+        assert_eq!(private[0]["memory"]["tags"], json!(["private"]));
+        assert_eq!(
+            private[0]["memory"]["content"],
+            "cachecompat personal notes for tomorrow"
+        );
+        assert_eq!(embedder.calls(), calls + 6);
+        assert_eq!(ctx.search_cache.stats().hits, hits.hits + 1);
     }
 }

@@ -31,6 +31,17 @@ fn memory_policy_record_round_trips_and_clamps_scores() {
             assert_eq!(fetched.salience_score, 0.0);
             assert_eq!(fetched.retention_score, 1.0);
             assert_eq!(fetched.retrieval_priority, 0.75);
+
+            assert!(get_policy_records(conn, &[])?.is_empty());
+            let mut ids = vec![-1; 400];
+            ids.extend([memory.id, memory.id]);
+            let records = get_policy_records(conn, &ids)?;
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                records[&memory.id].retrieval_priority,
+                fetched.retrieval_priority
+            );
+            assert_eq!(records[&memory.id].policy_reason, fetched.policy_reason);
             Ok(())
         })
         .unwrap();

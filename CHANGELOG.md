@@ -15,13 +15,18 @@ package registries, and dated external sources.
 ### Changed
 
 - Search normalizes original scores within the reranking window and rewards entity links only when a name or alias matches the query. Recalibrate absolute score thresholds. The retrieval filter `min_score` runs before reranking, so the returned score can be lower.
-- Heuristic and multi-signal reranking reorder at most the first 100 hits and preserve the tail. Pages ending within the first 200 results share a candidate window. Deeper pages can shift as the window expands.
+- Heuristic and multi-signal reranking reorder at most the first 100 hits and preserve the tail. Pages ending within the first 200 results share a candidate window. Deeper pages can shift as the window expands. For hybrid and semantic searches with the same filters and page size, only offset zero can adopt a similar query’s cached ordering. Later pages use the exact query while that listing remains cached.
 - Python and TypeScript expose additional search options. Legacy federation helpers operate locally. Scope search honors explicit non-negative limits, rejects invalid limits and treats null or omission as unbounded.
+- The six Python `federation_*` methods (`federation_add_peer`, `federation_remove_peer`, `federation_list_peers`, `federation_search`, `federation_share`, `federation_sync_status`) emit `DeprecationWarning` on each call. Code or tests run with `-W error` now fail there. Each message names the local MCP tool behind the method. The Python SDK has no public replacement methods, so filter the warning if you still need the call.
+- On a cache miss, `memory_search` retrieves a window of at least 200 candidates even for small pages, and hybrid fusion requests twice that window from each of keyword and vector search. Tags and policies load in batches. Selective filters can route directly to exact vector search. Latency depends on filter selectivity and corpus size.
+- Entity matching preserves names such as C++, C# and .NET and recognizes unspaced CJK text. Result sets with one or two hits use the same normalized score scale as larger sets and keep their order.
+- Entity matching during reranking distinguishes `C++`, `C#` and `.NET` from the ordinary words `C` and `net`.
+- Keyword search loads tags for its hits in batches instead of one query per hit.
 
 ### Fixed
 
 - Failed query embeddings fall back to uncached keyword results. With `explain`, the response includes the degradation reason.
-- Vector search loads content and tags for finalists in one snapshot and checks incomplete filtered HNSW results against exact search when candidates remain unexamined. Selective filters can make this slower than exact search alone. In a synthetic debug run with five eligible hits among 4,109 two-dimensional vectors, median vector search time was 31.0 ms with HNSW plus fallback versus 0.13 ms for exact search alone. See the [test conditions](docs/harness/canvas/2026-12-21-search-sdk-fixes.md#selective-hnsw-fallback).
+- Vector search loads content and tags for finalists in one snapshot and checks incomplete filtered HNSW results against exact search when candidates remain unexamined. With HNSW enabled, filters that leave few eligible memories go directly to exact search instead of through discarded HNSW rounds. Other filtered searches that fall back can still be slower than exact search alone. Before direct routing, a synthetic debug run with five eligible hits among 4,109 two-dimensional vectors had a median vector search time of 31.0 ms with HNSW plus fallback versus 0.13 ms for exact search alone. See the [test conditions](docs/harness/canvas/2026-12-21-search-sdk-fixes.md#selective-hnsw-fallback).
 - Python `garden(dry_run=True)` and TypeScript `garden({ dryRun: true })` return the preview report instead of applying changes. Its shape differs from the maintenance result.
 
 ## [0.24.1] - 2026-12-19

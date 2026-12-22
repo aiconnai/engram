@@ -820,6 +820,85 @@ fn default_rerank_does_not_regress_retrieval_quality() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A client threshold calibrated on reranked scores must also fit searches with
+/// one or two hits, which keep the retrieval order.
+#[test]
+fn small_result_sets_share_the_reranked_score_scale() {
+    let ctx = context();
+    for hits in 1..=3 {
+        for index in 0..hits {
+            ctx.storage
+                .with_transaction(|conn| {
+                    create_memory(
+                        conn,
+                        &CreateMemoryInput {
+                            content: format!("scaleprobe entry{}", " filler".repeat(index)),
+                            workspace: Some(format!("scale-{hits}")),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .expect("probe memory must be valid");
+        }
+    }
+    let search = |hits: usize, extra: Value| {
+        let mut params = json!({
+            "query": "scaleprobe",
+            "workspace": format!("scale-{hits}"),
+            "limit": 10,
+            "explain": true,
+            "skip_cache": true
+        });
+        for (key, value) in extra.as_object().expect("argument object") {
+            params[key] = value.clone();
+        }
+        let response = handlers::dispatch(&ctx, "memory_search", params);
+        let results = result_array(&response)
+            .unwrap_or_else(|| panic!("search returned {response}"))
+            .to_vec();
+        assert_eq!(results.len(), hits, "{response}");
+        results
+    };
+    let ids = |results: &[Value]| -> Vec<i64> {
+        results
+            .iter()
+            .map(|result| result["memory"]["id"].as_i64().expect("memory id"))
+            .collect()
+    };
+
+    // Bounds of the first score: 0.6 is the weight of the normalized original
+    // score; three first places in the multi-signal fusion add up to 2/61.
+    for (strategy, lowest, highest) in [("heuristic", 0.6, 1.0), ("multi_signal", 0.032, 0.0328)] {
+        for hits in 1..=3 {
+            let label = format!("{strategy} with {hits} hits");
+            let results = search(hits, json!({ "rerank_strategy": strategy }));
+            let scores: Vec<f64> = results
+                .iter()
+                .map(|result| result["score"].as_f64().expect("score"))
+                .collect();
+
+            assert!(
+                (lowest..=highest).contains(&scores[0]),
+                "{label}: {scores:?}"
+            );
+            assert!(
+                scores.windows(2).all(|pair| pair[0] >= pair[1]),
+                "{label}: {scores:?}"
+            );
+            for result in &results {
+                assert_eq!(
+                    result["rerank_info"]["final_score"], result["score"],
+                    "{label}"
+                );
+            }
+            if hits < 3 {
+                let raw = search(hits, json!({ "rerank": false }));
+                assert_eq!(ids(&results), ids(&raw), "{label}: order");
+            }
+        }
+    }
+}
+
 /// Computes the candidate metrics and prints exactly one
 /// `ENGRAM_RETRIEVAL_EVAL_JSON=<json>` line for `scripts/run-quality-candidate.py`.
 ///

@@ -38,7 +38,8 @@ pub struct RerankConfig {
     pub entity_linked_score: f32,
     /// Boost for exact phrase matches
     pub exact_match_boost: f32,
-    /// Minimum number of results to consider for reranking
+    /// Minimum number of results to reorder; smaller sets keep their order but
+    /// are still scored on the scale of the active strategy
     pub min_results: usize,
     /// Maximum number of results to rerank (for performance); later results are
     /// kept after the reranked ones in their original order
@@ -96,9 +97,10 @@ pub struct RerankResult {
 pub struct RerankInfo {
     /// Original search score
     pub original_score: f32,
-    /// Final combined score
+    /// Final combined score. Sets below `min_results` are not reordered, so
+    /// there it is capped at the final score of the preceding result
     pub final_score: f32,
-    /// Rerank score before combination
+    /// Rerank score before combination (0.0 beyond `max_rerank_candidates`)
     pub rerank_score: f32,
     /// Individual score components
     pub components: RerankComponents,
@@ -147,6 +149,11 @@ impl Reranker {
     /// `max_rerank_candidates` results are reordered; the rest follow in their
     /// original order, never scoring above the last reranked one.
     ///
+    /// Sets with fewer than `min_results` results keep their order, but their
+    /// scores are on the same scale as larger sets, so one client threshold fits
+    /// any result count. Raw search scores are returned only when reranking is
+    /// off: `enabled: false`, `RerankStrategy::None` or no candidates allowed.
+    ///
     /// `conn` is optional; when provided, memories linked (`memory_entities`)
     /// to an entity that the query mentions by name or alias get an extra boost.
     pub fn rerank(
@@ -156,22 +163,22 @@ impl Reranker {
         conn: Option<&rusqlite::Connection>,
     ) -> Vec<RerankResult> {
         if !self.config.enabled
-            || results.len() < self.config.min_results
+            || self.config.strategy == RerankStrategy::None
             || self.config.max_rerank_candidates == 0
         {
             // Return results unchanged but with rerank info
             return self.no_rerank(results);
         }
 
-        match self.config.strategy {
-            RerankStrategy::None => self.no_rerank(results),
-            RerankStrategy::Heuristic => self.heuristic_rerank(results, query, conn),
-            RerankStrategy::CrossEncoder => {
-                // Cross-encoder requires external model, fallback to heuristic
-                self.heuristic_rerank(results, query, conn)
-            }
-            RerankStrategy::MultiSignal => self.multi_signal_rerank(results, query, conn),
+        let reorder = results.len() >= self.config.min_results;
+        let (mut window, tail) = self.split_window(results, query, conn);
+        if self.config.strategy == RerankStrategy::MultiSignal {
+            score_multi_signal(&mut window);
+        } else {
+            // Cross-encoder requires external model, fallback to heuristic
+            self.score_heuristic(&mut window);
         }
+        finish_ranking(window, tail, reorder)
     }
 
     /// No reranking - just wrap results
@@ -193,15 +200,8 @@ impl Reranker {
             .collect()
     }
 
-    /// Heuristic-based reranking
-    fn heuristic_rerank(
-        &self,
-        results: Vec<SearchResult>,
-        query: &str,
-        conn: Option<&rusqlite::Connection>,
-    ) -> Vec<RerankResult> {
-        let (mut window, tail) = self.split_window(results, query, conn);
-
+    /// Heuristic scores: normalized original score plus weighted components
+    fn score_heuristic(&self, window: &mut [RerankResult]) {
         let original_scores: Vec<f32> = window
             .iter()
             .map(|r| r.rerank_info.original_score)
@@ -214,8 +214,6 @@ impl Reranker {
                     + self.config.rerank_score_weight * info.rerank_score,
             );
         }
-
-        finish_ranking(window, tail)
     }
 
     /// Split results into the rerank window, with score components computed,
@@ -256,37 +254,6 @@ impl Reranker {
             .collect();
 
         (window, tail)
-    }
-
-    /// Multi-signal reranking using RRF across multiple signals
-    fn multi_signal_rerank(
-        &self,
-        results: Vec<SearchResult>,
-        query: &str,
-        conn: Option<&rusqlite::Connection>,
-    ) -> Vec<RerankResult> {
-        let (mut window, tail) = self.split_window(results, query, conn);
-
-        // Compute multiple rankings
-        let ranks_by = |signal: fn(&RerankInfo) -> f32| {
-            let values: Vec<f32> = window.iter().map(|r| signal(&r.rerank_info)).collect();
-            descending_ranks(&values)
-        };
-        let original_ranks = ranks_by(|info| info.original_score);
-        let recency_ranks = ranks_by(|info| info.components.recency);
-        let term_ranks = ranks_by(|info| info.components.term_overlap);
-
-        // RRF fusion
-        let k = 60.0;
-        for (i, item) in window.iter_mut().enumerate() {
-            let rrf_score = 1.0 / (k + original_ranks[i] as f32)
-                + 0.5 / (k + recency_ranks[i] as f32)
-                + 0.5 / (k + term_ranks[i] as f32);
-            item.rerank_info.rerank_score = rrf_score;
-            item.rerank_info.final_score = rrf_score;
-        }
-
-        finish_ranking(window, tail)
     }
 
     /// Compute reranking score components for a memory
@@ -387,6 +354,28 @@ impl Default for Reranker {
     }
 }
 
+/// Multi-signal scores: RRF across the original, recency and term rankings
+fn score_multi_signal(window: &mut [RerankResult]) {
+    // Compute multiple rankings
+    let ranks_by = |signal: fn(&RerankInfo) -> f32| {
+        let values: Vec<f32> = window.iter().map(|r| signal(&r.rerank_info)).collect();
+        descending_ranks(&values)
+    };
+    let original_ranks = ranks_by(|info| info.original_score);
+    let recency_ranks = ranks_by(|info| info.components.recency);
+    let term_ranks = ranks_by(|info| info.components.term_overlap);
+
+    // RRF fusion
+    let k = 60.0;
+    for (i, item) in window.iter_mut().enumerate() {
+        let rrf_score = 1.0 / (k + original_ranks[i] as f32)
+            + 0.5 / (k + recency_ranks[i] as f32)
+            + 0.5 / (k + term_ranks[i] as f32);
+        item.rerank_info.rerank_score = rrf_score;
+        item.rerank_info.final_score = rrf_score;
+    }
+}
+
 fn finite_or_zero(value: f32) -> f32 {
     if value.is_finite() {
         value
@@ -448,42 +437,97 @@ fn descending_ranks(values: &[f32]) -> Vec<usize> {
     ranks
 }
 
-/// Sort the reranked window, append the tail in its original order and number
-/// the final ranks.
+/// Order the scored window, append the tail in its original order and number
+/// the final ranks. `final_score` never increases along the returned list.
 ///
-/// Tail scores are still on the raw search scale (BM25 reaches ~1.0), so they
-/// are capped to keep `final_score` non-increasing across the boundary.
-fn finish_ranking(mut window: Vec<RerankResult>, tail: Vec<SearchResult>) -> Vec<RerankResult> {
-    window.sort_by(|a, b| {
-        b.rerank_info
-            .final_score
-            .partial_cmp(&a.rerank_info.final_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.original_rank.cmp(&b.original_rank))
-    });
-
-    let window_len = window.len();
-    let mut ceiling = window.last().map_or(0.0, |r| r.rerank_info.final_score);
-    window.extend(tail.into_iter().enumerate().map(|(i, r)| {
-        if r.score.is_finite() {
-            ceiling = ceiling.min(r.score);
+/// Without `reorder` the window keeps its order, and a result that outscores its
+/// predecessor is capped to it. With the default config (at most two results,
+/// sorted by the search) that takes equal original scores or a rounding error,
+/// so the cap adds no tie of its own.
+fn finish_ranking(
+    mut window: Vec<RerankResult>,
+    tail: Vec<SearchResult>,
+    reorder: bool,
+) -> Vec<RerankResult> {
+    if reorder {
+        window.sort_by(|a, b| {
+            b.rerank_info
+                .final_score
+                .partial_cmp(&a.rerank_info.final_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.original_rank.cmp(&b.original_rank))
+        });
+    } else {
+        let mut ceiling = f32::INFINITY;
+        for item in &mut window {
+            ceiling = ceiling.min(item.rerank_info.final_score);
+            item.rerank_info.final_score = ceiling;
         }
-        RerankResult {
+    }
+
+    let last_final = window.last().map_or(0.0, |r| r.rerank_info.final_score);
+    let window_min = window
+        .iter()
+        .map(|r| r.rerank_info.original_score)
+        .filter(|score| score.is_finite())
+        .reduce(f32::min)
+        .unwrap_or(f32::NEG_INFINITY);
+    let raw_scores: Vec<f32> = tail.iter().map(|r| r.score).collect();
+    let final_scores = scale_tail_scores(last_final, window_min, &raw_scores);
+
+    for (r, final_score) in tail.into_iter().zip(final_scores) {
+        window.push(RerankResult {
             rerank_info: RerankInfo {
                 original_score: r.score,
-                final_score: ceiling,
+                final_score,
                 ..Default::default()
             },
             result: r,
-            original_rank: window_len + i + 1,
+            original_rank: window.len() + 1,
             new_rank: 0,
-        }
-    }));
+        });
+    }
 
     for (i, item) in window.iter_mut().enumerate() {
         item.new_rank = i + 1;
     }
     window
+}
+
+/// Map raw tail scores below `last_final`, the last reranked final score.
+///
+/// Raw scores are on another scale (BM25 reaches ~1.0). Capping them would tie
+/// the whole tail and let `policy_rerank` shuffle it, so they are rescaled:
+/// `last_final * raw / window_min`, where `window_min` is the lowest raw score
+/// in the window. Ratios and order survive, and only equal raw scores tie
+/// (besides neighbors closer than `f32` can represent after scaling).
+///
+/// The general form is `last_final - span * (1 - position)`, with `position` in
+/// `[0, 1]` between the lowest score (or 0.0, if none is negative) and
+/// `window_min`. Negative scores thus keep their relative gaps instead of
+/// ratios, and `span` is 1.0 when a `last_final <= 0` leaves no room above zero.
+/// A non-finite score, or one above its predecessor, gets the predecessor's.
+fn scale_tail_scores(last_final: f32, window_min: f32, raw_scores: &[f32]) -> Vec<f32> {
+    let finite = || raw_scores.iter().copied().filter(|score| score.is_finite());
+    // Above `window_min` only if the input was not sorted
+    let top = f64::from(finite().fold(window_min, f32::max));
+    let bottom = f64::from(finite().fold(0.0, f32::min));
+    let range = top - bottom;
+    let last = f64::from(last_final);
+    let span = if last > 0.0 { last } else { 1.0 };
+
+    let mut ceiling = last_final;
+    raw_scores
+        .iter()
+        .map(|&score| {
+            // An empty range means that all scores are equal: nothing to separate
+            if score.is_finite() && range > 0.0 {
+                let position = (f64::from(score) - bottom) / range;
+                ceiling = ceiling.min((last - span * (1.0 - position)) as f32);
+            }
+            ceiling
+        })
+        .collect()
 }
 
 /// Memory IDs bound per entity lookup statement (bounds SQL variables).
@@ -518,7 +562,7 @@ fn memories_linked_to_query_entities(
 fn load_query_entity_links(
     conn: &rusqlite::Connection,
     memory_ids: &[MemoryId],
-    query_words: &[String],
+    query_words: &[Word],
 ) -> rusqlite::Result<HashSet<MemoryId>> {
     let mut linked = HashSet::new();
     // Popular entities repeat across memories: match each one only once
@@ -572,17 +616,99 @@ fn parse_aliases(entity_id: i64, aliases: &str) -> Vec<String> {
     })
 }
 
+/// A word of a query or entity name, as compared by [`mentions_phrase`].
+#[derive(Debug, PartialEq, Eq)]
+struct Word {
+    text: String,
+    /// Single character cut from longer unspaced text, like `見` in `見る`. Not
+    /// equal to the same character standing alone, so an entity named `見` is
+    /// matched only when the query separates it.
+    cut_character: bool,
+}
+
+/// Scripts written without spaces between words.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnspacedScript {
+    Han,
+    Hiragana,
+    Katakana,
+}
+
+/// `None` for every script that is matched by spaced words. That includes
+/// Hangul: Korean separates words, although particles stay attached to them.
+fn unspaced_script(c: char) -> Option<UnspacedScript> {
+    match c {
+        '\u{3005}'..='\u{3007}'
+        | '\u{3400}'..='\u{4DBF}'
+        | '\u{4E00}'..='\u{9FFF}'
+        | '\u{F900}'..='\u{FAFF}'
+        | '\u{20000}'..='\u{3FFFF}' => Some(UnspacedScript::Han),
+        '\u{3041}'..='\u{309F}' => Some(UnspacedScript::Hiragana),
+        '\u{30A0}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{FF66}'..='\u{FF9F}' => {
+            Some(UnspacedScript::Katakana)
+        }
+        _ => None,
+    }
+}
+
 /// Lowercased alphanumeric words in order, so `@alice` matches `Alice`.
-fn words(text: &str) -> Vec<String> {
-    text.to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(str::to_string)
-        .collect()
+///
+/// Symbols that distinguish names stay in the word: a trailing `++` (`C++`), a
+/// trailing `#` not followed by a spaced-script word (`C#`, unlike `PR#294`) and
+/// a dot that starts a word (`.NET`, unlike `node.js`, `end.Next` or `...and`).
+/// A single `+` always separates, so `Disney+` is still found by `disney`.
+///
+/// Han, Hiragana and Katakana text is also split where the script changes, which
+/// finds `東京` in `東京の予定` without a dictionary. Comparing whole runs instead
+/// of substrings keeps `京都` out of `東京都` and `メタ` out of `メタデータ`. Known
+/// limit: names inside a longer run of one script are missed, as in `東京出張` and
+/// in most Chinese sentences, unless the query separates them.
+fn words(text: &str) -> Vec<Word> {
+    let chars: Vec<char> = text.to_lowercase().chars().collect();
+    let in_word = |i: usize| chars.get(i).is_some_and(|c| c.is_alphanumeric());
+    let in_spaced_word = |i: usize| in_word(i) && unspaced_script(chars[i]).is_none();
+
+    let mut words = Vec::new();
+    let mut end = 0;
+    while end < chars.len() {
+        if !in_word(end) {
+            end += 1;
+            continue;
+        }
+        let mut start = end;
+        let script = unspaced_script(chars[start]);
+        while in_word(end) && unspaced_script(chars[end]) == script {
+            end += 1;
+        }
+
+        let mut cut_character = false;
+        if script.is_some() {
+            let attached = (start > 0 && in_word(start - 1)) || in_word(end);
+            cut_character = end - start == 1 && attached;
+        } else {
+            let leading_dot = start > 0
+                && chars[start - 1] == '.'
+                && chars[start].is_alphabetic()
+                && (start == 1 || !(in_spaced_word(start - 2) || chars[start - 2] == '.'));
+            if leading_dot {
+                start -= 1;
+            }
+            if chars[end..].starts_with(&['+', '+']) {
+                end += 2;
+            } else if chars.get(end) == Some(&'#') && !in_spaced_word(end + 1) {
+                end += 1;
+            }
+        }
+        words.push(Word {
+            text: chars[start..end].iter().collect(),
+            cut_character,
+        });
+    }
+    words
 }
 
 /// Whether `phrase` occurs in the query as consecutive whole words.
-fn mentions_phrase(query_words: &[String], phrase: &str) -> bool {
+fn mentions_phrase(query_words: &[Word], phrase: &str) -> bool {
     let phrase_words = words(phrase);
     !phrase_words.is_empty()
         && query_words
@@ -868,9 +994,18 @@ mod tests {
             (4, "Meta", "[]"),
             (5, "---", "[]"),
             (6, "Broken", "not json"),
+            (7, "C++", "[]"),
+            (8, "C#", "[]"),
+            (9, ".NET", "[]"),
+            (10, "Node.js", "[]"),
+            (11, "Visual Cpp", r#"["C++"]"#),
+            (12, "東京", "[]"),
+            (13, "京", "[]"),
+            (14, "京都", "[]"),
+            (15, "メタ", "[]"),
         ]);
         let boosted = |query: &str| {
-            let results = results_with_scores("Shared neutral content", &rrf_scores(6));
+            let results = results_with_scores("Shared neutral content", &rrf_scores(15));
             boosted_ids(&Reranker::new().rerank(results, query, Some(&conn)))
         };
 
@@ -881,6 +1016,52 @@ mod tests {
         assert_eq!(boosted("metadata schema"), Vec::<i64>::new());
         assert_eq!(boosted("broken build at Meta"), vec![4, 6]);
         assert_eq!(boosted("--- ?"), Vec::<i64>::new());
+
+        // Symbols that are part of a name, by name and by alias
+        assert_eq!(boosted("usamos C++."), vec![7, 11]);
+        assert_eq!(boosted("c++17 modules"), vec![7, 11]);
+        assert_eq!(boosted("port it (C#)"), vec![8]);
+        assert_eq!(boosted("C#の設定"), vec![8]);
+        assert_eq!(boosted("vitamina c"), Vec::<i64>::new());
+        assert_eq!(boosted("upgrade to .net 9"), vec![9]);
+        assert_eq!(boosted("net revenue report"), Vec::<i64>::new());
+        assert_eq!(boosted("fim. NET"), Vec::<i64>::new());
+        assert_eq!(boosted("node.js setup"), vec![10]);
+
+        // Unspaced scripts: whole runs of one script, never substrings
+        assert_eq!(boosted("東京の予定"), vec![12]);
+        assert_eq!(boosted("東京都の予算"), Vec::<i64>::new());
+        assert_eq!(boosted("京都 予定"), vec![14]);
+        assert_eq!(boosted("メタの採用"), vec![15]);
+        assert_eq!(boosted("メタデータの設計"), Vec::<i64>::new());
+        // A one-character name needs explicit separation
+        assert_eq!(boosted("京 予定"), vec![13]);
+        assert_eq!(boosted("京の予定"), Vec::<i64>::new());
+        // Known limit: no word segmentation inside a run
+        assert_eq!(boosted("東京出張"), Vec::<i64>::new());
+    }
+
+    #[test]
+    fn words_keep_only_symbols_that_belong_to_names() {
+        let cases: [(&str, &[&str]); 13] = [
+            ("usamos C++.", &["usamos", "c++"]),
+            ("C++17", &["c++", "17"]),
+            ("(C#)", &["c#"]),
+            ("C#/.NET", &["c#", ".net"]),
+            ("fim. NET", &["fim", "net"]),
+            ("fim.NET", &["fim", "net"]),
+            ("#hashtag PR#294", &["hashtag", "pr", "294"]),
+            ("a+b Disney+", &["a", "b", "disney"]),
+            ("node.js, e.g. v1.5", &["node", "js", "e", "g", "v1", "5"]),
+            ("...and .5", &["and", "5"]),
+            ("+ # . ++", &[]),
+            ("東京タワー", &["東京", "タワー"]),
+            ("東京の.NET会議", &["東京", "の", ".net", "会議"]),
+        ];
+        for (text, expected) in cases {
+            let actual: Vec<String> = words(text).into_iter().map(|word| word.text).collect();
+            assert_eq!(actual, expected, "{text}");
+        }
     }
 
     #[test]
@@ -1042,23 +1223,185 @@ mod tests {
                 ..Default::default()
             },
             RerankConfig {
-                min_results: 6,
-                ..Default::default()
-            },
-            RerankConfig {
                 max_rerank_candidates: 0,
                 ..Default::default()
             },
         ];
         for config in configs {
-            let scores = rrf_scores(5);
-            let results = results_with_scores("Shared neutral content", &scores);
-            let reranked = Reranker::with_config(config).rerank(results, "query", None);
-            assert_rerank_contract(&reranked, 5);
-            for (item, raw_score) in reranked.iter().zip(scores) {
-                assert_eq!(item.rerank_info.final_score, raw_score);
+            for n in [0, 1, 2, 5] {
+                let scores = rrf_scores(n);
+                let results = results_with_scores("Shared neutral content", &scores);
+                let reranked = Reranker::with_config(config.clone()).rerank(results, "query", None);
+                assert_rerank_contract(&reranked, n);
+                assert_eq!(ids(&reranked), (1..=n as i64).collect::<Vec<_>>());
+                assert_eq!(final_scores(&reranked), scores);
             }
         }
+    }
+
+    fn final_scores(reranked: &[RerankResult]) -> Vec<f32> {
+        reranked.iter().map(|r| r.rerank_info.final_score).collect()
+    }
+
+    #[test]
+    fn sets_below_min_results_share_the_strategy_scale() {
+        for strategy in REORDERING_STRATEGIES {
+            for (n, min_results) in [(0, 3), (1, 3), (2, 3), (3, 3), (5, 6)] {
+                for raw in [rrf_scores(n), [0.99, 0.9, 0.8, 0.7, 0.6][..n].to_vec()] {
+                    let rerank = |min_results| {
+                        let config = RerankConfig {
+                            strategy,
+                            min_results,
+                            ..Default::default()
+                        };
+                        let results = results_with_scores("Shared neutral content", &raw);
+                        Reranker::with_config(config).rerank(results, "release checklist", None)
+                    };
+                    let reranked = rerank(min_results);
+
+                    assert_rerank_contract(&reranked, n);
+                    assert_eq!(ids(&reranked), (1..=n as i64).collect::<Vec<_>>());
+                    // Same scores as when every size may be reordered
+                    assert_eq!(final_scores(&reranked), final_scores(&rerank(0)));
+
+                    let normalized = normalize_scores(&raw);
+                    for (i, item) in reranked.iter().enumerate() {
+                        let info = &item.rerank_info;
+                        assert_eq!(info.original_score, raw[i]);
+                        assert!(info.components.type_relevance > 0.0);
+                        let expected = if strategy == RerankStrategy::MultiSignal {
+                            info.rerank_score
+                        } else {
+                            0.6 * normalized[i] + 0.4 * info.rerank_score
+                        };
+                        assert!((info.final_score - expected).abs() < 1e-6, "{info:?}");
+                    }
+                    if let Some(first) = reranked.first() {
+                        let top = first.rerank_info.final_score;
+                        if strategy == RerankStrategy::MultiSignal {
+                            assert!((top - 2.0 / 61.0).abs() < 1e-6, "{top}");
+                        } else {
+                            assert!((0.6..=1.0).contains(&top), "{top}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn min_results_blocks_reordering_but_not_scoring() {
+        let rerank = |min_results| {
+            let mut results = results_with_scores("Shared neutral content", &[0.5, 0.5]);
+            results[1].memory.content = "The release checklist".to_string();
+            let config = RerankConfig {
+                min_results,
+                ..Default::default()
+            };
+            Reranker::with_config(config).rerank(results, "release checklist", None)
+        };
+
+        assert_eq!(ids(&rerank(2)), vec![2, 1]);
+
+        let kept = rerank(3);
+        assert_rerank_contract(&kept, 2);
+        assert_eq!(ids(&kept), vec![1, 2]);
+        let (first, second) = (&kept[0].rerank_info, &kept[1].rerank_info);
+        assert!(second.rerank_score > first.rerank_score);
+        // Equal original scores stay tied: capped at the preceding result
+        assert_eq!(second.final_score, first.final_score);
+    }
+
+    #[test]
+    fn tail_scores_keep_ratios_order_and_genuine_ties() {
+        let window: [f32; 3] = [0.9, 0.8, 0.7];
+        let tail: [f32; 5] = [0.6, 0.5, 0.5, 0.25, 0.0];
+        for strategy in REORDERING_STRATEGIES {
+            // BM25-like scores lie above the reranked ones, RRF-like ones below
+            for scale in [1.0_f32, 0.001] {
+                let scores: Vec<f32> = window.iter().chain(&tail).map(|s| s * scale).collect();
+                let reranker = Reranker::with_config(RerankConfig {
+                    strategy,
+                    max_rerank_candidates: window.len(),
+                    ..Default::default()
+                });
+                let results = results_with_scores("Shared neutral content", &scores);
+
+                let reranked = reranker.rerank(results, "release checklist", None);
+
+                assert_rerank_contract(&reranked, scores.len());
+                assert_eq!(ids(&reranked)[3..], [4, 5, 6, 7, 8]);
+                let finals = final_scores(&reranked);
+                assert!(finals[2] > 0.0);
+                for (raw, actual) in tail.iter().zip(&finals[3..]) {
+                    let expected = finals[2] * raw / 0.7;
+                    assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+                }
+                assert!(finals[2] > finals[3] && finals[3] > finals[4]);
+                assert_eq!(finals[4], finals[5]);
+                assert!(finals[5] > finals[6] && finals[6] > finals[7]);
+            }
+        }
+    }
+
+    #[test]
+    fn long_tails_have_no_artificial_ties() {
+        let bm25_scores: Vec<f32> = (0..200).map(|i| 0.99 - 0.002 * i as f32).collect();
+        for strategy in REORDERING_STRATEGIES {
+            for scores in [bm25_scores.clone(), rrf_scores(200)] {
+                let reranker = Reranker::with_config(RerankConfig {
+                    strategy,
+                    ..Default::default()
+                });
+                let results = results_with_scores("Shared neutral content", &scores);
+
+                let reranked = reranker.rerank(results, "release checklist", None);
+
+                assert_rerank_contract(&reranked, 200);
+                for pair in final_scores(&reranked)[99..].windows(2) {
+                    assert!(pair[0] > pair[1], "{strategy:?}: {pair:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scale_tail_scores_handles_zero_negative_and_non_finite_values() {
+        assert!(scale_tail_scores(0.5, 1.0, &[]).is_empty());
+        assert_eq!(
+            scale_tail_scores(0.5, 1.0, &[1.0, 0.5, 0.5, 0.25, 0.0]),
+            vec![0.5, 0.25, 0.25, 0.125, 0.0]
+        );
+        // All equal, including to the window: genuine ties
+        for score in [0.0, 0.25, -0.25] {
+            assert_eq!(scale_tail_scores(0.5, score, &[score; 2]), vec![0.5; 2]);
+        }
+        // Negative scores keep their relative gaps
+        assert_eq!(
+            scale_tail_scores(0.5, 1.0, &[0.0, -0.5, -1.0]),
+            vec![0.25, 0.125, 0.0]
+        );
+        // No room between zero and the last reranked score
+        assert_eq!(scale_tail_scores(0.0, 1.0, &[0.5, 0.25]), vec![-0.5, -0.75]);
+        assert_eq!(
+            scale_tail_scores(-1.0, 1.0, &[0.5, 0.25]),
+            vec![-1.5, -1.75]
+        );
+        // Non-finite and out-of-order scores inherit the preceding score
+        assert_eq!(
+            scale_tail_scores(0.5, 1.0, &[f32::NAN, 0.5, f32::INFINITY, 0.25]),
+            vec![0.5, 0.25, 0.25, 0.125]
+        );
+        assert_eq!(scale_tail_scores(0.5, 1.0, &[0.25, 0.5]), vec![0.125; 2]);
+        // No finite score in the window, then none at all
+        assert_eq!(
+            scale_tail_scores(0.5, f32::NEG_INFINITY, &[1.0, 0.5]),
+            vec![0.5, 0.25]
+        );
+        assert_eq!(
+            scale_tail_scores(0.5, f32::NEG_INFINITY, &[f32::NAN]),
+            vec![0.5]
+        );
     }
 
     #[test]

@@ -28,6 +28,11 @@ impl TemporalGraph {
 
         let conn = DuckdbConnection::open_in_memory()?;
 
+        // DuckDB 1.5.6 can fail when common_subplan rewrites recursive
+        // self-joins over an attached SQLite table. Scope the workaround to
+        // this private graph connection and leave the other optimizers on.
+        conn.execute_batch("SET disabled_optimizers = 'common_subplan'")?;
+
         // --- SQLite scanner extension -----------------------------------------
         // The bundled DuckDB already ships the sqlite extension; INSTALL is
         // effectively a no-op when it is already present.

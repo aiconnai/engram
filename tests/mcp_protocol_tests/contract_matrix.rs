@@ -367,6 +367,42 @@ fn legacy_string_errors_are_still_flagged_is_error() {
     assert_eq!(synth_envelope.code(), "missing_argument");
 }
 
+/// An ignored invalid `limit` would reach SQLite as `LIMIT -1`, i.e. unbounded,
+/// so the memories below match the query: a tolerated limit returns them.
+#[test]
+fn scope_search_rejects_invalid_limits_instead_of_returning_every_match() {
+    let handler = ProtocolHandler::new();
+    for index in 0..2 {
+        let created = handler.call(
+            "memory_create",
+            json!({"content": format!("q4 scope limit probe {index}")}),
+        );
+        assert!(!created.is_error(), "memory_create: {}", created.raw);
+    }
+    let search = |limit: Value| {
+        handler.call(
+            "scope_search",
+            json!({"query": "q4 scope limit probe", "scope_path": "global", "limit": limit}),
+        )
+    };
+
+    let valid = search(json!(5));
+    assert!(!valid.is_error(), "valid limit: {}", valid.raw);
+    assert_eq!(valid.payload["count"], 2, "both memories must match");
+
+    for limit in [json!(-1), json!("5"), json!(1.5)] {
+        let rejected = search(limit.clone());
+        let context = format!("scope_search limit {limit}: {}", rejected.raw);
+        assert!(rejected.is_error(), "{context}");
+        // Legacy handler shape: `{"error": "<message>"}`, not the normalized object.
+        assert_eq!(
+            rejected.payload["error"], "limit must be a non-negative integer",
+            "{context}"
+        );
+        assert!(rejected.payload.get("memory_ids").is_none(), "{context}");
+    }
+}
+
 #[test]
 fn unknown_jsonrpc_method_is_a_protocol_error_not_a_tool_error() {
     let handler = ProtocolHandler::new();
