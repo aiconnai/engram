@@ -149,10 +149,12 @@ impl Reranker {
     /// `max_rerank_candidates` results are reordered; the rest follow in their
     /// original order, never scoring above the last reranked one.
     ///
-    /// Sets with fewer than `min_results` results keep their order, but their
-    /// scores are on the same scale as larger sets, so one client threshold fits
-    /// any result count. Raw search scores are returned only when reranking is
-    /// off: `enabled: false`, `RerankStrategy::None` or no candidates allowed.
+    /// Sets with fewer than `min_results` results keep their order, but are scored
+    /// on the same scale as larger sets. Heuristic scores are relative to the best
+    /// search score of the set: near-equal search scores stay close whatever the
+    /// result count, but the best result scores high even if it is a weak match.
+    /// Raw search scores are returned only when reranking is off:
+    /// `enabled: false`, `RerankStrategy::None` or no candidates allowed.
     ///
     /// `conn` is optional; when provided, memories linked (`memory_entities`)
     /// to an entity that the query mentions by name or alias get an extra boost.
@@ -384,19 +386,22 @@ fn finite_or_zero(value: f32) -> f32 {
     }
 }
 
-/// Min-max normalize scores to `[0, 1]`, so the original score weighs the same
-/// for RRF (at most ~0.016), BM25 (`[0.5, 1)`) and cosine scores.
+/// Normalize scores to `[0, 1]` as `score / max`, so the best result gets the
+/// full original weight for RRF (at most ~0.016), BM25 (`[0.5, 1)`) and cosine
+/// scores alike.
 ///
-/// Min-max was chosen over rank normalization because ties stay ties without a
-/// special case, and relative gaps survive: ranks would invent equal gaps
-/// between near-identical scores. In very small sets both spread the first and
-/// last results fully apart, which only errs towards the original order. All
-/// equal scores map to 1.0 (nothing to separate); non-finite scores map to 0.0.
+/// Ratios survive: 0.0164 and 0.0161 become 1.0 and ~0.98 in a set of any size.
+/// Min-max would spread them to 1.0 and 0.0, and ranks would invent equal gaps.
+///
+/// Negative scores (cosine or dot product with a negative `min_score`) have no
+/// meaningful ratio to the maximum. If there are any, the lowest one becomes the
+/// zero point, which keeps the order and the bounds. All equal scores, zeros
+/// included, map to 1.0 (nothing to separate); non-finite scores map to 0.0.
 fn normalize_scores(scores: &[f32]) -> Vec<f32> {
     let finite = || scores.iter().copied().filter(|score| score.is_finite());
     // f64: the range of two finite f32 values cannot overflow
-    let min = f64::from(finite().fold(f32::INFINITY, f32::min));
-    let range = f64::from(finite().fold(f32::NEG_INFINITY, f32::max)) - min;
+    let bottom = f64::from(finite().fold(0.0, f32::min));
+    let range = f64::from(finite().fold(f32::NEG_INFINITY, f32::max)) - bottom;
 
     scores
         .iter()
@@ -404,7 +409,7 @@ fn normalize_scores(scores: &[f32]) -> Vec<f32> {
             if !score.is_finite() {
                 0.0
             } else if range > 0.0 {
-                ((f64::from(score) - min) / range) as f32
+                ((f64::from(score) - bottom) / range) as f32
             } else {
                 1.0
             }
@@ -441,9 +446,8 @@ fn descending_ranks(values: &[f32]) -> Vec<usize> {
 /// the final ranks. `final_score` never increases along the returned list.
 ///
 /// Without `reorder` the window keeps its order, and a result that outscores its
-/// predecessor is capped to it. With the default config (at most two results,
-/// sorted by the search) that takes equal original scores or a rounding error,
-/// so the cap adds no tie of its own.
+/// predecessor is capped to it. The two then tie: the search ranked one first and
+/// the other signals favor the other. Callers that sort again must sort stably.
 fn finish_ranking(
     mut window: Vec<RerankResult>,
     tail: Vec<SearchResult>,
@@ -617,13 +621,22 @@ fn parse_aliases(entity_id: i64, aliases: &str) -> Vec<String> {
 }
 
 /// A word of a query or entity name, as compared by [`mentions_phrase`].
-#[derive(Debug, PartialEq, Eq)]
 struct Word {
     text: String,
     /// Single character cut from longer unspaced text, like `見` in `見る`. Not
     /// equal to the same character standing alone, so an entity named `見` is
     /// matched only when the query separates it.
     cut_character: bool,
+}
+
+impl Word {
+    /// Whether this query word mentions `name`, a word of an entity name. The
+    /// leading dot of a path is optional, so `.github` mentions `GitHub`. A dot
+    /// in the name is not: `net` does not mention `.NET`.
+    fn mentions(&self, name: &Word) -> bool {
+        self.cut_character == name.cut_character
+            && (self.text == name.text || self.text.strip_prefix('.') == Some(name.text.as_str()))
+    }
 }
 
 /// Scripts written without spaces between words.
@@ -707,13 +720,17 @@ fn words(text: &str) -> Vec<Word> {
     words
 }
 
-/// Whether `phrase` occurs in the query as consecutive whole words.
+/// Whether `phrase` occurs in the query as consecutive whole words, compared by
+/// [`Word::mentions`].
 fn mentions_phrase(query_words: &[Word], phrase: &str) -> bool {
     let phrase_words = words(phrase);
     !phrase_words.is_empty()
-        && query_words
-            .windows(phrase_words.len())
-            .any(|candidate| candidate == phrase_words.as_slice())
+        && query_words.windows(phrase_words.len()).any(|candidate| {
+            candidate
+                .iter()
+                .zip(&phrase_words)
+                .all(|(word, name)| word.mentions(name))
+        })
 }
 
 /// Extract normalized terms from text
@@ -1003,9 +1020,12 @@ mod tests {
             (13, "京", "[]"),
             (14, "京都", "[]"),
             (15, "メタ", "[]"),
+            (16, "GitHub", "[]"),
+            (17, "env", "[]"),
+            (18, "GitHub Actions", "[]"),
         ]);
         let boosted = |query: &str| {
-            let results = results_with_scores("Shared neutral content", &rrf_scores(15));
+            let results = results_with_scores("Shared neutral content", &rrf_scores(18));
             boosted_ids(&Reranker::new().rerank(results, query, Some(&conn)))
         };
 
@@ -1028,6 +1048,18 @@ mod tests {
         assert_eq!(boosted("fim. NET"), Vec::<i64>::new());
         assert_eq!(boosted("node.js setup"), vec![10]);
 
+        // The leading dot of a path is optional, unless the name has it (`.NET`)
+        assert_eq!(boosted(".github/workflows"), vec![16]);
+        assert_eq!(boosted("edit repo/.github/workflows"), vec![16]);
+        assert_eq!(boosted("where is .env"), vec![17]);
+        assert_eq!(boosted("copy .env.local"), vec![17]);
+        assert_eq!(boosted(".github/actions"), vec![16, 18]);
+        assert_eq!(boosted("github env"), vec![16, 17]);
+        assert_eq!(
+            boosted(".environment .githubusercontent"),
+            Vec::<i64>::new()
+        );
+
         // Unspaced scripts: whole runs of one script, never substrings
         assert_eq!(boosted("東京の予定"), vec![12]);
         assert_eq!(boosted("東京都の予算"), Vec::<i64>::new());
@@ -1043,7 +1075,9 @@ mod tests {
 
     #[test]
     fn words_keep_only_symbols_that_belong_to_names() {
-        let cases: [(&str, &[&str]); 13] = [
+        let cases: [(&str, &[&str]); 15] = [
+            (".github/workflows", &[".github", "workflows"]),
+            ("cp .env.local", &["cp", ".env", "local"]),
             ("usamos C++.", &["usamos", "c++"]),
             ("C++17", &["c++", "17"]),
             ("(C#)", &["c#"]),
@@ -1291,25 +1325,46 @@ mod tests {
 
     #[test]
     fn min_results_blocks_reordering_but_not_scoring() {
-        let rerank = |min_results| {
-            let mut results = results_with_scores("Shared neutral content", &[0.5, 0.5]);
-            results[1].memory.content = "The release checklist".to_string();
-            let config = RerankConfig {
-                min_results,
-                ..Default::default()
+        // Equal and near-equal original scores: the other signals outweigh both
+        for scores in [[0.5, 0.5], [0.0164, 0.0161]] {
+            let rerank = |min_results| {
+                let mut results = results_with_scores("Shared neutral content", &scores);
+                results[1].memory.content = "The release checklist".to_string();
+                let config = RerankConfig {
+                    min_results,
+                    ..Default::default()
+                };
+                Reranker::with_config(config).rerank(results, "release checklist", None)
             };
-            Reranker::with_config(config).rerank(results, "release checklist", None)
-        };
 
-        assert_eq!(ids(&rerank(2)), vec![2, 1]);
+            assert_eq!(ids(&rerank(2)), vec![2, 1]);
 
-        let kept = rerank(3);
-        assert_rerank_contract(&kept, 2);
-        assert_eq!(ids(&kept), vec![1, 2]);
-        let (first, second) = (&kept[0].rerank_info, &kept[1].rerank_info);
-        assert!(second.rerank_score > first.rerank_score);
-        // Equal original scores stay tied: capped at the preceding result
-        assert_eq!(second.final_score, first.final_score);
+            let kept = rerank(3);
+            assert_rerank_contract(&kept, 2);
+            assert_eq!(ids(&kept), vec![1, 2]);
+            let (first, second) = (&kept[0].rerank_info, &kept[1].rerank_info);
+            assert!(second.rerank_score > first.rerank_score);
+            // Capped at the preceding result
+            assert_eq!(second.final_score, first.final_score);
+        }
+    }
+
+    #[test]
+    fn close_scores_stay_close_for_any_result_count() {
+        for [best, close, far] in [[0.0164, 0.0161, 0.001], [0.82, 0.8, 0.5]] {
+            let rerank = |scores: &[f32]| {
+                let results = results_with_scores("Shared neutral content", scores);
+                final_scores(&Reranker::new().rerank(results, "release checklist", None))
+            };
+            let pair = rerank(&[best, close]);
+            let trio = rerank(&[best, close, far]);
+
+            assert!(pair[0] > pair[1], "{pair:?}");
+            assert!(pair[1] > 0.95 * pair[0], "{pair:?}");
+            // A third result does not move the first two
+            assert_eq!(pair, trio[..2]);
+            assert!(trio[1] > trio[2], "{trio:?}");
+        }
     }
 
     #[test]
@@ -1407,13 +1462,28 @@ mod tests {
     #[test]
     fn normalize_scores_handles_gaps_ties_and_non_finite_values() {
         assert!(normalize_scores(&[]).is_empty());
-        assert_eq!(normalize_scores(&[0.3]), vec![1.0]);
-        assert_eq!(normalize_scores(&[0.0, 0.0]), vec![1.0, 1.0]);
+        // Nothing to separate, whatever the sign
+        for score in [0.3, 0.0, -0.3, f32::MIN_POSITIVE] {
+            assert_eq!(normalize_scores(&[score]), vec![1.0]);
+            assert_eq!(normalize_scores(&[score, score]), vec![1.0, 1.0]);
+        }
+        // Ratios to the maximum, zero included
         let tied = normalize_scores(&[1.0, 0.75, 0.75, 0.5]);
-        assert_eq!(tied, vec![1.0, 0.5, 0.5, 0.0]);
-        let non_finite = normalize_scores(&[f32::NAN, 1.0, 0.0]);
-        assert_eq!(non_finite, vec![0.0, 1.0, 0.0]);
+        assert_eq!(tied, vec![1.0, 0.75, 0.75, 0.5]);
+        assert_eq!(normalize_scores(&[0.5, 0.25, 0.0]), vec![1.0, 0.5, 0.0]);
+        let close = normalize_scores(&[0.0164, 0.0161]);
+        assert_eq!(close[0], 1.0);
+        assert!((close[1] - 0.0161 / 0.0164).abs() < 1e-6, "{close:?}");
+        // The lowest negative score is the zero point
+        assert_eq!(normalize_scores(&[0.5, 0.0, -0.5]), vec![1.0, 0.5, 0.0]);
+        assert_eq!(normalize_scores(&[0.0, -0.5]), vec![1.0, 0.0]);
+        assert_eq!(normalize_scores(&[-1.0, -2.0, -3.0]), vec![1.0, 0.5, 0.0]);
         assert_eq!(normalize_scores(&[f32::MAX, f32::MIN]), vec![1.0, 0.0]);
+        // Non-finite scores never reach the others
+        let non_finite = normalize_scores(&[f32::NAN, 1.0, f32::INFINITY, 0.5]);
+        assert_eq!(non_finite, vec![0.0, 1.0, 0.0, 0.5]);
+        let none_finite = normalize_scores(&[f32::NAN, f32::NEG_INFINITY]);
+        assert_eq!(none_finite, vec![0.0, 0.0]);
     }
 
     #[test]

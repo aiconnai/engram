@@ -54,3 +54,13 @@ A separate local debug run timed the vector stage of the same in-memory fixture 
 A janela compartilhada evita que a fusão altere a ordem entre páginas. Manter a janela custa até 200 resultados por entrada de cache. A reutilização semântica fica restrita à primeira página e as demais usam a consulta exata, inclusive em deslocamentos sobrepostos. Expiração ou invalidação pode iniciar outra ordenação.
 
 Para reduzir o custo da janela, carregar tags e políticas em lotes, reutilizar candidatos na fusão e evitar rodadas de HNSW quando faltam registros elegíveis. A contagem limitada ainda tem custo em filtros sem índice. Comparar com a709ded5 usando Criterion search e chamadas MCP sem cache em duas partições de 300 e 4.700 registros. Validar ranking curto, cauda, nomes com pontuação, CJK, contratos dos SDKs e limites de escopo.
+
+## Segunda revisão do PR #294
+
+O parecer sobre b87f0ffe apontou o tamanho das listagens em cache, a seletividade dos filtros vetoriais, a renovação do TTL, o efeito do feedback negativo, nomes em caminhos como .github/workflows, a escala de dois scores próximos e a falta de registro da correção do DuckDB.
+
+### Travessia recursiva no DuckDB
+
+Na validação anterior com todos os recursos, a consulta recursiva sobre a tabela SQLite anexada falhou em quatro testes unitários de conexão e vizinhança e no teste de integração test_path_finding_end_to_end. O DuckDB 1.5.6 retornou erro 1 sem informação adicional. Uma reprodução com as bibliotecas do Engram isolou o otimizador common_subplan ao desativar uma otimização por vez. A mesma consulta passou com common_subplan desativado.
+
+O commit b87f0ffe restringiu o ajuste à conexão privada criada em src/graph/duckdb_graph/lifecycle.rs. Os 14 testes unitários e seis de integração do grafo passaram com as consultas originais. Ao atualizar o DuckDB, reavaliar o ajuste executando cargo test --profile ci --all-features --lib graph::duckdb_graph e cargo test --profile ci --all-features --test duckdb_graph_tests com e sem a configuração. Verificar em especial escopo e validade temporal nos saltos intermediários.

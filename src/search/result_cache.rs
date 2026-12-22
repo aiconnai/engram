@@ -4,12 +4,16 @@
 //! - Similarity-based cache lookup (not just exact query match)
 //! - Adaptive threshold adjustment based on feedback
 //! - TTL-based expiration
+//! - A total byte budget, enforced by evicting the oldest entries
 //! - Cache invalidation on memory changes
 
 use crate::types::{MemoryType, SearchResult};
 use dashmap::DashMap;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::hash::{Hash, Hasher};
+use std::mem::size_of;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -59,6 +63,78 @@ pub struct CacheFilterParams {
     pub offset: Option<i64>,
 }
 
+impl CacheFilterParams {
+    /// Estimated heap bytes behind the parameters.
+    fn heap_bytes(&self) -> usize {
+        let strings = [
+            &self.workspace,
+            &self.tier,
+            &self.rerank_strategy,
+            &self.strategy,
+            &self.scope,
+            &self.scope_path,
+            &self.filter,
+        ];
+        let lists = [&self.tags, &self.workspaces];
+        strings.into_iter().map(optional_bytes).sum::<usize>()
+            + lists
+                .into_iter()
+                .flatten()
+                .map(|list| strings_bytes(list))
+                .sum::<usize>()
+            + self
+                .memory_types
+                .as_ref()
+                .map_or(0, |types| types.capacity() * size_of::<MemoryType>())
+    }
+}
+
+fn optional_bytes(text: &Option<String>) -> usize {
+    text.as_ref().map_or(0, String::capacity)
+}
+
+fn strings_bytes(strings: &[String]) -> usize {
+    strings
+        .iter()
+        .map(|text| size_of::<String>() + text.capacity())
+        .sum()
+}
+
+fn json_member_bytes((key, value): (&String, &Value)) -> usize {
+    size_of::<(String, Value)>() + key.capacity() + json_heap_bytes(value)
+}
+
+fn json_heap_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(text) => text.capacity(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| size_of::<Value>() + json_heap_bytes(item))
+            .sum(),
+        Value::Object(members) => members.iter().map(json_member_bytes).sum(),
+        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+    }
+}
+
+/// Estimated heap bytes behind one result, on top of the struct itself.
+fn result_heap_bytes(result: &SearchResult) -> usize {
+    let memory = &result.memory;
+    let optional = [
+        &memory.owner_id,
+        &memory.content_hash,
+        &memory.trigger_pattern,
+        &memory.media_url,
+    ];
+    memory.content.capacity()
+        + memory.workspace.capacity()
+        + memory.scope.scope_id().map_or(0, str::len)
+        + optional.into_iter().map(optional_bytes).sum::<usize>()
+        + strings_bytes(&memory.tags)
+        + memory.metadata.iter().map(json_member_bytes).sum::<usize>()
+        + strings_bytes(&result.match_info.matched_terms)
+        + strings_bytes(&result.match_info.highlights)
+}
+
 /// A cached search result entry
 #[derive(Debug)]
 pub struct CachedSearchResult {
@@ -76,6 +152,10 @@ pub struct CachedSearchResult {
     pub hit_count: AtomicU64,
     /// Feedback score (positive = good results, negative = bad)
     pub feedback_score: AtomicI64,
+    /// Whether the results were ranked for a similar query, not for this one
+    adopted: bool,
+    /// Estimated bytes this entry retains, fixed at creation
+    retained_bytes: usize,
 }
 
 impl CachedSearchResult {
@@ -85,6 +165,13 @@ impl CachedSearchResult {
         filter_params: CacheFilterParams,
         results: Vec<SearchResult>,
     ) -> Self {
+        let retained_bytes = Self::OVERHEAD_BYTES
+            + query_embedding
+                .as_ref()
+                .map_or(0, |embedding| embedding.capacity() * size_of::<f32>())
+            + filter_params.heap_bytes()
+            + results.capacity() * size_of::<SearchResult>()
+            + results.iter().map(result_heap_bytes).sum::<usize>();
         Self {
             query_hash,
             query_embedding,
@@ -93,6 +180,29 @@ impl CachedSearchResult {
             created_at: Instant::now(),
             hit_count: AtomicU64::new(0),
             feedback_score: AtomicI64::new(0),
+            adopted: false,
+            retained_bytes,
+        }
+    }
+
+    /// The entry itself, its map slot and its 16-digit key.
+    const OVERHEAD_BYTES: usize = size_of::<Self>() + size_of::<(String, Arc<Self>)>() + 16;
+
+    /// Copy `source` for the similar query `query_hash`.
+    ///
+    /// The copy keeps the age of its source, so adopting never extends the life
+    /// of a result. It has no embedding, so it only answers its own query and
+    /// similarity never chains from one query to the next.
+    fn adopted_from(source: &Self, query_hash: u64) -> Self {
+        Self {
+            created_at: source.created_at,
+            adopted: true,
+            ..Self::new(
+                query_hash,
+                None,
+                source.filter_params.clone(),
+                source.results.clone(),
+            )
         }
     }
 
@@ -129,6 +239,9 @@ pub struct AdaptiveCacheConfig {
     pub ttl_seconds: u64,
     /// Maximum number of cache entries (default: 1000)
     pub max_entries: usize,
+    /// Maximum estimated bytes retained by all entries together (default: 64 MiB).
+    /// A single answer larger than this is not cached.
+    pub max_bytes: usize,
     /// Enable adaptive threshold adjustment
     pub adaptive_enabled: bool,
 }
@@ -141,6 +254,7 @@ impl Default for AdaptiveCacheConfig {
             max_threshold: 0.98,
             ttl_seconds: 300, // 5 minutes
             max_entries: 1000,
+            max_bytes: 64 * 1024 * 1024,
             adaptive_enabled: true,
         }
     }
@@ -153,6 +267,10 @@ pub struct SearchResultCache {
     data_version: AtomicI64,
     /// Cached entries keyed by cache key (query_hash + filter_hash)
     entries: DashMap<String, Arc<CachedSearchResult>>,
+    /// Sum of `retained_bytes` over `entries`. Every insertion and removal holds
+    /// this lock, so both always agree. Take it before touching the map, never
+    /// while holding a map guard. Exact lookups that hit do not need it.
+    retained_bytes: Mutex<usize>,
     /// Configuration
     config: AdaptiveCacheConfig,
     /// Current adaptive threshold
@@ -198,6 +316,12 @@ pub struct CacheStatsResponse {
     pub evictions: u64,
     pub current_threshold: f32,
     pub ttl_seconds: u64,
+    /// Estimated bytes retained by all entries
+    #[serde(default)]
+    pub bytes_used: usize,
+    /// Budget for `bytes_used`
+    #[serde(default)]
+    pub max_bytes: usize,
 }
 
 impl SearchResultCache {
@@ -205,6 +329,7 @@ impl SearchResultCache {
         let threshold_bits = config.similarity_threshold.to_bits();
         Self {
             entries: DashMap::new(),
+            retained_bytes: Mutex::new(0),
             data_version: AtomicI64::new(-1),
             current_threshold: std::sync::atomic::AtomicU32::new(threshold_bits),
             config,
@@ -267,9 +392,10 @@ impl SearchResultCache {
     ) -> Option<Vec<SearchResult>> {
         let query_hash = Self::hash_query(query);
         let cache_key = Self::cache_key(query_hash, filters);
+        let ttl = Duration::from_secs(self.config.ttl_seconds);
 
         if let Some(entry) = self.entries.get(&cache_key) {
-            if !entry.is_expired(Duration::from_secs(self.config.ttl_seconds)) {
+            if !entry.is_expired(ttl) {
                 entry.record_hit();
                 self.stats.hits.fetch_add(1, Ordering::Relaxed);
                 self.stats.exact_hits.fetch_add(1, Ordering::Relaxed);
@@ -284,7 +410,14 @@ impl SearchResultCache {
                 );
             } else {
                 drop(entry);
-                self.entries.remove(&cache_key);
+                let mut retained = self.retained_bytes.lock();
+                // Check again: a fresh answer may have replaced it meanwhile.
+                let expired = self
+                    .entries
+                    .remove_if(&cache_key, |_, entry| entry.is_expired(ttl));
+                if let Some((_, expired)) = expired {
+                    *retained = retained.saturating_sub(expired.retained_bytes);
+                }
             }
         }
         None
@@ -300,6 +433,35 @@ impl SearchResultCache {
         query_embedding: &[f32],
         filters: &CacheFilterParams,
     ) -> Option<Vec<SearchResult>> {
+        self.best_semantic_match(query_embedding, filters)
+            .map(|entry| entry.results.clone())
+    }
+
+    /// Answer `query` with the first `limit` results of the most similar cached
+    /// query, and keep that whole listing under `query` for its later pages.
+    pub(crate) fn adopt_semantic(
+        &self,
+        query: &str,
+        query_embedding: &[f32],
+        filters: &CacheFilterParams,
+        limit: usize,
+    ) -> Option<Vec<SearchResult>> {
+        // Held from match to insertion: an invalidation that removes the source
+        // in between would miss the copy.
+        let mut retained = self.retained_bytes.lock();
+        let source = self.best_semantic_match(query_embedding, filters)?;
+        let page = source.results.iter().take(limit).cloned().collect();
+        let adopted = CachedSearchResult::adopted_from(&source, Self::hash_query(query));
+        self.store(&mut retained, adopted);
+        Some(page)
+    }
+
+    /// Most similar live entry above the threshold, recorded as a semantic hit.
+    fn best_semantic_match(
+        &self,
+        query_embedding: &[f32],
+        filters: &CacheFilterParams,
+    ) -> Option<Arc<CachedSearchResult>> {
         let threshold = self.current_threshold();
         let mut best_similarity = -1.0_f32;
         let mut best_entry: Option<Arc<CachedSearchResult>> = None;
@@ -322,14 +484,13 @@ impl SearchResultCache {
             }
         }
 
-        if let Some(entry) = best_entry {
+        if let Some(entry) = &best_entry {
             entry.record_hit();
             self.stats.hits.fetch_add(1, Ordering::Relaxed);
             self.stats.semantic_hits.fetch_add(1, Ordering::Relaxed);
-            return Some(entry.results.clone());
         }
 
-        None
+        best_entry
     }
 
     /// Try to get cached results for a query.
@@ -359,7 +520,7 @@ impl SearchResultCache {
         None
     }
 
-    /// Store search results in cache
+    /// Store search results in cache, unless they alone exceed the byte budget
     pub fn put(
         &self,
         query: &str,
@@ -368,68 +529,111 @@ impl SearchResultCache {
         results: Vec<SearchResult>,
     ) {
         let query_hash = Self::hash_query(query);
-        let cache_key = Self::cache_key(query_hash, &filters);
-
-        // Evict if at capacity
-        if self.entries.len() >= self.config.max_entries {
-            self.evict_oldest();
-        }
-
         let entry = CachedSearchResult::new(query_hash, query_embedding, filters, results);
-        self.entries.insert(cache_key, Arc::new(entry));
+        self.store(&mut self.retained_bytes.lock(), entry);
     }
 
-    /// Evict the oldest entry
-    fn evict_oldest(&self) {
-        let mut oldest_key: Option<String> = None;
-        let mut oldest_time = Instant::now();
+    /// Insert `entry`, evicting the oldest ones until it fits both limits.
+    /// `retained` is the locked `retained_bytes`.
+    fn store(&self, retained: &mut usize, entry: CachedSearchResult) {
+        let cache_key = Self::cache_key(entry.query_hash, &entry.filter_params);
 
-        for entry in self.entries.iter() {
-            if entry.created_at < oldest_time {
-                oldest_time = entry.created_at;
-                oldest_key = Some(entry.key().clone());
+        // The previous answer is outdated even if the new one does not fit.
+        if let Some((_, replaced)) = self.entries.remove(&cache_key) {
+            *retained = retained.saturating_sub(replaced.retained_bytes);
+        }
+
+        let max_bytes = self.config.max_bytes;
+        if entry.retained_bytes > max_bytes {
+            tracing::debug!(
+                entry_bytes = entry.retained_bytes,
+                max_bytes,
+                "Search result exceeds the cache byte budget; not cached"
+            );
+            return;
+        }
+
+        while self.entries.len() >= self.config.max_entries
+            || retained.saturating_add(entry.retained_bytes) > max_bytes
+        {
+            if !self.evict_oldest(retained) {
+                // No slot is available when the entry limit is zero.
+                return;
             }
         }
 
-        if let Some(key) = oldest_key {
-            self.entries.remove(&key);
-            self.stats.evictions.fetch_add(1, Ordering::Relaxed);
+        *retained = retained.saturating_add(entry.retained_bytes);
+        self.entries.insert(cache_key, Arc::new(entry));
+    }
+
+    /// Evict the oldest entry. Returns `false` when there is none.
+    fn evict_oldest(&self, retained: &mut usize) -> bool {
+        let mut oldest: Option<(Instant, String)> = None;
+
+        for entry in self.entries.iter() {
+            if oldest
+                .as_ref()
+                .is_none_or(|(created_at, _)| entry.created_at < *created_at)
+            {
+                oldest = Some((entry.created_at, entry.key().clone()));
+            }
         }
+
+        let Some((_, evicted)) = oldest.and_then(|(_, key)| self.entries.remove(&key)) else {
+            return false;
+        };
+        *retained = retained.saturating_sub(evicted.retained_bytes);
+        self.stats.evictions.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Remove every entry that `discard` selects. Returns how many.
+    fn discard_where(&self, discard: impl Fn(&CachedSearchResult) -> bool) -> usize {
+        let mut retained = self.retained_bytes.lock();
+        let mut discarded = 0usize;
+        self.entries.retain(|_, entry| {
+            let selected = discard(entry);
+            if selected {
+                *retained = retained.saturating_sub(entry.retained_bytes);
+                discarded += 1;
+            }
+            !selected
+        });
+        discarded
+    }
+
+    /// Like [`Self::discard_where`], counted as invalidations.
+    fn invalidate_where(&self, discard: impl Fn(&CachedSearchResult) -> bool) -> usize {
+        let invalidated = self.discard_where(discard);
+        self.stats
+            .invalidations
+            .fetch_add(invalidated as u64, Ordering::Relaxed);
+        invalidated
     }
 
     /// Remove expired entries
     pub fn remove_expired(&self) {
         let ttl = Duration::from_secs(self.config.ttl_seconds);
-        self.entries.retain(|_, v| !v.is_expired(ttl));
+        self.discard_where(|entry| entry.is_expired(ttl));
     }
 
     /// Invalidate cache entries for a specific workspace.
     ///
     /// Returns how many entries were evicted.
     pub fn invalidate_for_workspace(&self, workspace: Option<&str>) -> usize {
-        let mut evicted = 0usize;
-        self.entries.retain(|_, v| {
-            let should_invalidate = match workspace {
-                Some(ws) => {
-                    v.filter_params.workspace.as_deref() == Some(ws)
-                        || v.filter_params.global
-                        || (v.filter_params.workspace.is_none()
-                            && v.filter_params.workspaces.is_none())
-                        || v.filter_params
-                            .workspaces
-                            .as_ref()
-                            .is_some_and(|list| list.iter().any(|w| w == ws))
-                        || v.results.iter().any(|r| r.memory.workspace == ws)
-                }
-                None => v.filter_params.workspace.is_none(),
-            };
-            if should_invalidate {
-                self.stats.invalidations.fetch_add(1, Ordering::Relaxed);
-                evicted += 1;
+        self.invalidate_where(|v| match workspace {
+            Some(ws) => {
+                v.filter_params.workspace.as_deref() == Some(ws)
+                    || v.filter_params.global
+                    || (v.filter_params.workspace.is_none() && v.filter_params.workspaces.is_none())
+                    || v.filter_params
+                        .workspaces
+                        .as_ref()
+                        .is_some_and(|list| list.iter().any(|w| w == ws))
+                    || v.results.iter().any(|r| r.memory.workspace == ws)
             }
-            !should_invalidate
-        });
-        evicted
+            None => v.filter_params.workspace.is_none(),
+        })
     }
 
     /// Invalidate cache entries that might contain a specific memory
@@ -439,41 +643,38 @@ impl SearchResultCache {
         // For now, we do a simple approach: invalidate all entries older than
         // a certain threshold or just clear all.
         // A more sophisticated approach would track memory IDs in each entry.
-        self.entries.retain(|_, v| {
-            // Check if any result contains this memory ID
-            let contains_memory = v.results.iter().any(|r| r.memory.id == memory_id);
-            if contains_memory {
-                self.stats.invalidations.fetch_add(1, Ordering::Relaxed);
-            }
-            !contains_memory
-        });
+        self.invalidate_where(|v| v.results.iter().any(|r| r.memory.id == memory_id));
     }
 
     /// Clear all cache entries. Returns how many entries were evicted.
     pub fn clear(&self) -> usize {
+        let mut retained = self.retained_bytes.lock();
         let count = self.entries.len();
         self.entries.clear();
+        *retained = 0;
         self.stats
             .invalidations
             .fetch_add(count as u64, Ordering::Relaxed);
         count
     }
 
-    /// Record feedback for a query (adjusts adaptive threshold)
+    /// Record feedback for a query (adjusts adaptive threshold).
+    ///
+    /// The MCP feedback contract identifies only the query and workspace.
+    /// Reconsider all adopted variants of that pair, including filtered pages.
+    /// Keep original results and entries in other workspaces.
     pub fn record_feedback(&self, query: &str, filters: &CacheFilterParams, positive: bool) {
         let query_hash = Self::hash_query(query);
-        let cache_key = Self::cache_key(query_hash, filters);
-
-        if let Some(entry) = self.entries.get(&cache_key) {
-            entry.record_feedback(positive);
-        } else {
-            for entry in self.entries.iter() {
-                if entry.value().query_hash == query_hash
-                    && entry.value().filter_params.workspace == filters.workspace
-                {
-                    entry.value().record_feedback(positive);
-                }
+        let matches = |entry: &CachedSearchResult| {
+            entry.query_hash == query_hash && entry.filter_params.workspace == filters.workspace
+        };
+        for entry in self.entries.iter() {
+            if matches(entry.value()) {
+                entry.record_feedback(positive);
             }
+        }
+        if !positive {
+            self.invalidate_where(|entry| entry.adopted && matches(entry));
         }
 
         // Adjust threshold based on feedback
@@ -512,6 +713,8 @@ impl SearchResultCache {
             evictions: self.stats.evictions.load(Ordering::Relaxed),
             current_threshold: self.current_threshold(),
             ttl_seconds: self.config.ttl_seconds,
+            bytes_used: *self.retained_bytes.lock(),
+            max_bytes: self.config.max_bytes,
         }
     }
 
@@ -867,5 +1070,332 @@ mod tests {
         keys.push(key(&base));
         let unique: std::collections::HashSet<_> = keys.iter().collect();
         assert_eq!(unique.len(), keys.len(), "every option must change the key");
+    }
+
+    const ROW_BYTES: usize = 4096;
+
+    /// `rows` results of `ROW_BYTES` content each, with IDs from `first_id`.
+    fn listing(first_id: i64, rows: i64) -> Vec<SearchResult> {
+        (first_id..first_id + rows)
+            .map(|id| make_test_result(id, &"x".repeat(ROW_BYTES), 0.9))
+            .collect()
+    }
+
+    /// Estimated size of `listing(_, rows)` cached under the default filters.
+    fn listing_bytes(rows: i64) -> usize {
+        let cache = SearchResultCache::new(AdaptiveCacheConfig::default());
+        let filters = CacheFilterParams::default();
+        cache.put("probe", None, filters, listing(1, rows));
+        cache.stats().bytes_used
+    }
+
+    /// The counter must equal what the entries really add up to.
+    fn assert_accounted(cache: &SearchResultCache, step: &str) {
+        let retained: usize = cache.entries.iter().map(|e| e.retained_bytes).sum();
+        assert_eq!(cache.stats().bytes_used, retained, "{step}");
+        assert!(retained <= cache.config.max_bytes, "{step}: over budget");
+    }
+
+    #[test]
+    fn zero_entry_limit_disables_storage() {
+        let cache = SearchResultCache::new(AdaptiveCacheConfig {
+            max_entries: 0,
+            ..Default::default()
+        });
+        cache.put(
+            "disabled",
+            None,
+            CacheFilterParams::default(),
+            listing(1, 1),
+        );
+        assert_eq!(cache.stats().entries, 0);
+        assert_eq!(cache.stats().bytes_used, 0);
+    }
+
+    #[test]
+    fn byte_budget_bounds_what_distinct_listings_retain() {
+        let one = listing_bytes(10);
+        assert!(one > 10 * ROW_BYTES, "contents must be counted: {one}");
+        let cache = SearchResultCache::new(AdaptiveCacheConfig {
+            max_bytes: 3 * one,
+            ..Default::default()
+        });
+        let filters = CacheFilterParams::default();
+
+        for i in 0..10 {
+            let query = format!("listing {i}");
+            cache.put(&query, None, filters.clone(), listing(i * 10, 10));
+            assert_accounted(&cache, &query);
+        }
+
+        let stats = cache.stats();
+        assert_eq!(stats.entries, 3);
+        assert_eq!(stats.bytes_used, 3 * one);
+        assert_eq!(stats.evictions, 7);
+        assert_eq!(stats.invalidations, 0);
+        assert!(cache.get_exact("listing 6", &filters).is_none(), "oldest");
+        for i in 7..10 {
+            let query = format!("listing {i}");
+            assert!(cache.get_exact(&query, &filters).is_some(), "{query}");
+        }
+    }
+
+    #[test]
+    fn estimate_counts_every_variable_sized_part() {
+        const EXTRA: usize = 10_000;
+        let size = |embedding, filters, result| {
+            CachedSearchResult::new(1, embedding, filters, vec![result]).retained_bytes
+        };
+        let plain = || make_test_result(1, "small", 0.9);
+        let no_filters = CacheFilterParams::default;
+        let base = size(None, no_filters(), plain());
+        let long = "y".repeat(EXTRA);
+
+        let mut tagged = plain();
+        tagged.memory.tags = vec![long.clone()];
+        let mut nested = plain();
+        nested.memory.metadata.insert(
+            "outer".to_string(),
+            serde_json::json!({"inner": [long.clone()]}),
+        );
+        let mut highlighted = plain();
+        highlighted.match_info.highlights = vec![long.clone()];
+        let filtered = CacheFilterParams {
+            filter: Some(long),
+            ..Default::default()
+        };
+
+        for (part, bytes) in [
+            ("tags", size(None, no_filters(), tagged)),
+            ("metadata", size(None, no_filters(), nested)),
+            ("highlights", size(None, no_filters(), highlighted)),
+            ("filter", size(None, filtered, plain())),
+            (
+                "embedding",
+                size(Some(vec![0.0; EXTRA / 4]), no_filters(), plain()),
+            ),
+        ] {
+            assert!(bytes >= base + EXTRA, "{part}: {bytes} vs {base}");
+        }
+    }
+
+    #[test]
+    fn every_removal_path_releases_its_bytes() {
+        let cache = SearchResultCache::new(AdaptiveCacheConfig {
+            max_entries: 3,
+            ..Default::default()
+        });
+        let filters = CacheFilterParams::default();
+        let in_workspace = CacheFilterParams {
+            workspace: Some("other".to_string()),
+            ..Default::default()
+        };
+        let put = |query: &str, first_id, rows| {
+            cache.put(query, None, filters.clone(), listing(first_id, rows));
+            assert_accounted(&cache, query);
+        };
+
+        put("a", 1, 5);
+        let larger = cache.stats().bytes_used;
+        put("a", 1, 2);
+        assert_eq!(cache.stats().entries, 1, "replaced, not added");
+        assert!(cache.stats().bytes_used < larger);
+        assert_eq!(cache.stats().evictions, 0, "a replacement is no eviction");
+
+        put("b", 10, 1);
+        put("c", 20, 1);
+        put("d", 30, 1);
+        assert_eq!(cache.stats().entries, 3);
+        assert_eq!(cache.stats().evictions, 1, "entry limit");
+
+        cache.invalidate_for_memory(10);
+        assert_accounted(&cache, "invalidate_for_memory");
+        assert_eq!(cache.stats().entries, 2);
+
+        cache.put("e", None, in_workspace, listing(40, 1));
+        assert_eq!(cache.invalidate_for_workspace(None), 2);
+        assert_accounted(&cache, "invalidate_for_workspace");
+        assert_eq!(cache.stats().entries, 1);
+        assert_eq!(cache.stats().invalidations, 3);
+
+        assert_eq!(cache.clear(), 1);
+        assert_eq!(cache.stats().bytes_used, 0);
+    }
+
+    #[test]
+    fn expired_entries_release_their_bytes_without_counting_as_evictions() {
+        let cache = SearchResultCache::new(AdaptiveCacheConfig {
+            ttl_seconds: 0,
+            ..Default::default()
+        });
+        let filters = CacheFilterParams::default();
+        for query in ["read", "swept"] {
+            cache.put(query, None, filters.clone(), listing(1, 1));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+
+        assert!(cache.get_exact("read", &filters).is_none());
+        assert_eq!(cache.stats().entries, 1);
+        assert_accounted(&cache, "expired on read");
+
+        cache.remove_expired();
+        let stats = cache.stats();
+        assert_eq!((stats.entries, stats.bytes_used), (0, 0));
+        assert_eq!((stats.evictions, stats.invalidations), (0, 0));
+    }
+
+    #[test]
+    fn an_answer_larger_than_the_budget_is_not_cached_and_evicts_nothing_else() {
+        let cache = SearchResultCache::new(AdaptiveCacheConfig {
+            max_bytes: listing_bytes(4),
+            ..Default::default()
+        });
+        let filters = CacheFilterParams::default();
+        cache.put("kept", None, filters.clone(), listing(1, 1));
+        cache.put("grows", None, filters.clone(), listing(10, 1));
+
+        cache.put("grows", None, filters.clone(), listing(10, 5));
+
+        // Serving the previous answer would be worse than a miss.
+        assert!(cache.get_exact("grows", &filters).is_none());
+        assert!(cache.get_exact("kept", &filters).is_some());
+        assert_eq!(cache.stats().evictions, 0);
+        assert_accounted(&cache, "oversized");
+    }
+
+    #[test]
+    fn concurrent_changes_keep_the_byte_count_exact() {
+        let cache = SearchResultCache::new(AdaptiveCacheConfig {
+            max_bytes: listing_bytes(1) * 5,
+            ..Default::default()
+        });
+        let filters = CacheFilterParams::default();
+
+        std::thread::scope(|scope| {
+            for worker in 0..4_i64 {
+                let (cache, filters) = (&cache, &filters);
+                scope.spawn(move || {
+                    for i in 0..50_i64 {
+                        // Shared between workers, so replacements race too.
+                        let query = format!("query {}", i % 8);
+                        cache.put(&query, None, filters.clone(), listing(i, 1));
+                        assert!(cache.stats().bytes_used <= cache.config.max_bytes);
+                        match (worker + i) % 10 {
+                            0 => cache.invalidate_for_memory(i),
+                            5 => cache.remove_expired(),
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        assert_accounted(&cache, "after the race");
+        cache.clear();
+        assert_eq!(cache.stats().bytes_used, 0);
+    }
+
+    #[test]
+    fn an_adopted_listing_keeps_the_age_of_its_source_even_when_it_evicts_it() {
+        let embedding = [1.0_f32, 0.0];
+        let filters = CacheFilterParams::default();
+        // Room for the source or its copy, but not for both.
+        let cache = SearchResultCache::new(AdaptiveCacheConfig {
+            max_bytes: listing_bytes(3) + ROW_BYTES,
+            ..Default::default()
+        });
+        cache.put(
+            "source",
+            Some(embedding.to_vec()),
+            filters.clone(),
+            listing(1, 3),
+        );
+        let entry = |query: &str| {
+            let key = SearchResultCache::cache_key(SearchResultCache::hash_query(query), &filters);
+            let found = cache.entries.get(&key);
+            found.map(|entry| Arc::clone(entry.value()))
+        };
+        let source = entry("source").expect("source entry");
+        std::thread::sleep(Duration::from_millis(5));
+
+        let page = cache.adopt_semantic("adopter", &embedding, &filters, 1);
+
+        assert_eq!(page.expect("semantic hit").len(), 1);
+        let adopted = entry("adopter").expect("adopted entry");
+        assert_eq!(adopted.created_at, source.created_at);
+        assert_eq!(adopted.results.len(), 3, "later pages need all of it");
+        assert!(adopted.query_embedding.is_none(), "must not chain");
+        assert!(entry("source").is_none(), "evicted to make room");
+        assert_eq!(cache.stats().evictions, 1);
+        assert_accounted(&cache, "adoption");
+    }
+
+    #[test]
+    fn negative_feedback_drops_only_adopted_listings_with_the_same_workspace() {
+        let cache = SearchResultCache::new(AdaptiveCacheConfig::default());
+        let embedding = [1.0_f32, 0.0];
+        let base = CacheFilterParams {
+            workspace: Some("ws1".to_string()),
+            rerank_strategy: Some("Heuristic".to_string()),
+            ..Default::default()
+        };
+        let same_workspace = [
+            base.clone(),
+            CacheFilterParams {
+                limit: Some(5),
+                strategy: Some("Hybrid".to_string()),
+                rerank_strategy: None,
+                policy_rerank: true,
+                ..base.clone()
+            },
+            CacheFilterParams {
+                tags: Some(vec!["tag".to_string()]),
+                ..base.clone()
+            },
+            CacheFilterParams {
+                filter: Some("{}".to_string()),
+                ..base.clone()
+            },
+        ];
+        let other_workspaces = [
+            CacheFilterParams {
+                workspace: Some("ws2".to_string()),
+                ..base.clone()
+            },
+            CacheFilterParams {
+                workspace: None,
+                global: true,
+                ..base.clone()
+            },
+        ];
+        for (id, filters) in (1..).zip(same_workspace.iter().chain(&other_workspaces)) {
+            let source = vec![make_test_result(id, "source", 0.9)];
+            cache.put("source", Some(embedding.to_vec()), filters.clone(), source);
+            for query in ["adopter", "bystander"] {
+                let page = cache.adopt_semantic(query, &embedding, filters, 1);
+                assert_eq!(page.expect("semantic hit")[0].memory.id, id);
+            }
+        }
+        assert_eq!(cache.stats().entries, 18);
+
+        cache.record_feedback("adopter", &base, true);
+        assert_eq!(cache.stats().entries, 18, "positive feedback keeps all");
+
+        cache.record_feedback("adopter", &base, false);
+        for filters in &same_workspace {
+            assert!(cache.get_exact("adopter", filters).is_none());
+            assert!(cache.get_exact("source", filters).is_some());
+            assert!(cache.get_exact("bystander", filters).is_some());
+        }
+        for filters in &other_workspaces {
+            assert!(cache.get_exact("adopter", filters).is_some());
+        }
+        assert_eq!(cache.stats().invalidations, 4);
+        assert_accounted(&cache, "negative feedback");
+
+        // Repeating it must not spill over, and a query's own results stay.
+        cache.record_feedback("adopter", &base, false);
+        cache.record_feedback("source", &base, false);
+        assert_eq!(cache.stats().entries, 14);
     }
 }

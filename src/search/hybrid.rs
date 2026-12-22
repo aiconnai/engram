@@ -223,11 +223,39 @@ fn initial_candidate_k(limit: usize) -> usize {
     limit.saturating_mul(3).clamp(16, HNSW_MAX_CANDIDATES)
 }
 
+/// Index entries sampled when the bounded count cannot settle the selectivity.
+const SELECTIVITY_SAMPLE: usize = 1024;
+/// IDs drawn to fill that sample: some belong to deleted or unindexed memories.
+const SELECTIVITY_DRAWS: u64 = 8 * SELECTIVITY_SAMPLE as u64;
+
+/// Eligible entries that `population` index entries must hold for the widest
+/// round to be expected to return `wanted` results.
+///
+/// Solves `eligible / population * HNSW_MAX_CANDIDATES >= wanted`, asking for a
+/// quarter more than `wanted` because the estimate is noisy. The margin stops at
+/// the ceiling, so filters that every entry passes always qualify.
+fn eligible_needed(population: usize, wanted: usize) -> usize {
+    let target = wanted
+        .saturating_mul(5)
+        .div_ceil(4)
+        .min(HNSW_MAX_CANDIDATES);
+    target
+        .saturating_mul(population)
+        .div_ceil(HNSW_MAX_CANDIDATES)
+}
+
 /// Decide whether HNSW rounds can pay off, or the exact scan should run directly.
 ///
 /// The first round already scores `initial_candidate_k` rows from SQLite. With
 /// fewer eligible rows than that, the exact scan scores no more vectors than
-/// that single round and is complete, so the graph would only add cost.
+/// that single round and is complete, so the graph would only add cost. The
+/// same holds when even the widest round is not expected to return `wanted`
+/// results: every round would be discarded before the exact scan.
+///
+/// The count stops at `HNSW_MAX_CANDIDATES`. On a large index that can be less
+/// than what is needed, and then reaching it proves nothing: a sample of the
+/// index settles the fraction instead. Both assume that eligible memories are
+/// not concentrated near to, or far from, the query.
 ///
 /// The answer picks a path, never a result: the exact scan is always correct,
 /// so the probe does not need to share the snapshot of the scoring phase.
@@ -237,6 +265,7 @@ fn ann_is_worthwhile(
     wanted: usize,
     query: QueryVector<'_>,
     options: &SearchOptions,
+    is_indexed: impl Fn(&MemoryId) -> bool,
 ) -> Result<bool> {
     let first_round = initial_candidate_k(wanted);
     // Nothing to rank, or one round can examine the whole index: do not probe.
@@ -247,7 +276,50 @@ fn ann_is_worthwhile(
     if wanted > HNSW_MAX_CANDIDATES {
         return Ok(false);
     }
-    Ok(count_eligible(conn, query, options, first_round)? >= first_round)
+    let needed = eligible_needed(live, wanted).max(first_round);
+    let cap = needed.min(HNSW_MAX_CANDIDATES);
+    if count_eligible(conn, query, options, cap)? < cap {
+        return Ok(false);
+    }
+    if cap == needed {
+        return Ok(true);
+    }
+    let sample = sample_indexed_ids(conn, is_indexed)?;
+    // IDs too sparse to sample: nothing speaks against the graph.
+    if sample.is_empty() {
+        return Ok(true);
+    }
+    let eligible = count_eligible_in_sample(conn, &sample, query, options)?;
+    Ok(eligible >= eligible_needed(sample.len(), wanted))
+}
+
+/// Draw up to [`SELECTIVITY_SAMPLE`] indexed IDs, spread evenly over the ID range.
+///
+/// Multiples of the golden ratio cover the range without the aliasing of a fixed
+/// stride, and repeat the same sample for the same database.
+fn sample_indexed_ids(
+    conn: &Connection,
+    is_indexed: impl Fn(&MemoryId) -> bool,
+) -> Result<Vec<MemoryId>> {
+    const GOLDEN_RATIO: u64 = 0x9E37_79B9_7F4A_7C15;
+    let max_id: Option<MemoryId> =
+        conn.query_row("SELECT MAX(id) FROM memories", [], |row| row.get(0))?;
+    let range = u128::from(max_id.unwrap_or(0).max(0).unsigned_abs());
+    if range == 0 {
+        return Ok(Vec::new());
+    }
+    let mut sample: Vec<MemoryId> = (1..=SELECTIVITY_DRAWS)
+        .map(|draw| {
+            let position = u128::from(draw.wrapping_mul(GOLDEN_RATIO));
+            ((position * range) >> 64) as MemoryId + 1
+        })
+        .filter(is_indexed)
+        .take(SELECTIVITY_SAMPLE)
+        .collect();
+    // A repeated ID would count twice in the population.
+    sample.sort_unstable();
+    sample.dedup();
+    Ok(sample)
 }
 
 /// Vector and optional model identity travel together through ANN and fallback.
@@ -276,7 +348,8 @@ fn semantic_only_search_with_hnsw(
                 scan_metric = hnsw.config().metric;
                 let live = hnsw.len();
                 let wanted = limit_as_count(limit);
-                if ann_is_worthwhile(conn, live, wanted, query_embedding, options)? {
+                let is_indexed = |id: &MemoryId| hnsw.contains(id);
+                if ann_is_worthwhile(conn, live, wanted, query_embedding, options, is_indexed)? {
                     let mut candidate_k = initial_candidate_k(wanted);
                     let mut previous_eligible: Option<usize> = None;
                     // Post-filtering (workspace, tags, expiry, min_score...) can
@@ -479,6 +552,30 @@ fn count_eligible(
         "SELECT COUNT(*) FROM ({sql} AND EXISTS (SELECT 1 {CURRENT_VECTOR_SOURCE}) LIMIT ?)"
     );
     params.push(Box::new(i64::try_from(cap).unwrap_or(i64::MAX)));
+    let probe = VectorScan { sql, params };
+    let bound = probe.param_refs();
+    let count: i64 = conn.query_row(&probe.sql, bound.as_slice(), |row| row.get(0))?;
+    Ok(limit_as_count(count))
+}
+
+/// Count the members of `sample` the exact scan would score.
+///
+/// The correlated `m.id` makes every member one primary-key lookup. With an
+/// `IN` list the planner may walk a whole workspace index instead.
+fn count_eligible_in_sample(
+    conn: &Connection,
+    sample: &[MemoryId],
+    query: QueryVector<'_>,
+    options: &SearchOptions,
+) -> Result<usize> {
+    let VectorScan { sql, mut params } = build_filtered_select("1", None, query, options)?;
+    // The sample must bind last: a bare `?` is numbered after all earlier ones.
+    let sql = format!(
+        "SELECT COALESCE(SUM(EXISTS (
+             {sql} AND m.id = sample.value AND EXISTS (SELECT 1 {CURRENT_VECTOR_SOURCE})
+         )), 0) FROM json_each(?) AS sample"
+    );
+    params.push(Box::new(serde_json::to_string(sample)?));
     let probe = VectorScan { sql, params };
     let bound = probe.param_refs();
     let count: i64 = conn.query_row(&probe.sql, bound.as_slice(), |row| row.get(0))?;
@@ -2040,6 +2137,118 @@ mod tests {
             }
         }
 
+        fn sampled_probes(statements: &[String]) -> usize {
+            count_containing(statements, "json_each(?)")
+        }
+
+        #[test]
+        fn low_fraction_above_the_first_round_skips_the_ann_rounds_it_would_discard() {
+            // 16000 vectors, spread evenly: 8% "low", 40% "half", 52% "wide".
+            let storage = Storage::open_in_memory().unwrap();
+            let mut index = sparse_index(VectorMetric::Euclidean);
+            let owner = |slot: usize| match slot % 100 {
+                0..=7 => "low",
+                8..=47 => "half",
+                _ => "wide",
+            };
+            let ids = seed_arc(&storage, &mut index, 16_000, owner);
+            let query = [1.0, 0.0];
+            let config = hnsw_config();
+            let semantic = |options: &SearchOptions, depth: usize| {
+                traced(&storage, |conn| {
+                    semantic_only_search_with_hnsw(
+                        conn,
+                        anonymous(&query),
+                        depth as i64,
+                        0.0,
+                        options,
+                        &config,
+                        Some(&index),
+                    )
+                    .unwrap()
+                })
+            };
+            let widest: Vec<MemoryId> = index
+                .search(&query, HNSW_MAX_CANDIDATES, None)
+                .iter()
+                .map(|hit| hit.id)
+                .collect();
+
+            // "low" is settled by the bounded count. "half" fills that count, so
+            // only the sample can tell that its fraction is too low for 2000.
+            for (workspace, depth, samples) in [("low", 400, 0), ("half", 2000, 1)] {
+                let owned: Vec<MemoryId> = ids
+                    .iter()
+                    .enumerate()
+                    .filter(|(slot, _)| owner(*slot) == workspace)
+                    .map(|(_, &id)| id)
+                    .collect();
+                assert!(
+                    owned.len() > initial_candidate_k(depth),
+                    "{workspace}: a count of the first round alone must not settle it"
+                );
+                let reachable = widest
+                    .iter()
+                    .filter(|id| owned.binary_search(id).is_ok())
+                    .count();
+                assert!(reachable < depth, "{workspace}: every round would be lost");
+
+                let options = in_workspace(workspace);
+                let (hits, statements) = semantic(&options, depth);
+                assert_eq!(ann_rounds(&statements), 0, "{workspace}");
+                assert_eq!(exact_scans(&statements), 1, "{workspace}");
+                assert_eq!(eligibility_probes(&statements), 1, "{workspace}");
+                assert_eq!(sampled_probes(&statements), samples, "{workspace}");
+                assert_eq!(ids_of(&hits), owned[..depth], "{workspace}");
+            }
+
+            // A high fraction stays in the graph, whichever estimate settles it.
+            for (options, depth, samples) in [
+                (in_workspace("wide"), 400, 0),
+                (SearchOptions::default(), 2000, 1),
+            ] {
+                let (hits, statements) = semantic(&options, depth);
+                assert_eq!(hits.len(), depth);
+                assert_eq!(ann_rounds(&statements), 1, "depth {depth}");
+                assert_eq!(exact_scans(&statements), 0, "depth {depth}");
+                assert_eq!(sampled_probes(&statements), samples, "depth {depth}");
+            }
+        }
+
+        #[test]
+        fn eligible_needed_scales_with_the_index_and_never_exceeds_it() {
+            // 5000 eligible in 100000 cannot yield 400 from 4096 candidates.
+            assert_eq!(eligible_needed(100_000, 400), 12_208);
+            assert_eq!(eligible_needed(100_000, 10), 318);
+            assert_eq!(eligible_needed(SELECTIVITY_SAMPLE, 400), 125);
+            for wanted in [3500, HNSW_MAX_CANDIDATES] {
+                assert_eq!(eligible_needed(100_000, wanted), 100_000);
+            }
+        }
+
+        #[test]
+        fn selectivity_sample_holds_distinct_indexed_ids_only() {
+            let storage = Storage::open_in_memory().unwrap();
+            let sample = |is_indexed: fn(&MemoryId) -> bool| {
+                sample_indexed_ids(&storage.connection(), is_indexed).unwrap()
+            };
+            assert!(sample(|_| true).is_empty(), "an empty table has no sample");
+
+            storage
+                .with_transaction(|conn| {
+                    for slot in 0..1000_usize {
+                        insert_embedded(conn, "default", &unit_vector(slot as f32 * 0.001));
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let even = sample(|id| id % 2 == 0);
+            assert!(even.len() > 400, "the sample must cover the ID range");
+            assert!(even.windows(2).all(|pair| pair[0] < pair[1]));
+            assert!(even.iter().all(|id| (1..=1000).contains(id) && id % 2 == 0));
+            assert!(sample(|_| false).is_empty());
+        }
+
         #[test]
         fn eligibility_probe_counts_what_the_exact_scan_scores_for_every_filter() {
             let storage = Storage::open_in_memory().unwrap();
@@ -2066,7 +2275,7 @@ mod tests {
                         values: &values,
                         model,
                     };
-                    let scored = score_current_vectors(
+                    let hits = score_current_vectors(
                         &conn,
                         None,
                         (query, VectorMetric::Cosine),
@@ -2075,9 +2284,18 @@ mod tests {
                         &options,
                         &SearchConfig::default(),
                     )
-                    .unwrap()
-                    .len();
+                    .unwrap();
+                    let scored = hits.len();
                     assert_eq!(scored == 0, model == Some("absent"), "{name}, {model:?}");
+                    // The sampled count applies the same filters to its members only.
+                    for step in [1, 2] {
+                        let sample: Vec<MemoryId> =
+                            (1..=60).filter(|id: &MemoryId| id % step == 0).collect();
+                        let expected = ids_of(&hits).iter().filter(|id| *id % step == 0).count();
+                        let counted =
+                            count_eligible_in_sample(&conn, &sample, query, &options).unwrap();
+                        assert_eq!(counted, expected, "{name}, {model:?}, step {step}");
+                    }
                     for cap in [1, 3, 1000] {
                         let counted = count_eligible(&conn, query, &options, cap).unwrap();
                         assert_eq!(counted, scored.min(cap), "{name}, {model:?}, cap {cap}");
@@ -2101,6 +2319,7 @@ mod tests {
                         wanted,
                         anonymous(&[1.0, 0.0]),
                         &SearchOptions::default(),
+                        |_| true,
                     )
                     .unwrap()
                 })

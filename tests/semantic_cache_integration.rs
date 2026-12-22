@@ -496,6 +496,160 @@ fn a_write_also_evicts_the_listing_adopted_from_a_similar_query() {
 }
 
 #[test]
+fn cached_listings_stay_within_the_byte_budget() {
+    const CONTENT_BYTES: usize = 4096;
+    let mut ctx = test_ctx();
+    for i in 0..12 {
+        let filler = "x".repeat(CONTENT_BYTES);
+        create_sample_memory(&ctx, &format!("budget listing {i} {filler}"), "budget");
+    }
+    // Each `limit` has its own cache key, so every search caches a listing.
+    let search = |ctx: &handlers::HandlerContext, limit: usize| {
+        let params = json!({
+            "query": "budget listing", "strategy": "hybrid", "workspace": "default",
+            "limit": limit,
+        });
+        let found = search::memory_search(ctx, params);
+        assert_eq!(hit_ids(&found).len(), limit, "{found}");
+    };
+
+    search(&ctx, 1);
+    let one = ctx.search_cache.stats().bytes_used;
+    assert!(
+        one > 6 * CONTENT_BYTES,
+        "the whole window counts, not just the page: {one}"
+    );
+
+    let max_bytes = 2 * one + one / 2;
+    ctx.search_cache = Arc::new(SearchResultCache::new(AdaptiveCacheConfig {
+        max_bytes,
+        ..Default::default()
+    }));
+    for limit in 1..=8 {
+        search(&ctx, limit);
+        assert!(ctx.search_cache.stats().bytes_used <= max_bytes, "{limit}");
+    }
+
+    let stats = search::search_cache_stats(&ctx, json!({}));
+    assert_eq!(stats["entries"], 2, "{stats}");
+    assert_eq!(stats["evictions"], 6, "{stats}");
+    assert_eq!(stats["max_bytes"], max_bytes, "{stats}");
+}
+
+#[test]
+fn an_adopted_listing_expires_together_with_its_source() {
+    use std::time::Duration;
+
+    let mut ctx = test_ctx();
+    ctx.embedder = Arc::new(CountingEmbedder {
+        dimensions: ctx.embedder.dimensions(),
+        calls: 0.into(),
+    });
+    ctx.search_cache = Arc::new(SearchResultCache::new(AdaptiveCacheConfig {
+        ttl_seconds: 2,
+        ..Default::default()
+    }));
+    create_sample_memory(&ctx, "short lived listing", "ttl");
+    let search = |query: &str| {
+        let params = json!({"query": query, "strategy": "hybrid", "workspace": "default"});
+        let found = search::memory_search(&ctx, params);
+        assert_eq!(hit_ids(&found).len(), 1, "{query}: {found}");
+    };
+
+    search("source listing");
+    std::thread::sleep(Duration::from_millis(1000));
+    search("adopting listing");
+    let adopted = ctx.search_cache.stats();
+    assert_eq!(adopted.semantic_hits, 1);
+
+    // Past the source's TTL, but well within one counted from the adoption.
+    std::thread::sleep(Duration::from_millis(1100));
+    search("adopting listing");
+    assert_eq!(ctx.search_cache.stats().hits, adopted.hits, "recomputed");
+}
+
+/// Cosine similarity between a text starting with "near" and any other one:
+/// above the initial 0.90 threshold of `test_ctx`, below the 0.91 that one
+/// negative feedback leads to.
+const NEAR_SIMILARITY: f32 = 0.905;
+
+struct NearEmbedder {
+    dimensions: usize,
+}
+
+impl Embedder for NearEmbedder {
+    fn embed(&self, text: &str) -> engram::error::Result<Vec<f32>> {
+        let mut vector = vec![0.0; self.dimensions];
+        if text.starts_with("near") {
+            vector[0] = NEAR_SIMILARITY;
+            vector[1] = (1.0 - NEAR_SIMILARITY * NEAR_SIMILARITY).sqrt();
+        } else {
+            vector[0] = 1.0;
+        }
+        Ok(vector)
+    }
+
+    fn dimensions(&self) -> usize {
+        self.dimensions
+    }
+
+    fn model_name(&self) -> &str {
+        "near-similarity-test"
+    }
+}
+
+#[test]
+fn negative_feedback_rechecks_adoptions_across_filters_in_the_workspace() {
+    let mut ctx = test_ctx();
+    ctx.embedder = Arc::new(NearEmbedder {
+        dimensions: ctx.embedder.dimensions(),
+    });
+    for i in 0..3 {
+        create_sample_memory(&ctx, &format!("feedback listing {i}"), "tagged");
+    }
+    let search = |query: &str, tags: Value| {
+        let params = json!({
+            "query": query, "strategy": "hybrid", "workspace": "default",
+            "limit": 2, "tags": tags,
+        });
+        let found = search::memory_search(&ctx, params);
+        assert_eq!(hit_ids(&found).len(), 2, "{query}: {found}");
+    };
+    let hits = || {
+        let stats = ctx.search_cache.stats();
+        (stats.exact_hits, stats.semantic_hits)
+    };
+
+    for tags in [json!(null), json!(["tagged"])] {
+        search("feedback listing", tags.clone());
+        search("near feedback listing", tags);
+    }
+    assert_eq!(hits(), (0, 2), "both filter sets adopted");
+    search("near feedback listing", json!(null));
+    assert_eq!(hits(), (1, 2), "the adopted listing answers repeats");
+
+    let feedback = search::search_cache_feedback(
+        &ctx,
+        json!({"query": "near feedback listing", "positive": false, "workspace": "default"}),
+    );
+    assert_eq!(feedback["recorded"], true, "{feedback}");
+    assert_eq!(ctx.search_cache.stats().entries, 2);
+
+    search("near feedback listing", json!(null));
+    assert_eq!(
+        hits(),
+        (1, 2),
+        "searched again under the stricter threshold"
+    );
+    search("near feedback listing", json!(["tagged"]));
+    assert_eq!(
+        hits(),
+        (1, 2),
+        "the tagged variant also rechecks similarity"
+    );
+}
+
+#[test]
 fn shallow_pages_without_rerank_match_the_full_window_and_keep_the_project_boost() {
     let ctx = test_ctx();
     for i in 0..30 {

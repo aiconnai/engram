@@ -8,7 +8,7 @@
 
 #![cfg(feature = "duckdb-graph")]
 
-use engram::graph::duckdb_graph::TemporalGraph;
+use engram::graph::duckdb_graph::{PathStep, TemporalGraph};
 use rusqlite::Connection as SqliteConnection;
 
 // ---------------------------------------------------------------------------
@@ -556,5 +556,152 @@ fn test_graph_diff_between_timestamps() {
         "'stable' must not appear in removed"
     );
 
+    cleanup(&path);
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: Recursive traversal honours scope and validity on every hop
+// ---------------------------------------------------------------------------
+
+/// Reduce traversal results to comparable `(depth, path)` pairs.
+fn depth_and_path(steps: &[PathStep]) -> Vec<(i32, &str)> {
+    steps.iter().map(|s| (s.depth, s.path.as_str())).collect()
+}
+
+/// Out-of-scope and expired edges must neither appear in a traversal nor act
+/// as a bridge to nodes behind them, in the first hop or in recursive hops.
+///
+/// Graph (org_a and open unless noted):
+///   10 -[leads]-> 20 -[owns]-> 30 -[uses]-> 40 -[feeds]-> 50
+///   10 -[foreign_start]--> 40                          (org_b)
+///   20 -[foreign_bridge]-> 60 -[after_foreign]-> 70    (first edge: org_b)
+///   10 -[expired_start]--> 50                          (expired)
+///   20 -[expired_bridge]-> 80 -[after_expired]-> 90    (first edge: expired)
+///
+/// No node ID is a substring of another and relation names have no digits:
+/// cycle prevention matches IDs as text, so it cannot hide a leaked edge here.
+#[test]
+fn test_recursive_traversal_excludes_foreign_and_expired_edges() {
+    const ORG_A: &str = "global/org_a";
+    const ORG_A_TEAM: &str = "global/org_a/team";
+    const ORG_B: &str = "global/org_b";
+    const EXPIRED: Option<&str> = Some("2024-02-01");
+
+    let path = tmp_path("recursive_scope_validity");
+    cleanup(&path);
+
+    {
+        let conn = setup_test_db(&path);
+        for (from_id, to_id, relation, valid_to, scope) in [
+            (10, 20, "leads", None, ORG_A),
+            (20, 30, "owns", None, ORG_A_TEAM),
+            (30, 40, "uses", None, ORG_A),
+            (40, 50, "feeds", None, ORG_A_TEAM),
+            (10, 40, "foreign_start", None, ORG_B),
+            (20, 60, "foreign_bridge", None, ORG_B),
+            (60, 70, "after_foreign", None, ORG_A),
+            (10, 50, "expired_start", EXPIRED, ORG_A),
+            (20, 80, "expired_bridge", EXPIRED, ORG_A),
+            (80, 90, "after_expired", None, ORG_A),
+        ] {
+            insert_edge(
+                &conn,
+                from_id,
+                to_id,
+                relation,
+                "2024-01-01",
+                valid_to,
+                1.0,
+                scope,
+            );
+        }
+    }
+
+    let graph = TemporalGraph::new(&path).expect("TemporalGraph::new");
+
+    // Exact result: every expected node is reached and nothing else leaks in.
+    // The depth limit exceeds the chain, so it cannot be what hides a leak.
+    let neighbors = graph
+        .find_neighbors(ORG_A, 10, 8)
+        .expect("find_neighbors from 10");
+    assert_eq!(
+        depth_and_path(&neighbors),
+        [
+            (1, "10 -[leads]-> 20"),
+            (2, "10 -[leads]-> 20 -[owns]-> 30"),
+            (3, "10 -[leads]-> 20 -[owns]-> 30 -[uses]-> 40"),
+            (
+                4,
+                "10 -[leads]-> 20 -[owns]-> 30 -[uses]-> 40 -[feeds]-> 50"
+            ),
+        ],
+        "only the open org_a chain should be reachable from 10"
+    );
+
+    // The four-hop path is the only one: both shortcuts to it are ignored.
+    let connection = graph
+        .find_connection(ORG_A, 10, 50, 4)
+        .expect("find_connection 10->50 at the hop limit");
+    assert_eq!(
+        depth_and_path(&connection),
+        [(
+            4,
+            "10 -[leads]-> 20 -[owns]-> 30 -[uses]-> 40 -[feeds]-> 50"
+        )],
+        "10->50 should use only the open org_a chain"
+    );
+    let below_limit = graph
+        .find_connection(ORG_A, 10, 50, 3)
+        .expect("find_connection 10->50 below the hop limit");
+    assert!(
+        below_limit.is_empty(),
+        "a four-hop path must not be returned with max_hops = 3"
+    );
+
+    // Nodes behind a filtered bridge are unreachable from 10, although the
+    // edge after each bridge is itself traversable in org_a.
+    for (bridge, target, visible_edge) in [
+        (60, 70, "60 -[after_foreign]-> 70"),
+        (80, 90, "80 -[after_expired]-> 90"),
+    ] {
+        let blocked = graph
+            .find_connection(ORG_A, 10, target, 8)
+            .expect("find_connection across a filtered bridge");
+        assert!(
+            blocked.is_empty(),
+            "node {} must not be reachable through {}; got {:?}",
+            target,
+            bridge,
+            depth_and_path(&blocked)
+        );
+
+        let beyond = graph
+            .find_connection(ORG_A, bridge, target, 8)
+            .expect("find_connection after the bridge");
+        assert_eq!(depth_and_path(&beyond), [(1, visible_edge)]);
+    }
+
+    // Control: widening the scope opens the org_b bridge, so scope alone
+    // blocked it above.
+    let widened = graph
+        .find_connection("global", 10, 70, 8)
+        .expect("find_connection 10->70 in the parent scope");
+    assert_eq!(
+        depth_and_path(&widened),
+        [(
+            3,
+            "10 -[leads]-> 20 -[foreign_bridge]-> 60 -[after_foreign]-> 70"
+        )],
+        "the parent scope should cross the org_b bridge"
+    );
+
+    // Control: both expired edges are stored and were active in the past.
+    let snapshot = graph
+        .snapshot_at(ORG_A, "2024-01-15")
+        .expect("snapshot before expiry");
+    let closed = snapshot.iter().filter(|e| e.valid_to.is_some()).count();
+    assert_eq!(closed, 2, "both expired edges should be in the fixture");
+
+    drop(graph);
     cleanup(&path);
 }

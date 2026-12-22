@@ -899,6 +899,66 @@ fn small_result_sets_share_the_reranked_score_scale() {
     }
 }
 
+/// Near-equal keyword hits must not be driven apart by reranking, and a third
+/// hit must not change the scores of the first two.
+#[test]
+fn close_keyword_hits_keep_close_scores_after_reranking() {
+    let ctx = context();
+    let create = |workspace: &str, content: String| {
+        ctx.storage
+            .with_transaction(|conn| {
+                create_memory(
+                    conn,
+                    &CreateMemoryInput {
+                        content,
+                        workspace: Some(workspace.to_owned()),
+                        ..Default::default()
+                    },
+                )
+            })
+            .expect("probe memory must be valid");
+    };
+    // BM25 separates hits only if the term is rare in the whole index
+    for index in 0..20 {
+        create("noise", format!("background note number {index}"));
+    }
+    for (workspace, fillers) in [("pair", &[0, 1][..]), ("trio", &[0, 1, 20][..])] {
+        for &count in fillers {
+            let content = format!("closeprobe entry{}", " filler".repeat(count));
+            create(workspace, content);
+        }
+    }
+    let search = |workspace: &str| -> Vec<(f64, f64)> {
+        let params = json!({
+            "query": "closeprobe",
+            "workspace": workspace,
+            "strategy": "keyword",
+            "explain": true,
+            "skip_cache": true
+        });
+        let response = handlers::dispatch(&ctx, "memory_search", params);
+        result_array(&response)
+            .unwrap_or_else(|| panic!("search returned {response}"))
+            .iter()
+            .map(|result| {
+                let raw = &result["rerank_info"]["original_score"];
+                let score = &result["score"];
+                (raw.as_f64().expect("raw"), score.as_f64().expect("score"))
+            })
+            .collect()
+    };
+
+    let (pair, trio) = (search("pair"), search("trio"));
+    assert_eq!((pair.len(), trio.len()), (2, 3), "{pair:?} {trio:?}");
+    let [(best_raw, best), (close_raw, close)] = [pair[0], pair[1]];
+    assert!(best_raw > close_raw, "distinct search scores: {pair:?}");
+    assert!(close_raw > 0.95 * best_raw, "close search scores: {pair:?}");
+    assert!(best >= close && close > 0.95 * best, "{pair:?}");
+    for (alone, with_third) in pair.iter().zip(&trio) {
+        assert!((alone.1 - with_third.1).abs() < 1e-6, "{pair:?} {trio:?}");
+    }
+}
+
 /// Computes the candidate metrics and prints exactly one
 /// `ENGRAM_RETRIEVAL_EVAL_JSON=<json>` line for `scripts/run-quality-candidate.py`.
 ///

@@ -19,7 +19,11 @@ package registries, and dated external sources.
 - Python and TypeScript expose additional search options. Legacy federation helpers operate locally. Scope search honors explicit non-negative limits, rejects invalid limits and treats null or omission as unbounded.
 - The six Python `federation_*` methods (`federation_add_peer`, `federation_remove_peer`, `federation_list_peers`, `federation_search`, `federation_share`, `federation_sync_status`) emit `DeprecationWarning` on each call. Code or tests run with `-W error` now fail there. Each message names the local MCP tool behind the method. The Python SDK has no public replacement methods, so filter the warning if you still need the call.
 - On a cache miss, `memory_search` retrieves a window of at least 200 candidates even for small pages, and hybrid fusion requests twice that window from each of keyword and vector search. Tags and policies load in batches. Selective filters can route directly to exact vector search. Latency depends on filter selectivity and corpus size.
-- Entity matching preserves names such as C++, C# and .NET and recognizes unspaced CJK text. Result sets with one or two hits use the same normalized score scale as larger sets and keep their order.
+- Heuristic reranking divides non-negative retrieval scores by the best positive score in the window, preserving the relative gap between close matches. If any score is negative, the minimum becomes the zero point. One or two hits keep their order. Recheck absolute thresholds after upgrading.
+- Entity matching recognizes unspaced CJK text and names inside dotted paths such as `.github/workflows` and `.env`.
+- The search cache defaults to 64 MiB of estimated entry data and 1,000 entries, whichever limit is reached first. Oversized entries are skipped. Adopted semantic listings keep the source expiration time. Negative feedback discards all adopted variants of the same query in the specified workspace so the next lookup rechecks similarity.
+- HNSW uses a bounded selectivity estimate to avoid graph searches unlikely to yield enough filtered candidates.
+- DuckDB graph connections disable `common_subplan` to keep recursive traversal over attached SQLite tables working with DuckDB 1.5.6.
 - Entity matching during reranking distinguishes `C++`, `C#` and `.NET` from the ordinary words `C` and `net`.
 - Keyword search loads tags for its hits in batches instead of one query per hit.
 

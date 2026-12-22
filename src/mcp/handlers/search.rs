@@ -203,8 +203,9 @@ const MAX_RETRIEVAL_DEPTH: i64 = i64::MAX / 16;
 /// The semantic cache may answer a first page with the ordering of a similar
 /// query. Later pages then follow that same ordering ([`CacheSlot`]), with two
 /// exceptions, both avoided by sending `skip_cache: true` on every page:
-/// - the cached ordering is gone before the next page is requested (TTL,
-///   capacity, a cache clear, or a write, even one that changes no result);
+/// - the cached ordering is gone before the next page is requested (TTL, entry
+///   or byte capacity, a cache clear, negative feedback, or a write, even one
+///   that changes no result);
 /// - the pages do not share one `limit`.
 ///
 /// A page computed while the query embedding fails is keyword-only, so it does
@@ -283,7 +284,8 @@ fn retain_page<T>(items: &mut Vec<T>, limit: i64, offset: i64) {
 /// embed the query therefore cache a *listing*, the whole ordered window, and
 /// slice every page with the same `limit` out of it. Only a first page may adopt
 /// the listing of a similar query. The adopted listing is then stored under the
-/// adopting query, where its later pages find it.
+/// adopting query, where its later pages find it until the original would have
+/// expired or the adopting query gets negative feedback.
 ///
 /// Keyword searches and pages past the window are cached as exact single pages.
 struct CacheSlot {
@@ -337,12 +339,7 @@ impl CacheSlot {
         if self.offset > 0 || !self.is_listing {
             return None;
         }
-        let rows = cache.get_semantic(embedding, &self.key)?;
-        let page = rows.iter().take(as_len(self.limit)).cloned().collect();
-        // Without an embedding the adopted listing only answers this query, so
-        // similarity never chains from one query to the next.
-        cache.put(query, None, self.key.clone(), rows);
-        Some(page)
+        cache.adopt_semantic(query, embedding, &self.key, as_len(self.limit))
     }
 
     /// Store freshly ranked `rows`, given from rank 1.
