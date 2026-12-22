@@ -52,7 +52,89 @@ export interface SearchOptions {
   includeArchived?: boolean;
   filter?: Record<string, unknown>;
   global?: boolean;
+  /** Minimum relevance score. Server default: 0.1. */
+  minScore?: number;
+  /** Include transcript chunk memories (excluded by default). */
+  includeTranscripts?: boolean;
+  /** Force a search strategy. `keyword`/`semantic` alias the `_only` forms. */
+  strategy?:
+    | "auto"
+    | "keyword"
+    | "keyword_only"
+    | "semantic"
+    | "semantic_only"
+    | "hybrid";
+  /** Changes the decoded result from `SearchResult[]` to {@link SearchResponse}. */
+  explain?: boolean;
+  /**
+   * Bypass search cache reads and writes. Read by the server handler; older
+   * servers may not list `skip_cache` in the `memory_search` catalog schema.
+   */
+  skipCache?: boolean;
+  /** Apply reranking. Server default: true. */
+  rerank?: boolean;
+  rerankStrategy?: "none" | "heuristic" | "multi_signal";
+  /** Rerank by memory policy retrieval priority. */
+  policyRerank?: boolean;
+  /** Include policy score and reason; needs `policyRerank`. */
+  policyExplain?: boolean;
 }
+
+/** A memory as serialized inside a search hit. */
+export interface SearchMemory {
+  id: number;
+  content: string;
+  type: string;
+  tags: string[];
+  metadata: Record<string, unknown>;
+  importance: number;
+  workspace: string;
+  tier: string;
+  created_at: string;
+  updated_at: string;
+  [field: string]: unknown;
+}
+
+export interface SearchMatchInfo {
+  strategy: "keyword_only" | "semantic_only" | "hybrid";
+  matched_terms: string[];
+  highlights: string[];
+  semantic_score: number | null;
+  keyword_score: number | null;
+}
+
+/** One `memory_search` hit (wire field names). */
+export interface SearchResult {
+  memory: SearchMemory;
+  score: number;
+  match_info: SearchMatchInfo;
+  /** Present for `global` searches. */
+  workspace?: string;
+  /** Present with `explain` when results were reranked. */
+  rerank_info?: Record<string, unknown>;
+  /** Present with `policyRerank` and `policyExplain`. */
+  policy?: {
+    score: number;
+    blended_score: number;
+    reason: string;
+    version: string;
+    source: string;
+  };
+}
+
+/** Decoded `memory_search` result when `explain` is true. */
+export interface SearchResponse {
+  degraded?: {
+    reason: "query_embedding_failed";
+    fallback_strategy: "keyword_only";
+  };
+  results: SearchResult[];
+  reranked: boolean;
+  strategy: string;
+}
+
+/** Decoded `memory_search` result (JSON inside the MCP envelope). */
+export type SearchPayload = SearchResult[] | SearchResponse;
 
 export interface PalaceNavigateOptions {
   workspace?: string;

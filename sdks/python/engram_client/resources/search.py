@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from .base import ResourceMixin
+from .base import ResourceMixin, warn_deprecated, warn_ignored
 
 
 class SearchMixin(ResourceMixin):
-    """Hybrid search, council orchestration, cache, feedback, and federation operations."""
+    """Hybrid search, council orchestration, cache, feedback, and agent sharing.
+
+    The ``federation_*`` methods are deprecated: the server has no federation.
+    """
 
     # -- Search & Digest --
 
@@ -82,7 +85,21 @@ class SearchMixin(ResourceMixin):
         workspace: str | None = None,
         filter_: dict[str, Any] | None = None,
         include_archived: bool | None = None,
-    ) -> dict[str, Any]:
+        min_score: float | None = None,
+        tags: list[str] | None = None,
+        memory_type: str | None = None,
+        workspaces: list[str] | None = None,
+        tier: str | None = None,
+        include_transcripts: bool | None = None,
+        strategy: str | None = None,
+        explain: bool | None = None,
+        skip_cache: bool | None = None,
+        rerank: bool | None = None,
+        rerank_strategy: str | None = None,
+        policy_rerank: bool | None = None,
+        policy_explain: bool | None = None,
+        global_: bool | None = None,
+    ) -> list[dict[str, Any]] | dict[str, Any]:
         """Hybrid search (BM25 + vector + fuzzy).
 
         Accepts the same ``filter_`` syntax as :meth:`list` for advanced
@@ -96,6 +113,31 @@ class SearchMixin(ResourceMixin):
             filter_: Advanced metadata filter.
             include_archived: Include archived memories. Omitted when ``None``, so the
                 server default (excluded) applies.
+            min_score: Minimum score (server default 0.1).
+            tags: Filter by tags.
+            memory_type: Filter by memory type.
+            workspaces: Filter by several workspaces.
+            tier: ``"permanent"`` or ``"daily"``.
+            include_transcripts: Include transcript chunks (server default: excluded).
+            strategy: ``"auto"``, ``"keyword"``, ``"keyword_only"``, ``"semantic"``,
+                ``"semantic_only"`` or ``"hybrid"``.
+            explain: Include match explanations. Changes the response shape (see
+                Returns) and bypasses the result cache.
+            skip_cache: Bypass the result cache for this request. Read by the
+                server handler; servers whose ``memory_search`` schema does not
+                list it honor it all the same.
+            rerank: Rerank results (server default: true).
+            rerank_strategy: ``"none"``, ``"heuristic"`` or ``"multi_signal"``.
+            policy_rerank: Add the memory-policy rerank layer.
+            policy_explain: Include policy score and reason; needs ``policy_rerank``.
+            global_: Search all workspaces (sent as ``global``).
+
+        All options from ``min_score`` on are omitted when ``None``.
+
+        Returns:
+            A list of hits (``memory``, ``score``, ``match_info``). With
+            ``explain=True``, a dict ``{"results": [...], "reranked": bool,
+            "strategy": str}`` instead.
         """
         params: dict[str, Any] = {"query": query, "limit": limit}
         if offset is not None:
@@ -104,8 +146,24 @@ class SearchMixin(ResourceMixin):
             params["workspace"] = workspace
         if filter_ is not None:
             params["filter"] = filter_
-        if include_archived is not None:
-            params["include_archived"] = include_archived
+        optional: dict[str, Any] = {
+            "include_archived": include_archived,
+            "min_score": min_score,
+            "tags": tags,
+            "memory_type": memory_type,
+            "workspaces": workspaces,
+            "tier": tier,
+            "include_transcripts": include_transcripts,
+            "strategy": strategy,
+            "explain": explain,
+            "skip_cache": skip_cache,
+            "rerank": rerank,
+            "rerank_strategy": rerank_strategy,
+            "policy_rerank": policy_rerank,
+            "policy_explain": policy_explain,
+            "global": global_,
+        }
+        params.update({key: value for key, value in optional.items() if value is not None})
         return await self._mcp_call("memory_search", params)
 
     async def memory_council(
@@ -220,7 +278,25 @@ class SearchMixin(ResourceMixin):
         metadata: dict[str, Any] | None = None,
         namespaces: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Register a remote Engram instance as a federation peer."""
+        """Deprecated: register an agent in the local agent registry.
+
+        The server has no federation. This calls ``agent_register``, which
+        creates or updates an agent record; it does not contact a remote
+        instance. ``api_key`` is never sent. ``url`` is only used as the
+        ``agent_id`` when ``agent_id`` and ``name`` are omitted.
+        """
+        warn_deprecated(
+            "federation_add_peer() is deprecated: there is no federation; it only "
+            "registers a local agent (agent_register)"
+        )
+        if url:
+            warn_ignored(
+                "federation_add_peer",
+                "url",
+                "no connection is made; it only stands in for a missing agent_id/name",
+            )
+        if api_key:
+            warn_ignored("federation_add_peer", "api_key", "it is never sent to the server")
         resolved_id = agent_id or name or url or "default"
         params: dict[str, Any] = {"agent_id": resolved_id}
         resolved_name = display_name or name
@@ -240,28 +316,48 @@ class SearchMixin(ResourceMixin):
         *,
         agent_id: str | None = None,
     ) -> dict[str, Any]:
-        """Remove a federation peer by ID."""
+        """Deprecated: deactivate an agent in the local agent registry.
+
+        Calls ``agent_deregister`` (soft delete: status becomes ``inactive``).
+        """
+        warn_deprecated(
+            "federation_remove_peer() is deprecated: there is no federation; it only "
+            "deactivates a local agent (agent_deregister)"
+        )
         return await self._mcp_call(
             "agent_deregister",
             {"agent_id": agent_id or peer_id or "default"},
         )
 
     async def federation_list_peers(self) -> dict[str, Any]:
-        """List all registered federation peers."""
+        """Deprecated: list the agents in the local agent registry (``agent_list``)."""
+        warn_deprecated(
+            "federation_list_peers() is deprecated: there is no federation; it only "
+            "lists local agents (agent_list)"
+        )
         return await self._mcp_call("agent_list", {})
 
     async def federation_search(
         self,
         query: str = "default",
         *,
-        limit: int = 10,
+        limit: int | None = None,
         scope_path: str | None = None,
     ) -> dict[str, Any]:
-        """Search memories across all federation peers."""
-        return await self._mcp_call(
-            "scope_search",
-            {"query": query or "default", "scope_path": scope_path or "global"},
+        """Deprecated: substring search within a local scope (``scope_search``).
+
+        No peer is queried. Matches memories in ``scope_path`` (default
+        ``"global"``) and its ancestor scopes, and returns ``scope_path``,
+        ``query``, ``memory_ids`` and ``count``. ``limit`` bounds the number of returned IDs.
+        """
+        warn_deprecated(
+            "federation_search() is deprecated: no peer is queried; it only runs a "
+            "local substring search by scope (scope_search)"
         )
+        params: dict[str, Any] = {"query": query or "default", "scope_path": scope_path or "global"}
+        if limit is not None:
+            params["limit"] = limit
+        return await self._mcp_call("scope_search", params)
 
     async def federation_share(
         self,
@@ -272,7 +368,14 @@ class SearchMixin(ResourceMixin):
         to_agent: str | None = None,
         message: str | None = None,
     ) -> dict[str, Any]:
-        """Share a local memory with a specific federation peer."""
+        """Deprecated: share a memory with another local agent (``memory_share``).
+
+        Records a share that the recipient can poll; nothing leaves the server.
+        """
+        warn_deprecated(
+            "federation_share() is deprecated: there is no federation; it only shares "
+            "a memory between local agents (memory_share)"
+        )
         params: dict[str, Any] = {
             "memory_id": memory_id,
             "from_agent": from_agent,
@@ -283,5 +386,12 @@ class SearchMixin(ResourceMixin):
         return await self._mcp_call("memory_share", params)
 
     async def federation_sync_status(self) -> dict[str, Any]:
-        """Get the synchronization status for all federation peers."""
+        """Deprecated: get the cloud sync status (``memory_sync_status``).
+
+        Reports nothing about peers.
+        """
+        warn_deprecated(
+            "federation_sync_status() is deprecated: there is no federation; it only "
+            "reports cloud sync status (memory_sync_status)"
+        )
         return await self._mcp_call("memory_sync_status", {})

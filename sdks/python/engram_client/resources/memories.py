@@ -339,7 +339,9 @@ class MemoriesMixin(ResourceMixin):
         workspace: str | None = None,
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Run one gardening cycle: prune, merge, and promote memories."""
+        """Run a gardening cycle, or return a preview report when dry_run is true."""
+        if dry_run:
+            return await self.garden_preview(workspace=workspace)
         params: dict[str, Any] = {}
         if workspace is not None:
             params["workspace"] = workspace

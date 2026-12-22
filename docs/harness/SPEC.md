@@ -473,3 +473,7 @@ Após o merge da PR `#290` (`2cda17b1`) em `main` e dry-runs verdes de `v0.24.1`
 Após o merge da PR `#291` (`e97b6551`) em `main` e dry-runs verdes de `v0.24.1` (`50526643444`, `50526645972`), o owner autorizou (`1`, chat, `2026-12-19`) abrir PR rápida pré-tag sobre `origin/main` (`e97b6551`), validando e parando antes do merge:
 - **Escopo autorizado**: mover as entregas de `#290` e `#291` de `## [Unreleased]` para `## [0.24.1] - 2026-12-19` em `CHANGELOG.md` (incluindo entrada em `Version History`), atualizar `observed_utc` em `docs/releases/channel-matrix.toml` via `bump-version.py --refresh-matrix` (após re-observação read-only dos canais), reconciliar `docs/releases/v0.24.1-readiness.md` e manter `crates/engram-types/Cargo.toml` em `0.24.0`.
 - **Fora de escopo / pendências preservadas**: código Rust, manifests, lockfiles, SDKs, workflows, `docs/harness/bin/*`, merge em `main`, assinatura/push da tag `v0.24.1`, criação de GitHub Release, publicação externa em `crates.io`/PyPI/npm/Homebrew e receipts humanos `H1` permanecem **excluídos/pendentes** (nunca fabricados).
+
+## Busca e SDKs (2026-12-21)
+
+O owner solicitou correções no ranking, paginação, cache, seleção vetorial e contratos MCP e SDK, incluindo a simulação de manutenção. O [canvas de busca](./canvas/2026-12-21-search-sdk-fixes.md) registra os limites de paginação e o custo da busca filtrada. Commit, push da branch e abertura de PR dependem de revisão independente Sonnet 5.6 medium e CI verde. Merge, tag e release ficam fora do escopo.

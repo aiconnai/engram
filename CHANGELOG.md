@@ -12,6 +12,18 @@ package registries, and dated external sources.
 
 ## [Unreleased]
 
+### Changed
+
+- Search normalizes original scores within the reranking window and rewards entity links only when a name or alias matches the query. Recalibrate absolute score thresholds. The retrieval filter `min_score` runs before reranking, so the returned score can be lower.
+- Heuristic and multi-signal reranking reorder at most the first 100 hits and preserve the tail. Pages ending within the first 200 results share a candidate window. Deeper pages can shift as the window expands.
+- Python and TypeScript expose additional search options. Legacy federation helpers operate locally. Scope search honors explicit non-negative limits, rejects invalid limits and treats null or omission as unbounded.
+
+### Fixed
+
+- Failed query embeddings fall back to uncached keyword results. With `explain`, the response includes the degradation reason.
+- Vector search loads content and tags for finalists in one snapshot and checks incomplete filtered HNSW results against exact search when candidates remain unexamined. Selective filters can make this slower than exact search alone. In a synthetic debug run with five eligible hits among 4,109 two-dimensional vectors, median vector search time was 31.0 ms with HNSW plus fallback versus 0.13 ms for exact search alone. See the [test conditions](docs/harness/canvas/2026-12-21-search-sdk-fixes.md#selective-hnsw-fallback).
+- Python `garden(dry_run=True)` and TypeScript `garden({ dryRun: true })` return the preview report instead of applying changes. Its shape differs from the maintenance result.
+
 ## [0.24.1] - 2026-12-19
 
 Patch release over `v0.24.0` (`f4be2c401789917c0bb1d27469ac0d992d8d712d`) covering security advisories, `StorageLock` and runtime lifecycle hardening, watcher/sync/deduplication/decay/maintenance reliability, and `chrono`/`duckdb` feature hygiene. External registry publication (`crates.io`, PyPI, npm, Homebrew) remains a separate per-channel release-owner decision.

@@ -35,6 +35,7 @@ const CORPUS_JSON: &str = include_str!("fixtures/retrieval_quality/corpus.json")
 const CANDIDATE_CORPUS_JSON: &str =
     include_str!("fixtures/retrieval_quality/candidate_corpus.json");
 const BASELINE_JSON: &str = include_str!("fixtures/retrieval_quality/baseline.json");
+const CANDIDATE_FLOORS_JSON: &str = include_str!("../docs/quality/candidate-floors.json");
 
 #[derive(Clone, Deserialize)]
 struct Corpus {
@@ -208,7 +209,14 @@ struct EvalReport {
     misses: Vec<String>,
 }
 
+/// Evaluation of raw retrieval (`rerank: false`), which the committed baseline
+/// and floors were measured with.
 fn evaluate_report(corpus: &Corpus, mode: Mode) -> EvalReport {
+    evaluate_report_with_rerank(corpus, mode, false)
+}
+
+/// `rerank: true` measures what clients get by default (heuristic strategy).
+fn evaluate_report_with_rerank(corpus: &Corpus, mode: Mode, rerank: bool) -> EvalReport {
     let ctx = context();
     let mut ids = HashMap::new();
 
@@ -287,7 +295,7 @@ fn evaluate_report(corpus: &Corpus, mode: Mode) -> EvalReport {
             "query": effective_query,
             "workspace": query.workspace,
             "limit": 10,
-            "rerank": false,
+            "rerank": rerank,
             "skip_cache": true
         });
         if let Some(tier) = &query.tier {
@@ -734,10 +742,82 @@ fn candidate_evaluator_reports_missing_relevant_memory_as_miss_not_violation() {
 fn candidate_evaluation_is_deterministic() {
     let corpus = candidate_corpus();
     for mode in Mode::ALL {
-        let first = evaluate_report(&corpus, mode);
-        let second = evaluate_report(&corpus, mode);
-        assert_eq!(first.metrics, second.metrics, "{} drifted", mode.name());
+        for rerank in [false, true] {
+            let first = evaluate_report_with_rerank(&corpus, mode, rerank);
+            let second = evaluate_report_with_rerank(&corpus, mode, rerank);
+            assert_eq!(
+                first.metrics,
+                second.metrics,
+                "{} drifted (rerank={rerank})",
+                mode.name()
+            );
+        }
     }
+}
+
+/// Accepted floors for `corpus` and `mode` from `docs/quality/candidate-floors.json`.
+fn accepted_floors(corpus: &Corpus, mode: Mode) -> Metrics {
+    let document: Value = serde_json::from_str(CANDIDATE_FLOORS_JSON).expect("valid floors");
+    let entry = document["corpora"]
+        .as_array()
+        .expect("floors corpora")
+        .iter()
+        .find(|entry| entry["name"] == corpus.name && entry["version"] == corpus.version)
+        .expect("floors entry for the corpus");
+    let floor = |metric: &str| {
+        entry["floors"][mode.name()][metric]
+            .as_f64()
+            .unwrap_or_else(|| panic!("{}: missing floor {metric}", mode.name()))
+    };
+    Metrics {
+        recall_at_10: floor("recall@10"),
+        mrr: floor("mrr"),
+        ndcg_at_10: floor("ndcg@10"),
+    }
+}
+
+/// The default mode (`rerank: true`) must not rank worse than raw retrieval.
+///
+/// The floors are the ones accepted for `rerank: false`, reused as a lower
+/// bound: they are not measurements of the reranked mode. Calibrate dedicated
+/// floors from the metrics this test prints (`--nocapture`).
+#[test]
+fn default_rerank_does_not_regress_retrieval_quality() {
+    const TOLERANCE: f64 = 1e-9;
+
+    let mut failures = Vec::new();
+    for corpus_json in [CORPUS_JSON, CANDIDATE_CORPUS_JSON] {
+        let corpus: Corpus = serde_json::from_str(corpus_json).expect("valid corpus fixture");
+        for mode in Mode::ALL {
+            let raw = evaluate_report(&corpus, mode).metrics;
+            let report = evaluate_report_with_rerank(&corpus, mode, true);
+            let reranked = report.metrics;
+            let floors = accepted_floors(&corpus, mode);
+            let label = format!("{} [{}]", corpus.name, mode.name());
+            println!("{label}: rerank=false {raw:?}; rerank=true {reranked:?}");
+
+            failures.extend(report.violations.iter().map(|v| format!("{label}: {v}")));
+            for (source, bound) in [("rerank=false", raw), ("floor", floors)] {
+                for (metric, observed, minimum) in [
+                    ("mrr", reranked.mrr, bound.mrr),
+                    ("ndcg@10", reranked.ndcg_at_10, bound.ndcg_at_10),
+                ] {
+                    if observed + TOLERANCE < minimum {
+                        failures.push(format!(
+                            "{label}: {metric} {observed} is below {source} {minimum}"
+                        ));
+                    }
+                }
+            }
+            if reranked.recall_at_10 + TOLERANCE < floors.recall_at_10 {
+                failures.push(format!(
+                    "{label}: recall@10 {} is below floor {}",
+                    reranked.recall_at_10, floors.recall_at_10
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// Computes the candidate metrics and prints exactly one

@@ -350,3 +350,7 @@ pytest tests/
 ## License
 
 MIT
+
+## Search and scope limits
+
+The legacy `federation_search` method calls local `scope_search`. It returns matching IDs, newest first. Pass `limit` to cap the result count on servers supporting this option. Omit it to retrieve all matches. The federation helpers do not connect to remote peers.

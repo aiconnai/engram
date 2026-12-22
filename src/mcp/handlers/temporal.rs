@@ -280,7 +280,15 @@ pub fn scope_list(ctx: &HandlerContext, _params: Value) -> Value {
 /// - `query` (string, required) — substring search
 /// - `scope_path` (string, required) — target scope
 pub fn scope_search(ctx: &HandlerContext, params: Value) -> Value {
-    use crate::storage::scoping::{search_scoped, MemoryScope};
+    use crate::storage::scoping::{search_scoped_limited, MemoryScope};
+
+    let limit = match params.get("limit") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_i64() {
+            Some(n) if n >= 0 => Some(n),
+            _ => return json!({"error": "limit must be a non-negative integer"}),
+        },
+    };
 
     let query = match params.get("query").and_then(|v| v.as_str()) {
         Some(q) => q.to_string(),
@@ -299,7 +307,7 @@ pub fn scope_search(ctx: &HandlerContext, params: Value) -> Value {
 
     ctx.storage
         .with_connection(|conn| {
-            let ids = search_scoped(conn, &query, &scope)?;
+            let ids = search_scoped_limited(conn, &query, &scope, limit)?;
             Ok(json!({
                 "scope_path": scope_path,
                 "query": query,

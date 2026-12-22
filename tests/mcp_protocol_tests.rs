@@ -232,6 +232,9 @@ mod contract_matrix;
 #[path = "mcp_protocol_tests/create_outcomes.rs"]
 mod create_outcomes;
 
+#[path = "mcp_protocol_tests/search_contract.rs"]
+mod search_contract;
+
 // ---------------------------------------------------------------------------
 // Helper utilities
 // ---------------------------------------------------------------------------

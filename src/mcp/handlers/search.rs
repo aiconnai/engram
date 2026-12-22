@@ -176,6 +176,71 @@ fn enforce_search_options_workspace(
     Ok(())
 }
 
+/// Candidates `memory_search` retrieves and reranks for every page, however
+/// small. Covers the reranker's 100-candidate head and the pages behind it.
+const RETRIEVAL_WINDOW: i64 = 200;
+
+/// Ceiling on the retrieval depth: hybrid search multiplies it (2x for fusion,
+/// 3x for ANN candidates), so a saturated `i64::MAX` would overflow there.
+const MAX_RETRIEVAL_DEPTH: i64 = i64::MAX / 16;
+
+/// How many candidates to retrieve before reranking and slicing a page.
+///
+/// Fusion ranks and the reranked head both depend on this depth, so deriving it
+/// from the page would reorder results between pages. Guarantee: for unchanged
+/// data and options, every page with `offset + limit <= RETRIEVAL_WINDOW` is a
+/// slice of one single ordering, hence disjoint and without gaps. Past the
+/// window the depth grows with the page again: nothing is truncated, but
+/// hybrid, ANN or policy ordering may shift between pages, so an item can
+/// repeat or be missed there.
+fn retrieval_depth(limit: i64, offset: i64) -> i64 {
+    if limit <= 0 {
+        return 0;
+    }
+    limit
+        .saturating_add(offset.max(0))
+        .clamp(RETRIEVAL_WINDOW, MAX_RETRIEVAL_DEPTH)
+}
+
+/// Keep only the requested page of an already ordered result list.
+fn retain_page<T>(items: &mut Vec<T>, limit: i64, offset: i64) {
+    let as_len = |value: i64| usize::try_from(value.max(0)).unwrap_or(usize::MAX);
+    items.drain(..as_len(offset).min(items.len()));
+    items.truncate(as_len(limit));
+}
+
+/// Embed `query` when `strategy` needs a vector. The flag is `true` when it was
+/// needed but the provider failed, i.e. the search degrades to keyword-only.
+fn embed_query(
+    embedder: &dyn crate::embedding::Embedder,
+    query: &str,
+    strategy: SearchStrategy,
+) -> (Option<Vec<f32>>, bool) {
+    if strategy == SearchStrategy::KeywordOnly {
+        return (None, false);
+    }
+    match embedder.embed(query) {
+        Ok(embedding) => (Some(embedding), false),
+        Err(e) => {
+            tracing::warn!(
+                error = %crate::observability::redact::redacted(&e),
+                "Query embedding failed; search degraded to keyword-only and not cached"
+            );
+            (None, true)
+        }
+    }
+}
+
+/// Add the additive `degraded` field to an `explain` response, only when set.
+fn mark_degraded(response: &mut Value, degraded: bool) {
+    if degraded {
+        response["degraded"] = json!({
+            "reason": "query_embedding_failed",
+            "fallback_strategy": SearchStrategy::KeywordOnly
+        });
+    }
+}
+
 pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
     use crate::search::result_cache::CacheFilterParams;
 
@@ -286,9 +351,16 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
         }
     }
 
-    // Generate query embedding for similarity matching and hybrid search
-    let query_embedding = ctx.embedder.embed(query).ok();
+    // Resolve the strategy exactly as hybrid search does, so keyword queries
+    // never reach the provider.
+    let strategy = options
+        .strategy
+        .unwrap_or_else(|| crate::search::select_search_strategy(query));
+    let (query_embedding, degraded) = embed_query(&*ctx.embedder, query, strategy);
     let embedding_ref = query_embedding.as_deref();
+    // A degraded result must not outlive the outage: the exact-match tier would
+    // serve it without retrying the provider.
+    let store_in_cache = !skip_cache && !degraded;
 
     // Tier 2 Fast Path: Semantic similarity matching above adaptive threshold
     if !skip_cache {
@@ -306,10 +378,10 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
         }
     }
 
-    let requested_limit = options.limit.unwrap_or(20).max(0) as usize;
-    let requested_offset = options.offset.unwrap_or(0).max(0) as usize;
+    let requested_limit = options.limit.unwrap_or(20);
+    let requested_offset = options.offset.unwrap_or(0);
     let mut retrieval_options = options.clone();
-    retrieval_options.limit = Some(requested_limit.saturating_add(requested_offset) as i64);
+    retrieval_options.limit = Some(retrieval_depth(requested_limit, requested_offset));
     retrieval_options.offset = None;
 
     ctx.storage
@@ -323,6 +395,8 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
                 Some(&*ctx.hnsw_index.read()), Some(ctx.embedder.model_name()),
             )?;
 
+            // One primary-key lookup per retrieved candidate (not per returned
+            // row), so at most `retrieval_depth` lookups, only with `policy_rerank`.
             let compute_policy_info =
                 |memory: &Memory, base_score: f32| -> crate::error::Result<PolicyRerankInfo> {
                     let stored_policy = get_policy_record(conn, memory.id)?;
@@ -385,13 +459,9 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
                     });
                 }
 
-                if requested_offset > 0 {
-                    let skip = requested_offset.min(reranked.len());
-                    reranked.drain(..skip);
-                }
-                reranked.truncate(requested_limit);
+                retain_page(&mut reranked, requested_limit, requested_offset);
 
-                if !skip_cache {
+                if store_in_cache {
                     let cacheable_results: Vec<SearchResult> = reranked
                         .iter()
                         .map(|r| SearchResult {
@@ -409,7 +479,7 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
                 }
 
                 if options.explain {
-                    Ok(json!({
+                    let mut response = json!({
                         "results": reranked.iter().map(|r| {
                             let mut obj = json!({
                                 "memory": r.result.memory,
@@ -429,7 +499,9 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
                         }).collect::<Vec<_>>(),
                         "reranked": true,
                         "strategy": format!("{:?}", rerank_strategy)
-                    }))
+                    });
+                    mark_degraded(&mut response, degraded);
+                    Ok(response)
                 } else {
                     Ok(json!(reranked
                         .iter()
@@ -465,13 +537,9 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
                     });
                 }
 
-                if requested_offset > 0 {
-                    let skip = requested_offset.min(results.len());
-                    results.drain(..skip);
-                }
-                results.truncate(requested_limit);
+                retain_page(&mut results, requested_limit, requested_offset);
 
-                if !skip_cache {
+                if store_in_cache {
                     ctx.search_cache.put(
                         query,
                         query_embedding.clone(),
@@ -501,11 +569,13 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
                     .collect();
 
                 if options.explain {
-                    Ok(json!({
+                    let mut response = json!({
                         "results": formatted,
                         "reranked": false,
                         "strategy": "None"
-                    }))
+                    });
+                    mark_degraded(&mut response, degraded);
+                    Ok(response)
                 } else {
                     Ok(json!(formatted))
                 }
@@ -1324,4 +1394,57 @@ pub fn memory_expand(ctx: &HandlerContext, params: Value) -> Value {
             }))
         })
         .unwrap_or_else(|e| ToolError::from(e).into_value())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::mcp::redaction_tests::{ctx_with, LeakyProvider};
+    use crate::observability::test_capture::{assert_logs_exclude, captured, install};
+
+    #[test]
+    fn retrieval_depth_is_page_independent_inside_the_window_and_never_overflows() {
+        for (limit, offset) in [(1, 0), (20, 0), (20, 120), (150, 50), (1, 199)] {
+            assert_eq!(retrieval_depth(limit, offset), RETRIEVAL_WINDOW);
+        }
+        assert_eq!(retrieval_depth(20, 200), 220);
+        assert_eq!(retrieval_depth(0, 50), 0);
+        for (limit, offset) in [(i64::MAX, 0), (1, i64::MAX), (i64::MAX, i64::MAX)] {
+            let depth = retrieval_depth(limit, offset);
+            assert_eq!(depth, MAX_RETRIEVAL_DEPTH);
+            assert!(depth.checked_mul(6).is_some(), "fusion (2x) and ANN (3x)");
+        }
+    }
+
+    #[test]
+    fn retain_page_handles_the_end_and_extreme_values() {
+        let page = |limit, offset| {
+            let mut items: Vec<i32> = (0..5).collect();
+            retain_page(&mut items, limit, offset);
+            items
+        };
+        assert_eq!(page(2, 0), [0, 1]);
+        assert_eq!(page(2, 4), [4]);
+        assert!(page(2, 5).is_empty());
+        assert!(page(0, 0).is_empty());
+        assert_eq!(page(i64::MAX, 3), [3, 4]);
+        assert!(page(i64::MAX, i64::MAX).is_empty());
+    }
+
+    #[test]
+    fn degraded_search_is_logged_without_the_query_or_the_provider_body() {
+        install();
+        const QUERY: &str = "degraded query sentinel-7c1e words";
+        const BODY: &str = "provider-body-sentinel-degraded-7c1e";
+        let ctx = ctx_with(Arc::new(LeakyProvider { body: BODY }));
+
+        let searched = memory_search(&ctx, json!({"query": QUERY}));
+
+        assert_eq!(searched, json!([]), "the array shape is unchanged");
+        assert_eq!(ctx.search_cache.stats().entries, 0);
+        assert!(captured().contains("Query embedding failed"));
+        assert_logs_exclude(&["sentinel-7c1e", BODY]);
+    }
 }

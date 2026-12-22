@@ -553,7 +553,7 @@ describe("EngramClient", () => {
       expect(requestMethod(5)).toBe("memory_agent_start");
 
       await client.admin.garden({ dryRun: true });
-      expect(requestMethod(6)).toBe("memory_garden");
+      expect(requestMethod(6)).toBe("memory_garden_preview");
 
       await client.admin.gardenPreview({ workspace: "ws" });
       expect(requestMethod(7)).toBe("memory_garden_preview");

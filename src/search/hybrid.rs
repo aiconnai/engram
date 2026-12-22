@@ -3,27 +3,37 @@
 //! Uses Reciprocal Rank Fusion (RRF) to combine results from
 //! keyword and vector search.
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
 
 use chrono::Utc;
-use rusqlite::Connection;
+use rusqlite::{params_from_iter, Connection, Transaction, TransactionBehavior};
 
 use super::bm25::bm25_search_complete_with_options;
 use super::{select_search_strategy, SearchConfig};
-use crate::error::Result;
+use crate::error::{EngramError, Result};
 use crate::storage::filter::{parse_filter, SqlBuilder};
-use crate::storage::queries::{load_tags, memory_from_row};
+use crate::storage::queries::memory_from_row;
 use crate::types::{MatchInfo, Memory, MemoryId, SearchOptions, SearchResult, SearchStrategy};
+
+fn boosted_score(score: f32, config: &SearchConfig) -> f32 {
+    score * (1.0 + config.project_context_boost)
+}
+
+fn metadata_matches_project(
+    metadata: &HashMap<String, serde_json::Value>,
+    project_path: &str,
+) -> bool {
+    metadata.get("project_path").and_then(|path| path.as_str()) == Some(project_path)
+}
 
 fn apply_project_context_boost(memory: &Memory, score: f32, config: &SearchConfig) -> f32 {
     if let Some(ref project_path) = config.project_context_path {
         // Check if memory is a project context memory matching the current path
-        if memory.tags.contains(&"project-context".to_string()) {
-            if let Some(memory_path) = memory.metadata.get("project_path") {
-                if memory_path.as_str() == Some(project_path.as_str()) {
-                    return score * (1.0 + config.project_context_boost);
-                }
-            }
+        if memory.tags.iter().any(|tag| tag == "project-context")
+            && metadata_matches_project(&memory.metadata, project_path)
+        {
+            return boosted_score(score, config);
         }
     }
     score
@@ -151,7 +161,7 @@ fn keyword_only_search(
     let bm25_results = bm25_search_complete_with_options(
         conn,
         query,
-        limit * 2,
+        limit.saturating_mul(2),
         options.explain,
         options.scope.as_ref(),
         options.filter.as_ref(),
@@ -199,6 +209,18 @@ fn keyword_only_search(
 const HNSW_MAX_CANDIDATES: usize = 4096;
 /// Growth factor applied to the candidate fetch on each widening round.
 const HNSW_WIDEN_FACTOR: usize = 4;
+/// Memories hydrated per SQL statement (well below SQLite's variable limit).
+const HYDRATION_CHUNK: usize = 500;
+
+/// Client-supplied limit as a count: negative means none, oversized saturates.
+fn limit_as_count(limit: i64) -> usize {
+    usize::try_from(limit.max(0)).unwrap_or(usize::MAX)
+}
+
+/// First HNSW fetch: over-fetch for the post-filters without passing the ceiling.
+fn initial_candidate_k(limit: usize) -> usize {
+    limit.saturating_mul(3).clamp(16, HNSW_MAX_CANDIDATES)
+}
 
 /// Vector and optional model identity travel together through ANN and fallback.
 #[derive(Clone, Copy)]
@@ -216,15 +238,21 @@ fn semantic_only_search_with_hnsw(
     config: &SearchConfig,
     hnsw_index: Option<&crate::search::hnsw::HnswIndex<i64>>,
 ) -> Result<Vec<SearchResult>> {
+    let mut scan_metric = super::VectorMetric::Cosine;
     if config.hnsw_enabled {
         if let Some(hnsw) = hnsw_index {
             if !hnsw.is_empty() && query_embedding.values.len() == hnsw.config().dim {
+                // The exact scan below completes this same search, so it must
+                // score on the index scale: `min_score` and the returned scores
+                // would otherwise change meaning depending on which path ran.
+                scan_metric = hnsw.config().metric;
                 let live = hnsw.len();
-                let mut candidate_k = (limit * 3).max(16) as usize;
+                let wanted = limit_as_count(limit);
+                let mut candidate_k = initial_candidate_k(wanted);
                 let mut previous_eligible: Option<usize> = None;
                 // Post-filtering (workspace, tags, expiry, min_score...) can
                 // discard most candidates: widen the fetch (bounded) until
-                // `limit` eligible results exist or the index is exhausted.
+                // `limit` eligible results exist or no wider fetch can help.
                 loop {
                     let candidates = hnsw.search(
                         query_embedding.values,
@@ -234,29 +262,44 @@ fn semantic_only_search_with_hnsw(
                     if candidates.is_empty() {
                         break;
                     }
-                    let exhausted = candidates.len() < candidate_k
-                        || candidate_k >= live
+                    // The graph can return fewer than asked while live vectors
+                    // remain (unreachable nodes), so count what was examined.
+                    let examined_all = candidates.len() >= live;
+                    let last_round = examined_all
+                        || candidates.len() < candidate_k
                         || candidate_k >= HNSW_MAX_CANDIDATES;
-                    let hydrated = score_current_vectors(
-                        conn,
-                        Some(candidates),
-                        (query_embedding, hnsw.config().metric),
-                        limit,
-                        min_score,
-                        options,
-                        config,
-                    )?;
+                    // Keep scoring and final hydration on the same snapshot. A
+                    // partial ANN round only needs a count to decide whether to
+                    // widen or fall back, never its discarded content or tags.
+                    let (eligible, hits) = with_read_snapshot(conn, || {
+                        let ranked = select_current_vectors(
+                            conn,
+                            Some(candidates),
+                            (query_embedding, hnsw.config().metric),
+                            limit,
+                            min_score,
+                            options,
+                            config,
+                        )?;
+                        let count = ranked.len();
+                        let hits = if count >= wanted || (examined_all && count > 0) {
+                            Some(hydrate_ranked(conn, ranked)?)
+                        } else {
+                            None
+                        };
+                        Ok((count, hits))
+                    })?;
+                    if let Some(hits) = hits {
+                        return Ok(hits);
+                    }
                     // Two consecutive rounds with zero eligible results mean the
                     // filters reject (almost) everything: stop instead of paying
-                    // the remaining IN(...) hydration rounds under the storage
+                    // the remaining IN(...) scoring rounds under the storage
                     // lock. Nothing is lost: an empty result falls back to the
                     // exact SQLite scan below.
-                    let stagnated = hydrated.is_empty() && previous_eligible == Some(0);
-                    previous_eligible = Some(hydrated.len());
-                    if hydrated.len() as i64 >= limit || exhausted || stagnated {
-                        if !hydrated.is_empty() {
-                            return Ok(hydrated);
-                        }
+                    let stagnated = eligible == 0 && previous_eligible == Some(0);
+                    previous_eligible = Some(eligible);
+                    if last_round || stagnated {
                         break;
                     }
                     candidate_k = candidate_k
@@ -271,7 +314,7 @@ fn semantic_only_search_with_hnsw(
     score_current_vectors(
         conn,
         None,
-        (query_embedding, super::VectorMetric::Cosine),
+        (query_embedding, scan_metric),
         limit,
         min_score,
         options,
@@ -279,7 +322,30 @@ fn semantic_only_search_with_hnsw(
     )
 }
 
+/// Columns `memory_from_row` needs to hydrate a finalist.
+const MEMORY_COLUMNS: &str = "m.id, m.content, m.memory_type, m.importance, m.access_count,
+                m.created_at, m.updated_at, m.last_accessed_at, m.owner_id,
+                m.visibility, m.version, m.has_embedding, m.metadata,
+                m.scope_type, m.scope_id, m.expires_at,
+                m.workspace, m.tier, m.lifecycle_state, m.summary_of_id";
+
+/// Ranking needs only the ID (the scan adds the vector).
+const RANKING_COLUMNS: &str = "m.id";
+
+/// Ranking with a project boost also needs the metadata of tagged memories.
+/// `tags.name` is NOCASE, but the boost compares the tag byte by byte.
+const BOOSTED_RANKING_COLUMNS: &str = "m.id,
+                CASE WHEN EXISTS (
+                    SELECT 1 FROM memory_tags pmt JOIN tags pt ON pt.id = pmt.tag_id
+                    WHERE pmt.memory_id = m.id
+                      AND pt.name = 'project-context' COLLATE BINARY
+                ) THEN m.metadata END AS project_metadata";
+
 /// Apply identical snapshot, model and metadata checks to ANN candidates and exact scans.
+///
+/// Ranks on IDs and vectors first, then hydrates only the finalists. Both
+/// phases read one snapshot, so a score always belongs to the content it is
+/// returned with, even when another process commits in between.
 fn score_current_vectors(
     conn: &Connection,
     candidates: Option<Vec<crate::search::hnsw::HnswCandidate<i64>>>,
@@ -289,34 +355,106 @@ fn score_current_vectors(
     options: &SearchOptions,
     config: &SearchConfig,
 ) -> Result<Vec<SearchResult>> {
+    with_read_snapshot(conn, || {
+        let ranked = select_current_vectors(
+            conn,
+            candidates,
+            (query, metric),
+            limit,
+            min_score,
+            options,
+            config,
+        )?;
+        hydrate_ranked(conn, ranked)
+    })
+}
+
+/// Select finalists inside the caller's read snapshot.
+fn select_current_vectors(
+    conn: &Connection,
+    candidates: Option<Vec<crate::search::hnsw::HnswCandidate<i64>>>,
+    (query, metric): (QueryVector<'_>, super::VectorMetric),
+    limit: i64,
+    min_score: f32,
+    options: &SearchOptions,
+    config: &SearchConfig,
+) -> Result<Vec<RankedVector>> {
+    let candidate_ids: Option<Vec<MemoryId>> =
+        candidates.map(|found| found.into_iter().map(|candidate| candidate.id).collect());
+    if candidate_ids.as_ref().is_some_and(|ids| ids.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let columns = if config.project_context_path.is_some() {
+        BOOSTED_RANKING_COLUMNS
+    } else {
+        RANKING_COLUMNS
+    };
+    let scan = build_vector_scan(columns, candidate_ids.as_deref(), query, options)?;
+    let limit = limit_as_count(limit);
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+
+    rank_current_vectors(conn, &scan, (query, metric), limit, min_score, config)
+}
+
+/// Run several reads against one SQLite snapshot. An open transaction already
+/// provides it and stays under the caller's control. DEFERRED never takes the
+/// write lock, so searches do not contend with writers.
+fn with_read_snapshot<T>(conn: &Connection, read: impl FnOnce() -> Result<T>) -> Result<T> {
+    if !conn.is_autocommit() {
+        return read();
+    }
+    let snapshot = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+    let output = read()?;
+    snapshot.commit()?;
+    Ok(output)
+}
+
+/// A vector scan with every search filter applied, ready to run.
+struct VectorScan {
+    sql: String,
+    params: Vec<Box<dyn rusqlite::ToSql>>,
+}
+
+impl VectorScan {
+    fn param_refs(&self) -> Vec<&dyn rusqlite::ToSql> {
+        self.params.iter().map(|param| param.as_ref()).collect()
+    }
+}
+
+/// Build the scan that selects `columns` plus `current_vector`.
+///
+/// The row order breaks score ties. It does not depend on `columns`: no index
+/// covers the filters (`has_embedding` is in none), so the selected columns
+/// cannot change the query plan.
+fn build_vector_scan(
+    columns: &str,
+    candidate_ids: Option<&[MemoryId]>,
+    query: QueryVector<'_>,
+    options: &SearchOptions,
+) -> Result<VectorScan> {
     let now = Utc::now().to_rfc3339();
-    let mut sql = String::from(
-        "SELECT m.id, m.content, m.memory_type, m.importance, m.access_count,
-                m.created_at, m.updated_at, m.last_accessed_at, m.owner_id,
-                m.visibility, m.version, m.has_embedding, m.metadata,
-                m.scope_type, m.scope_id, m.expires_at,
-                m.workspace, m.tier, m.lifecycle_state, m.summary_of_id,
+    let mut sql = format!(
+        "SELECT {columns},
                 (SELECT e.embedding FROM embeddings e WHERE e.memory_id=m.id
                  AND (?1 IS NULL OR e.model = ?1)
                  AND e.dimensions = ?2 AND length(e.embedding)=4*e.dimensions) AS current_vector
          FROM memories m
          WHERE m.valid_to IS NULL AND m.has_embedding = 1
-           AND (m.expires_at IS NULL OR m.expires_at > ?3)",
+           AND (m.expires_at IS NULL OR m.expires_at > ?3)"
     );
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![
         Box::new(query.model.map(str::to_owned)),
         Box::new(query.values.len() as i64),
         Box::new(now),
     ];
-    if let Some(candidates) = candidates {
-        if candidates.is_empty() {
-            return Ok(Vec::new());
-        }
+    if let Some(ids) = candidate_ids {
         sql.push_str(" AND m.id IN (");
-        sql.push_str(&vec!["?"; candidates.len()].join(", "));
+        sql.push_str(&vec!["?"; ids.len()].join(", "));
         sql.push(')');
-        for candidate in candidates {
-            params.push(Box::new(candidate.id));
+        for &id in ids {
+            params.push(Box::new(id));
         }
     }
 
@@ -401,13 +539,61 @@ fn score_current_vectors(
         params.push(Box::new(format!("{}/", escaped) + "%"));
     }
 
-    let mut stmt = conn.prepare(&sql)?;
-    let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
+    Ok(VectorScan { sql, params })
+}
+
+/// A scored vector waiting for hydration. Orders best first: higher score,
+/// then earlier scan position (what a stable sort over the full scan yields).
+struct RankedVector {
+    id: MemoryId,
+    score: f32,
+    similarity: f32,
+    sequence: usize,
+}
+
+impl Ord for RankedVector {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // `partial_cmp`, not `total_cmp`: 0.0 and -0.0 must tie.
+        other
+            .score
+            .partial_cmp(&self.score)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| self.sequence.cmp(&other.sequence))
+    }
+}
+
+impl PartialOrd for RankedVector {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for RankedVector {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for RankedVector {}
+
+/// Phase 1: score every row of `scan` and keep the best `limit`, best first.
+fn rank_current_vectors(
+    conn: &Connection,
+    scan: &VectorScan,
+    (query, metric): (QueryVector<'_>, super::VectorMetric),
+    limit: usize,
+    min_score: f32,
+    config: &SearchConfig,
+) -> Result<Vec<RankedVector>> {
+    let mut stmt = conn.prepare(&scan.sql)?;
+    let mut rows = stmt.query(scan.param_refs().as_slice())?;
 
     // Graph callbacks can lag the SQLite commit. Use HNSW for candidate IDs
-    // only; score the vector from the same statement as the returned content.
-    let mut scored = Vec::new();
-    let mut rows = stmt.query(param_refs.as_slice())?;
+    // only; score the vector stored in the snapshot that hydrates the content.
+    // The heap keeps the worst finalist on top. It is not pre-allocated because
+    // `limit` comes from the client.
+    let mut best: BinaryHeap<RankedVector> = BinaryHeap::new();
+    let mut sequence = 0;
     while let Some(row) = rows.next()? {
         let Some(bytes) = row.get::<_, Option<Vec<u8>>>("current_vector")? else {
             continue;
@@ -417,32 +603,105 @@ fn score_current_vectors(
         };
         let similarity = metric.similarity(query.values, &vector);
         if similarity.is_finite() && similarity >= min_score {
-            let mut memory = memory_from_row(row)?;
-            memory.tags = load_tags(conn, memory.id)?;
-            let boosted_score = apply_project_context_boost(&memory, similarity, config);
-            scored.push((memory, boosted_score, similarity));
+            let boosted = match config.project_context_path.as_deref() {
+                Some(project_path) => row
+                    .get::<_, Option<String>>("project_metadata")?
+                    .is_some_and(|json| {
+                        // Same leniency as `memory_from_row`: bad JSON is empty metadata.
+                        let metadata: HashMap<String, serde_json::Value> =
+                            serde_json::from_str(&json).unwrap_or_default();
+                        metadata_matches_project(&metadata, project_path)
+                    }),
+                None => false,
+            };
+            let hit = RankedVector {
+                id: row.get("id")?,
+                score: if boosted {
+                    boosted_score(similarity, config)
+                } else {
+                    similarity
+                },
+                similarity,
+                sequence,
+            };
+            sequence += 1;
+            if best.len() < limit {
+                best.push(hit);
+            } else if let Some(mut worst) = best.peek_mut() {
+                if hit < *worst {
+                    *worst = hit;
+                }
+            }
         }
     }
 
-    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    Ok(best.into_sorted_vec())
+}
 
-    let results: Vec<SearchResult> = scored
+/// Phase 2: load the finalists, keeping their rank order.
+fn hydrate_ranked(conn: &Connection, ranked: Vec<RankedVector>) -> Result<Vec<SearchResult>> {
+    let ids: Vec<MemoryId> = ranked.iter().map(|hit| hit.id).collect();
+    let mut memories = load_memories_with_tags(conn, &ids)?;
+    ranked
         .into_iter()
-        .take(limit as usize)
-        .map(|(memory, boosted_score, original_score)| SearchResult {
-            memory,
-            score: boosted_score,
-            match_info: MatchInfo {
-                strategy: SearchStrategy::SemanticOnly,
-                matched_terms: vec![],
-                highlights: vec![],
-                semantic_score: Some(original_score),
-                keyword_score: None,
-            },
+        .map(|hit| {
+            let memory = memories.remove(&hit.id).ok_or_else(|| {
+                EngramError::Search(format!(
+                    "memory {} was scored but is missing from the same read snapshot",
+                    hit.id
+                ))
+            })?;
+            Ok(SearchResult {
+                memory,
+                score: hit.score,
+                match_info: MatchInfo {
+                    strategy: SearchStrategy::SemanticOnly,
+                    matched_terms: vec![],
+                    highlights: vec![],
+                    semantic_score: Some(hit.similarity),
+                    keyword_score: None,
+                },
+            })
         })
-        .collect();
+        .collect()
+}
 
-    Ok(results)
+/// Load memories and their tags with two statements per [`HYDRATION_CHUNK`] IDs.
+fn load_memories_with_tags(
+    conn: &Connection,
+    ids: &[MemoryId],
+) -> Result<HashMap<MemoryId, Memory>> {
+    let mut memories = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(HYDRATION_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories m WHERE m.id IN ({placeholders})"
+        ))?;
+        let mut rows = stmt.query(params_from_iter(chunk))?;
+        while let Some(row) = rows.next()? {
+            let memory = memory_from_row(row)?;
+            memories.insert(memory.id, memory);
+        }
+
+        // `load_tags` has no ORDER BY: it walks the (memory_id, tag_id) primary
+        // key, so its tags come out by tag ID. State that order explicitly here.
+        let mut tag_stmt = conn.prepare(&format!(
+            "SELECT mt.memory_id, t.name FROM memory_tags mt
+             JOIN tags t ON t.id = mt.tag_id
+             WHERE mt.memory_id IN ({placeholders})
+             ORDER BY mt.memory_id, mt.tag_id"
+        ))?;
+        let mut tag_rows = tag_stmt.query(params_from_iter(chunk))?;
+        while let Some(row) = tag_rows.next()? {
+            let memory_id: MemoryId = row.get(0)?;
+            let tag: String = row.get(1)?;
+            if let Some(memory) = memories.get_mut(&memory_id) {
+                memory.tags.push(tag);
+            }
+        }
+    }
+    Ok(memories)
 }
 
 /// Hybrid search using Reciprocal Rank Fusion with optional HNSW acceleration
@@ -468,11 +727,15 @@ fn rrf_hybrid_search_with_hnsw(
         options.workspaces.as_deref()
     };
 
+    // Fetch twice the requested window from each side before fusing. `limit`
+    // comes from the client, so the arithmetic must not overflow.
+    let fusion_limit = limit.saturating_mul(2);
+
     // Get keyword results (with all filters applied)
     let keyword_results = bm25_search_complete_with_options(
         conn,
         query,
-        limit * 2,
+        fusion_limit,
         options.explain,
         options.scope.as_ref(),
         options.filter.as_ref(),
@@ -488,7 +751,7 @@ fn rrf_hybrid_search_with_hnsw(
 
     // Get semantic results (without boost - we'll apply it to the final RRF score)
     let semantic_options = SearchOptions {
-        limit: Some(limit * 2),
+        limit: Some(fusion_limit),
         min_score: Some(0.0), // We'll filter after fusion
         tags: options.tags.clone(),
         memory_type: options.memory_type,
@@ -511,7 +774,7 @@ fn rrf_hybrid_search_with_hnsw(
     let semantic_results = semantic_only_search_with_hnsw(
         conn,
         query_embedding,
-        limit * 2,
+        fusion_limit,
         0.0,
         &semantic_options,
         &no_boost_config,
@@ -944,5 +1207,729 @@ mod tests {
         assert!((boosted - expected).abs() < 1e-6);
         assert!(boosted > base_score);
         assert!(boosted < base_score * 1.5);
+    }
+
+    /// Two-phase vector scan and candidate-ceiling fallback.
+    mod two_phase_scan {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use std::sync::{Arc, Mutex};
+
+        use rusqlite::params;
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use serde_json::json;
+
+        use super::super::*;
+        use crate::embedding::persist_computed_embedding;
+        use crate::search::hnsw::{HnswCandidate, HnswConfig, HnswIndex};
+        use crate::search::VectorMetric;
+        use crate::storage::queries::{create_memory, load_tags};
+        use crate::storage::Storage;
+        use crate::types::{
+            CreateMemoryInput, MemoryScope, MemoryTier, MemoryType, StorageConfig, StorageMode,
+        };
+
+        const TIMESTAMP: &str = "2026-01-01T00:00:00+00:00";
+
+        fn anonymous(values: &[f32]) -> QueryVector<'_> {
+            QueryVector {
+                values,
+                model: None,
+            }
+        }
+
+        fn as_json(results: &[SearchResult]) -> serde_json::Value {
+            serde_json::to_value(results).unwrap()
+        }
+
+        fn ids_of(results: &[SearchResult]) -> Vec<MemoryId> {
+            results.iter().map(|hit| hit.memory.id).collect()
+        }
+
+        /// Run `search` and return the SQL statements the connection started.
+        fn traced<T>(storage: &Storage, search: impl FnOnce(&Connection) -> T) -> (T, Vec<String>) {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&log);
+            let mut conn = storage.connection();
+            conn.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = event {
+                        sink.lock().unwrap().push(sql.to_string());
+                    }
+                }),
+            )
+            .unwrap();
+            let output = search(&conn);
+            conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+                .unwrap();
+            let statements = log.lock().unwrap().clone();
+            (output, statements)
+        }
+
+        fn count_containing(statements: &[String], needle: &str) -> usize {
+            statements.iter().filter(|sql| sql.contains(needle)).count()
+        }
+
+        /// Exact scans carry no candidate list.
+        fn exact_scans(statements: &[String]) -> usize {
+            statements
+                .iter()
+                .filter(|sql| sql.contains("current_vector") && !sql.contains("m.id IN (?"))
+                .count()
+        }
+
+        /// Insert an embedded, tagged memory without the cost of `create_memory`.
+        fn insert_embedded(conn: &Connection, workspace: &str, vector: &[f32]) -> MemoryId {
+            conn.prepare_cached(
+                "INSERT INTO memories (content, workspace, has_embedding, created_at, updated_at)
+                 VALUES ('bulk memory', ?1, 1, ?2, ?2)",
+            )
+            .unwrap()
+            .execute(params![workspace, TIMESTAMP])
+            .unwrap();
+            let id = conn.last_insert_rowid();
+            let bytes: Vec<u8> = vector.iter().flat_map(|v| v.to_le_bytes()).collect();
+            conn.prepare_cached(
+                "INSERT INTO embeddings (memory_id, embedding, model, dimensions)
+                 VALUES (?1, ?2, 'default', ?3)",
+            )
+            .unwrap()
+            .execute(params![id, bytes, vector.len() as i64])
+            .unwrap();
+            conn.prepare_cached("INSERT OR IGNORE INTO tags (name) VALUES ('bulk')")
+                .unwrap()
+                .execute([])
+                .unwrap();
+            conn.prepare_cached(
+                "INSERT INTO memory_tags (memory_id, tag_id)
+                 SELECT ?1, id FROM tags WHERE name = 'bulk'",
+            )
+            .unwrap()
+            .execute([id])
+            .unwrap();
+            id
+        }
+
+        fn unit_vector(angle: f32) -> [f32; 2] {
+            [angle.cos(), angle.sin()]
+        }
+
+        /// 60 memories over 5 distinct vectors, so ties are the common case.
+        fn seed_corpus(conn: &Connection) {
+            let vectors: [[f32; 3]; 5] = [
+                [1.0, 0.0, 0.0],
+                [0.8, 0.6, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.6, 0.0, 0.8],
+                [-1.0, 0.2, 0.0],
+            ];
+            // Tag IDs follow first use, not the per-memory insertion order.
+            let tag_sets: [&[&str]; 4] = [
+                &["zeta", "alpha"],
+                &["mid", "alpha", "zeta"],
+                &[],
+                &["project-context", "alpha"],
+            ];
+            for i in 0..60_usize {
+                let project = if i % 8 == 3 { "/repo/a" } else { "/repo/b" };
+                let mut metadata = HashMap::from([("rank".to_string(), json!(i % 4))]);
+                if i % 3 != 0 {
+                    metadata.insert("project_path".to_string(), json!(project));
+                }
+                if i % 4 == 0 {
+                    metadata.insert("scope_path".to_string(), json!("global/org:acme/user:ana"));
+                }
+                let input = CreateMemoryInput {
+                    content: format!("corpus memory {i}"),
+                    memory_type: match i % 5 {
+                        0 => MemoryType::Todo,
+                        1 => MemoryType::TranscriptChunk,
+                        _ => MemoryType::Note,
+                    },
+                    tags: tag_sets[i % 4].iter().map(|tag| tag.to_string()).collect(),
+                    metadata,
+                    scope: if i % 6 == 0 {
+                        MemoryScope::User {
+                            user_id: "ana".to_string(),
+                        }
+                    } else {
+                        MemoryScope::Global
+                    },
+                    workspace: Some(["alpha", "beta", "gamma"][i % 3].to_string()),
+                    tier: if i % 7 == 0 {
+                        MemoryTier::Daily
+                    } else {
+                        MemoryTier::Permanent
+                    },
+                    ..Default::default()
+                };
+                let id = create_memory(conn, &input).unwrap().id;
+                let model = if i % 9 == 0 { "other" } else { "default" };
+                let vector = &vectors[(i / 2) % vectors.len()];
+                assert!(
+                    persist_computed_embedding(conn, id, &input.content, vector, model).unwrap()
+                );
+            }
+            conn.execute(
+                "UPDATE memories SET lifecycle_state = 'archived' WHERE id % 10 = 0",
+                [],
+            )
+            .unwrap();
+        }
+
+        /// The previous algorithm: hydrate every row with `load_tags`, stable
+        /// sort the whole set, truncate last.
+        fn naive_scan(
+            conn: &Connection,
+            ids: Option<&[MemoryId]>,
+            query: QueryVector<'_>,
+            limit: i64,
+            min_score: f32,
+            options: &SearchOptions,
+            config: &SearchConfig,
+        ) -> Vec<SearchResult> {
+            let scan = build_vector_scan(MEMORY_COLUMNS, ids, query, options).unwrap();
+            let mut stmt = conn.prepare(&scan.sql).unwrap();
+            let mut rows = stmt.query(scan.param_refs().as_slice()).unwrap();
+            let mut scored = Vec::new();
+            while let Some(row) = rows.next().unwrap() {
+                let bytes: Option<Vec<u8>> = row.get("current_vector").unwrap();
+                let Some(vector) = bytes.and_then(|bytes| {
+                    crate::search::decode_embedding_blob(&bytes, query.values.len())
+                }) else {
+                    continue;
+                };
+                let similarity = VectorMetric::Cosine.similarity(query.values, &vector);
+                if similarity.is_finite() && similarity >= min_score {
+                    let mut memory = memory_from_row(row).unwrap();
+                    memory.tags = load_tags(conn, memory.id).unwrap();
+                    let score = apply_project_context_boost(&memory, similarity, config);
+                    scored.push(SearchResult {
+                        memory,
+                        score,
+                        match_info: MatchInfo {
+                            strategy: SearchStrategy::SemanticOnly,
+                            matched_terms: vec![],
+                            highlights: vec![],
+                            semantic_score: Some(similarity),
+                            keyword_score: None,
+                        },
+                    });
+                }
+            }
+            scored.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(Ordering::Equal));
+            scored.truncate(limit as usize);
+            scored
+        }
+
+        fn filter_cases() -> Vec<(&'static str, SearchOptions)> {
+            let base = SearchOptions::default;
+            vec![
+                ("none", base()),
+                (
+                    "workspace",
+                    SearchOptions {
+                        workspace: Some("beta".to_string()),
+                        ..base()
+                    },
+                ),
+                (
+                    "workspaces",
+                    SearchOptions {
+                        workspaces: Some(vec!["alpha".to_string(), "gamma".to_string()]),
+                        ..base()
+                    },
+                ),
+                (
+                    "global",
+                    SearchOptions {
+                        workspace: Some("beta".to_string()),
+                        global: true,
+                        ..base()
+                    },
+                ),
+                (
+                    "tags",
+                    SearchOptions {
+                        tags: Some(vec!["mid".to_string(), "project-context".to_string()]),
+                        ..base()
+                    },
+                ),
+                (
+                    "memory_type",
+                    SearchOptions {
+                        memory_type: Some(MemoryType::Todo),
+                        ..base()
+                    },
+                ),
+                (
+                    "filter",
+                    SearchOptions {
+                        filter: Some(json!({"metadata.rank": {"gte": 2}})),
+                        ..base()
+                    },
+                ),
+                (
+                    "tier",
+                    SearchOptions {
+                        tier: Some(MemoryTier::Daily),
+                        ..base()
+                    },
+                ),
+                (
+                    "scope",
+                    SearchOptions {
+                        scope: Some(MemoryScope::User {
+                            user_id: "ana".to_string(),
+                        }),
+                        ..base()
+                    },
+                ),
+                (
+                    "scope_path",
+                    SearchOptions {
+                        scope_path: Some("global/org:acme".to_string()),
+                        ..base()
+                    },
+                ),
+                (
+                    "transcripts and archived",
+                    SearchOptions {
+                        include_transcripts: true,
+                        include_archived: true,
+                        ..base()
+                    },
+                ),
+            ]
+        }
+
+        #[test]
+        fn matches_the_naive_scan_for_every_filter_limit_and_boost() {
+            let storage = Storage::open_in_memory().unwrap();
+            storage
+                .with_transaction(|conn| {
+                    seed_corpus(conn);
+                    Ok(())
+                })
+                .unwrap();
+            let values = [1.0, 0.1, 0.0];
+            let plain = SearchConfig::default();
+            let boosted = SearchConfig {
+                project_context_path: Some("/repo/a".to_string()),
+                ..Default::default()
+            };
+            let conn = storage.connection();
+            let scan = |ids: Option<&[MemoryId]>, query, limit, min, options: &_, config: &_| {
+                let candidates = ids.map(|ids| {
+                    ids.iter()
+                        .map(|&id| HnswCandidate {
+                            id,
+                            distance: 0.0,
+                            similarity: 0.0,
+                        })
+                        .collect()
+                });
+                score_current_vectors(
+                    &conn,
+                    candidates,
+                    (query, VectorMetric::Cosine),
+                    limit,
+                    min,
+                    options,
+                    config,
+                )
+                .unwrap()
+            };
+
+            for (name, options) in filter_cases() {
+                for config in [&plain, &boosted] {
+                    for model in [None, Some("default")] {
+                        let query = QueryVector {
+                            values: &values,
+                            model,
+                        };
+                        for min_score in [0.0, 0.5] {
+                            for limit in [0, 1, 2, 5, 17, 1000] {
+                                let expected = naive_scan(
+                                    &conn, None, query, limit, min_score, &options, config,
+                                );
+                                let actual = scan(None, query, limit, min_score, &options, config);
+                                assert_eq!(
+                                    as_json(&actual),
+                                    as_json(&expected),
+                                    "{name}, model {model:?}, min {min_score}, limit {limit}"
+                                );
+                            }
+                        }
+                        let all = scan(None, query, 1000, 0.0, &options, config);
+                        assert!(!all.is_empty(), "case {name} must exercise the scan");
+                    }
+                }
+            }
+
+            let options = SearchOptions::default();
+            let query = anonymous(&values);
+            let all = scan(None, query, 1000, 0.0, &options, &plain);
+            assert!(
+                all.windows(2).any(|pair| pair[0].score == pair[1].score),
+                "the corpus must produce ties"
+            );
+            let with_boost = scan(None, query, 1000, 0.0, &options, &boosted);
+            let is_boosted = |hit: &SearchResult| Some(hit.score) != hit.match_info.semantic_score;
+            assert!(with_boost.iter().any(is_boosted));
+
+            // ANN candidates go through the same two phases.
+            let ids: Vec<MemoryId> = (1..=60).rev().filter(|id| id % 2 == 0).collect();
+            let expected = naive_scan(&conn, Some(&ids), query, 7, 0.0, &options, &boosted);
+            let actual = scan(Some(&ids), query, 7, 0.0, &options, &boosted);
+            assert_eq!(as_json(&actual), as_json(&expected));
+
+            // The boost compares the tag byte by byte although `tags` is NOCASE.
+            conn.execute(
+                "UPDATE tags SET name = 'Project-Context' WHERE name = 'project-context'",
+                [],
+            )
+            .unwrap();
+            let expected = naive_scan(&conn, None, query, 1000, 0.0, &options, &boosted);
+            let actual = scan(None, query, 1000, 0.0, &options, &boosted);
+            assert_eq!(as_json(&actual), as_json(&expected));
+            assert!(!actual.iter().any(is_boosted));
+        }
+
+        #[test]
+        fn hydration_queries_depend_on_the_limit_not_on_the_corpus() {
+            for total in [40_usize, 900] {
+                let storage = Storage::open_in_memory().unwrap();
+                storage
+                    .with_transaction(|conn| {
+                        for i in 0..total {
+                            insert_embedded(conn, "default", &unit_vector(i as f32 * 0.001));
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                let search = |limit: i64| {
+                    traced(&storage, |conn| {
+                        score_current_vectors(
+                            conn,
+                            None,
+                            (anonymous(&[1.0, 0.0]), VectorMetric::Cosine),
+                            limit,
+                            0.0,
+                            &SearchOptions::default(),
+                            &SearchConfig::default(),
+                        )
+                        .unwrap()
+                    })
+                };
+
+                let (hits, statements) = search(10);
+                assert_eq!(hits.len(), 10);
+                assert_eq!(count_containing(&statements, "memory_tags"), 1);
+                assert_eq!(count_containing(&statements, "m.content"), 1);
+
+                if total > HYDRATION_CHUNK {
+                    let (hits, statements) = search(HYDRATION_CHUNK as i64 + 1);
+                    assert_eq!(hits.len(), HYDRATION_CHUNK + 1);
+                    assert!(hits.iter().all(|hit| hit.memory.tags == ["bulk"]));
+                    assert_eq!(count_containing(&statements, "memory_tags"), 2);
+                }
+            }
+        }
+
+        #[test]
+        fn finalists_are_hydrated_from_the_snapshot_that_scored_them() {
+            let dir = tempfile::tempdir().unwrap();
+            let config = StorageConfig {
+                db_path: dir.path().join("snapshot.db").to_string_lossy().to_string(),
+                storage_mode: StorageMode::Local,
+                cloud_uri: None,
+                encrypt_cloud: false,
+                confidence_half_life_days: 30.0,
+                auto_sync: false,
+                sync_debounce_ms: 5000,
+            };
+            let reader = Storage::open(config.clone()).unwrap();
+            let writer = Storage::open(config).unwrap();
+            let id = reader
+                .with_transaction(|conn| Ok(insert_embedded(conn, "default", &[1.0, 0.0])))
+                .unwrap();
+
+            let search = |conn: &Connection| {
+                score_current_vectors(
+                    conn,
+                    None,
+                    (anonymous(&[1.0, 0.0]), VectorMetric::Cosine),
+                    5,
+                    0.0,
+                    &SearchOptions::default(),
+                    &SearchConfig::default(),
+                )
+                .unwrap()
+            };
+
+            // Commit from a second connection right before hydration starts.
+            let committed = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&committed);
+            let mut conn = reader.connection();
+            conn.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |event: TraceEvent<'_>| {
+                    let TraceEvent::Stmt(_, sql) = event else {
+                        return;
+                    };
+                    if !sql.contains("m.content") || flag.load(AtomicOrdering::SeqCst) {
+                        return;
+                    }
+                    let rewritten = [0.0_f32.to_le_bytes(), 1.0_f32.to_le_bytes()].concat();
+                    let result = writer.with_transaction(|conn| {
+                        conn.execute("UPDATE memories SET content = 'after' WHERE id = ?1", [id])?;
+                        conn.execute(
+                            "UPDATE embeddings SET embedding = ?1 WHERE memory_id = ?2",
+                            params![rewritten, id],
+                        )?;
+                        Ok(())
+                    });
+                    flag.store(result.is_ok(), AtomicOrdering::SeqCst);
+                }),
+            )
+            .unwrap();
+            let during = search(&conn);
+            conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+                .unwrap();
+
+            assert!(
+                committed.load(AtomicOrdering::SeqCst),
+                "the other connection must commit between the phases"
+            );
+            assert_eq!(during[0].memory.content, "bulk memory");
+            assert_eq!(during[0].score, 1.0);
+            assert!(conn.is_autocommit(), "the read snapshot must be closed");
+
+            let after = search(&conn);
+            assert_eq!(after[0].memory.content, "after");
+            assert_eq!(after[0].score, 0.0);
+        }
+
+        #[test]
+        fn read_snapshot_is_deferred_and_reuses_an_open_transaction() {
+            let storage = Storage::open_in_memory().unwrap();
+            storage
+                .with_transaction(|conn| Ok(insert_embedded(conn, "default", &[1.0, 0.0])))
+                .unwrap();
+            let search = |conn: &Connection| {
+                score_current_vectors(
+                    conn,
+                    None,
+                    (anonymous(&[1.0, 0.0]), VectorMetric::Cosine),
+                    5,
+                    0.0,
+                    &SearchOptions::default(),
+                    &SearchConfig::default(),
+                )
+                .unwrap()
+            };
+
+            let (hits, statements) = traced(&storage, search);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(count_containing(&statements, "BEGIN DEFERRED"), 1);
+            assert_eq!(count_containing(&statements, "BEGIN IMMEDIATE"), 0);
+            assert!(storage.connection().is_autocommit());
+
+            storage.connection().execute_batch("BEGIN").unwrap();
+            let (hits, statements) = traced(&storage, search);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(count_containing(&statements, "BEGIN"), 0);
+            assert_eq!(count_containing(&statements, "COMMIT"), 0);
+            assert!(
+                !storage.connection().is_autocommit(),
+                "the caller's transaction must stay open"
+            );
+            storage.connection().execute_batch("ROLLBACK").unwrap();
+        }
+
+        #[test]
+        fn partial_results_at_the_candidate_ceiling_match_the_exact_scan() {
+            // Points along an arc: one eligible neighbour at the query, more
+            // foreign ones than the ceiling, then four eligible ones behind.
+            let foreign = HNSW_MAX_CANDIDATES + 8;
+            let total = foreign + 5;
+            let vectors: Vec<[f32; 2]> = (0..total)
+                .map(|slot| unit_vector(3.0 * slot as f32 / total as f32))
+                .collect();
+            let is_mine = |slot: usize| slot == 0 || slot > foreign;
+            let storage = Storage::open_in_memory().unwrap();
+            let ids: Vec<MemoryId> = storage
+                .with_transaction(|conn| {
+                    Ok(vectors
+                        .iter()
+                        .enumerate()
+                        .map(|(slot, vector)| {
+                            let workspace = if is_mine(slot) { "mine" } else { "other" };
+                            insert_embedded(conn, workspace, vector)
+                        })
+                        .collect())
+                })
+                .unwrap();
+            let mine: Vec<MemoryId> = ids
+                .iter()
+                .enumerate()
+                .filter(|(slot, _)| is_mine(*slot))
+                .map(|(_, &id)| id)
+                .collect();
+
+            let query = [1.0, 0.0];
+            let options = SearchOptions {
+                workspace: Some("mine".to_string()),
+                ..Default::default()
+            };
+            let config = SearchConfig {
+                hnsw_enabled: true,
+                ..Default::default()
+            };
+            // Euclidean proves the fallback keeps the scale of the index.
+            for metric in [VectorMetric::Cosine, VectorMetric::Euclidean] {
+                // A sparse graph keeps the test fast; an arc needs no more.
+                let mut index = HnswIndex::new(HnswConfig {
+                    m: 8,
+                    m_max0: 16,
+                    ef_construction: 16,
+                    ..HnswConfig::new(2, metric)
+                });
+                for (&id, vector) in ids.iter().zip(&vectors) {
+                    index.insert(id, vector);
+                }
+                let ceiling = index.search(&query, HNSW_MAX_CANDIDATES, None);
+                assert_eq!(ceiling.len(), HNSW_MAX_CANDIDATES);
+                let reachable = ceiling.iter().filter(|hit| mine.contains(&hit.id)).count();
+                assert_eq!(reachable, 1, "the ceiling must hide eligible memories");
+
+                for depth in [5, 400] {
+                    let exact = score_current_vectors(
+                        &storage.connection(),
+                        None,
+                        (anonymous(&query), metric),
+                        depth,
+                        -1.0,
+                        &options,
+                        &config,
+                    )
+                    .unwrap();
+                    let (hits, statements) = traced(&storage, |conn| {
+                        semantic_only_search_with_hnsw(
+                            conn,
+                            anonymous(&query),
+                            depth,
+                            -1.0,
+                            &options,
+                            &config,
+                            Some(&index),
+                        )
+                        .unwrap()
+                    });
+                    assert_eq!(ids_of(&hits), mine, "{metric:?}");
+                    assert_eq!(as_json(&hits), as_json(&exact), "{metric:?}");
+                    assert_eq!(exact_scans(&statements), 1);
+                    assert_eq!(count_containing(&statements, "m.content"), 1);
+                    assert_eq!(count_containing(&statements, "memory_tags"), 1);
+                }
+            }
+        }
+
+        #[test]
+        fn no_exact_scan_when_every_live_vector_was_examined() {
+            let storage = Storage::open_in_memory().unwrap();
+            let mut index = HnswIndex::new(HnswConfig::new(2, VectorMetric::Cosine));
+            let mut mine = Vec::new();
+            storage
+                .with_transaction(|conn| {
+                    for slot in 0..30_usize {
+                        let vector = unit_vector(slot as f32 * 0.05);
+                        let workspace = if slot % 10 == 0 { "mine" } else { "other" };
+                        let id = insert_embedded(conn, workspace, &vector);
+                        index.insert(id, &vector);
+                        if workspace == "mine" {
+                            mine.push(id);
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(index.search(&[1.0, 0.0], 30, None).len(), index.len());
+
+            let (hits, statements) = traced(&storage, |conn| {
+                semantic_only_search_with_hnsw(
+                    conn,
+                    anonymous(&[1.0, 0.0]),
+                    10,
+                    0.0,
+                    &SearchOptions {
+                        workspace: Some("mine".to_string()),
+                        ..Default::default()
+                    },
+                    &SearchConfig {
+                        hnsw_enabled: true,
+                        ..Default::default()
+                    },
+                    Some(&index),
+                )
+                .unwrap()
+            });
+            assert_eq!(ids_of(&hits), mine);
+            assert_eq!(exact_scans(&statements), 0);
+        }
+
+        #[test]
+        fn client_limits_neither_overflow_nor_pass_the_candidate_ceiling() {
+            assert_eq!(initial_candidate_k(0), 16);
+            assert_eq!(initial_candidate_k(10), 30);
+            assert_eq!(initial_candidate_k(5000), HNSW_MAX_CANDIDATES);
+            assert_eq!(initial_candidate_k(usize::MAX), HNSW_MAX_CANDIDATES);
+            assert_eq!(limit_as_count(-1), 0);
+
+            let storage = Storage::open_in_memory().unwrap();
+            let mut index = HnswIndex::new(HnswConfig::new(2, VectorMetric::Cosine));
+            storage
+                .with_transaction(|conn| {
+                    for slot in 0..5_usize {
+                        let vector = unit_vector(slot as f32 * 0.1);
+                        index.insert(insert_embedded(conn, "default", &vector), &vector);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            for hnsw_enabled in [false, true] {
+                let config = SearchConfig {
+                    hnsw_enabled,
+                    ..Default::default()
+                };
+                for strategy in [
+                    SearchStrategy::KeywordOnly,
+                    SearchStrategy::SemanticOnly,
+                    SearchStrategy::Hybrid,
+                ] {
+                    for (limit, expected) in [(0, 0), (i64::MAX, 5)] {
+                        let options = SearchOptions {
+                            limit: Some(limit),
+                            strategy: Some(strategy),
+                            ..Default::default()
+                        };
+                        let hits = storage
+                            .with_connection(|conn| {
+                                hybrid_search_with_hnsw(
+                                    conn,
+                                    "bulk memory",
+                                    Some(&[1.0, 0.0]),
+                                    &options,
+                                    &config,
+                                    Some(&index),
+                                )
+                            })
+                            .unwrap();
+                        assert_eq!(hits.len(), expected, "{strategy:?}, limit {limit}");
+                    }
+                }
+            }
+        }
     }
 }

@@ -779,6 +779,7 @@ export class EngramClient implements McpCaller {
     return this.admin.embeddingMigrate(options);
   }
 
+  /** @deprecated Only registers a local agent; the API key is not used. */
   federationAddPeer(
     url: string,
     apiKey: string,
@@ -787,14 +788,17 @@ export class EngramClient implements McpCaller {
     return this.admin.federationAddPeer(url, apiKey, options);
   }
 
+  /** @deprecated Only deregisters a local agent. */
   federationRemovePeer(peerId: string): Promise<unknown> {
     return this.admin.federationRemovePeer(peerId);
   }
 
+  /** @deprecated Only lists local agents. */
   federationListPeers(): Promise<unknown> {
     return this.admin.federationListPeers();
   }
 
+  /** @deprecated Substring search of the local `global` scope, not of peers. */
   federationSearch(
     query: string,
     options?: FederationSearchOptions
@@ -802,10 +806,12 @@ export class EngramClient implements McpCaller {
     return this.admin.federationSearch(query, options);
   }
 
+  /** @deprecated Shares between local agents only. */
   federationShare(memoryId: number, peerId: string): Promise<unknown> {
     return this.admin.federationShare(memoryId, peerId);
   }
 
+  /** @deprecated Reports local sync status, not peer status. */
   federationSyncStatus(): Promise<unknown> {
     return this.admin.federationSyncStatus();
   }

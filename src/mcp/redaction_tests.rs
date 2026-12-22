@@ -98,7 +98,12 @@ fn search_logs_do_not_contain_the_query() {
         body: "provider-body-sentinel-search",
     }));
 
-    let searched = dispatch(&ctx, "memory_search", json!({"query": QUERY}));
+    let searched = dispatch(
+        &ctx,
+        "memory_search",
+        json!({"query": QUERY, "strategy": "hybrid", "explain": true}),
+    );
+    assert_eq!(searched["degraded"]["reason"], "query_embedding_failed");
 
     assert!(
         searched.is_array() || searched.get("results").is_some(),

@@ -13,7 +13,7 @@ pub const TOOLS: &[ToolDef] = &[
                 "properties": {
                     "query": {"type": "string", "description": "Search query"},
                     "limit": {"type": "integer", "default": 20},
-                    "offset": {"type": "integer", "default": 0, "description": "Number of results to skip"},
+                    "offset": {"type": "integer", "default": 0, "description": "Number of results to skip. With unchanged data, pages ending within the first 200 hits share a candidate window. Deeper pages may shift as more candidates are considered."},
                     "min_score": {"type": "number", "default": 0.1},
                     "tags": {"type": "array", "items": {"type": "string"}},
                     "memory_type": {"type": "string", "description": "Filter by memory type (preferred field; alias: type)"},
@@ -24,7 +24,8 @@ pub const TOOLS: &[ToolDef] = &[
                     "include_transcripts": {"type": "boolean", "default": false, "description": "Include transcript chunk memories (excluded by default)"},
                     "include_archived": {"type": "boolean", "default": false, "description": "Include archived memories in search results (default: false)"},
                     "strategy": {"type": "string", "enum": ["auto", "keyword", "keyword_only", "semantic", "semantic_only", "hybrid"], "description": "Force specific strategy (auto selects based on query; keyword/semantic are aliases for keyword_only/semantic_only)"},
-                    "explain": {"type": "boolean", "default": false, "description": "Include match explanations"},
+                    "explain": {"type": "boolean", "default": false, "description": "Include match explanations and a degraded field if query embedding fails and keyword search is used"},
+                    "skip_cache": {"type": "boolean", "default": false, "description": "Bypass search result cache reads and writes for this request"},
                     "rerank": {"type": "boolean", "default": true, "description": "Apply reranking to improve result quality"},
                     "rerank_strategy": {"type": "string", "enum": ["none", "heuristic", "multi_signal"], "default": "heuristic", "description": "Reranking strategy to use"},
                     "policy_rerank": {

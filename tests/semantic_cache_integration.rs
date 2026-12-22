@@ -517,8 +517,10 @@ fn search_cache_hit_wire_compatibility() {
     // Cover both response shapes and both fresh-search formatting branches.
     for global in [false, true] {
         ctx.principal = (!global).then(|| reader("tenant-a"));
+        // Hybrid, because keyword searches never embed the query and so have no
+        // semantic cache tier.
         let mut params = json!({
-            "query": "cachecompat", "global": global, "strategy": "keyword",
+            "query": "cachecompat", "global": global, "strategy": "hybrid",
             "rerank": global, "policy_rerank": true, "tags": ["roadmap"], "offset": 1, "limit": 2,
         });
         if !global {
@@ -536,7 +538,7 @@ fn search_cache_hit_wire_compatibility() {
                 if global { 4 } else { 3 }
             );
             assert!(row["memory"]["id"].is_i64() && row["score"].is_number());
-            assert_eq!(row["match_info"]["strategy"], "keyword_only");
+            assert_eq!(row["match_info"]["strategy"], "hybrid");
             assert_eq!(row["memory"]["tags"], json!(["roadmap"]));
             if global {
                 assert_eq!(row["workspace"], row["memory"]["workspace"]);
