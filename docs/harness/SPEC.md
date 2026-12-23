@@ -481,3 +481,5 @@ O owner solicitou correções no ranking, paginação, cache, seleção vetorial
 A paginação até 200 resultados deve manter a ordem para a mesma consulta, filtros e limite enquanto a listagem estiver no cache. Somente a primeira página pode adotar a ordem de uma consulta semelhante. Validar também deslocamentos que não sejam múltiplos do limite.
 
 Na revisão de b87f0ffe, limitar o volume de resultados em cache e preservar a validade original de listagens adotadas. Um feedback negativo deve descartar a adoção. Considerar a seletividade na escolha de HNSW, reconhecer nomes após ponto inicial e preservar a proximidade entre dois scores positivos. Registrar e testar a correção de travessia no DuckDB.
+
+Após feedback negativo, uma listagem rejeitada não deve voltar por similaridade alta durante sua validade. O ranking deve distinguir .NET de net nas duas direções e reconhecer nomes em .github/workflows e .env. Comparar a normalização atual com min-max nos dois conjuntos rotulados de recuperação, mantendo as demais condições fixas.

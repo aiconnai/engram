@@ -12,6 +12,7 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -260,6 +261,57 @@ impl Default for AdaptiveCacheConfig {
     }
 }
 
+/// Most rejections remembered at once (roughly 100 KiB). They have this limit of
+/// their own instead of counting towards `max_bytes`.
+const MAX_REJECTIONS: usize = 1024;
+
+/// Queries that may not adopt a similar query's listing for now, because the last
+/// one they adopted got negative feedback.
+///
+/// Maps the cache key of the query to the creation time of the rejected listing.
+/// The rejection therefore ends when that listing would have expired.
+#[derive(Default)]
+struct Rejections(HashMap<String, Instant>);
+
+impl Rejections {
+    /// Remember a rejection. At the limit, forget the one that expires first.
+    fn insert(&mut self, cache_key: String, created_at: Instant) {
+        if self.0.len() >= MAX_REJECTIONS && !self.0.contains_key(&cache_key) {
+            let oldest = self
+                .0
+                .iter()
+                .min_by_key(|(_, created_at)| **created_at)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                self.0.remove(&oldest);
+            }
+        }
+        // Different page sizes can have adopted sources of different ages.
+        self.0
+            .entry(cache_key)
+            .and_modify(|at| *at = (*at).max(created_at))
+            .or_insert(created_at);
+    }
+
+    fn contains(&self, cache_key: &str, ttl: Duration) -> bool {
+        self.0
+            .get(cache_key)
+            .is_some_and(|created_at| created_at.elapsed() <= ttl)
+    }
+
+    fn remove_expired(&mut self, ttl: Duration) {
+        self.0.retain(|_, created_at| created_at.elapsed() <= ttl);
+    }
+}
+
+/// State that must change together with the entry map.
+#[derive(Default)]
+struct Ledger {
+    /// Sum of `retained_bytes` over all entries
+    retained_bytes: usize,
+    rejections: Rejections,
+}
+
 /// Search result cache with adaptive thresholds
 pub struct SearchResultCache {
     /// SQLite data_version is connection-local. A handler's cache is paired
@@ -267,10 +319,10 @@ pub struct SearchResultCache {
     data_version: AtomicI64,
     /// Cached entries keyed by cache key (query_hash + filter_hash)
     entries: DashMap<String, Arc<CachedSearchResult>>,
-    /// Sum of `retained_bytes` over `entries`. Every insertion and removal holds
-    /// this lock, so both always agree. Take it before touching the map, never
+    /// Byte count and rejections. Every insertion and removal in `entries` holds
+    /// this lock, so they always agree. Take it before touching the map, never
     /// while holding a map guard. Exact lookups that hit do not need it.
-    retained_bytes: Mutex<usize>,
+    ledger: Mutex<Ledger>,
     /// Configuration
     config: AdaptiveCacheConfig,
     /// Current adaptive threshold
@@ -329,7 +381,7 @@ impl SearchResultCache {
         let threshold_bits = config.similarity_threshold.to_bits();
         Self {
             entries: DashMap::new(),
-            retained_bytes: Mutex::new(0),
+            ledger: Mutex::new(Ledger::default()),
             data_version: AtomicI64::new(-1),
             current_threshold: std::sync::atomic::AtomicU32::new(threshold_bits),
             config,
@@ -343,7 +395,8 @@ impl SearchResultCache {
         let current: i64 = conn.query_row("PRAGMA main.data_version", [], |row| row.get(0))?;
         let previous = self.data_version.swap(current, Ordering::Relaxed);
         if previous != current {
-            self.clear();
+            // Not `clear`: a commit elsewhere does not withdraw a rejection.
+            self.invalidate_where(&mut self.ledger.lock().retained_bytes, |_| true);
         }
         Ok(())
     }
@@ -410,7 +463,7 @@ impl SearchResultCache {
                 );
             } else {
                 drop(entry);
-                let mut retained = self.retained_bytes.lock();
+                let retained = &mut self.ledger.lock().retained_bytes;
                 // Check again: a fresh answer may have replaced it meanwhile.
                 let expired = self
                     .entries
@@ -428,6 +481,8 @@ impl SearchResultCache {
     /// Scans cached entries with identical filter parameters and evaluates cosine
     /// similarity against `query_embedding`. Returns results from the highest-similarity
     /// matching entry exceeding `current_threshold`.
+    ///
+    /// It does not know the query text, so it cannot honor negative feedback.
     pub fn get_semantic(
         &self,
         query_embedding: &[f32],
@@ -439,6 +494,9 @@ impl SearchResultCache {
 
     /// Answer `query` with the first `limit` results of the most similar cached
     /// query, and keep that whole listing under `query` for its later pages.
+    ///
+    /// Returns `None` while `query` has a rejected listing that is not expired.
+    /// Every source is refused, because several can carry the same listing.
     pub(crate) fn adopt_semantic(
         &self,
         query: &str,
@@ -446,14 +504,42 @@ impl SearchResultCache {
         filters: &CacheFilterParams,
         limit: usize,
     ) -> Option<Vec<SearchResult>> {
-        // Held from match to insertion: an invalidation that removes the source
+        // Held from the checks to the insertion: an invalidation or a rejection
         // in between would miss the copy.
-        let mut retained = self.retained_bytes.lock();
+        let mut ledger = self.ledger.lock();
+        if self.is_rejected(&ledger.rejections, query, filters) {
+            return None;
+        }
         let source = self.best_semantic_match(query_embedding, filters)?;
         let page = source.results.iter().take(limit).cloned().collect();
         let adopted = CachedSearchResult::adopted_from(&source, Self::hash_query(query));
-        self.store(&mut retained, adopted);
+        self.store(&mut ledger.retained_bytes, adopted);
         Some(page)
+    }
+
+    // Paging changes the slice, not which rejection applies to a listing.
+    fn rejection_key(query_hash: u64, filters: &CacheFilterParams) -> String {
+        if filters.limit.is_none() && filters.offset.is_none() {
+            return Self::cache_key(query_hash, filters);
+        }
+        let mut key = filters.clone();
+        key.limit = None;
+        key.offset = None;
+        Self::cache_key(query_hash, &key)
+    }
+
+    /// Whether `query` may not adopt a listing under `filters` for now.
+    fn is_rejected(
+        &self,
+        rejections: &Rejections,
+        query: &str,
+        filters: &CacheFilterParams,
+    ) -> bool {
+        if rejections.0.is_empty() {
+            return false;
+        }
+        let cache_key = Self::rejection_key(Self::hash_query(query), filters);
+        rejections.contains(&cache_key, Duration::from_secs(self.config.ttl_seconds))
     }
 
     /// Most similar live entry above the threshold, recorded as a semantic hit.
@@ -509,7 +595,9 @@ impl SearchResultCache {
             return Some(results);
         }
 
-        // Semantic path if embedding provided
+        // Semantic path if embedding provided and the query rejected no listing
+        let query_embedding = query_embedding
+            .filter(|_| !self.is_rejected(&self.ledger.lock().rejections, query, filters));
         if let Some(embedding) = query_embedding {
             if let Some(results) = self.get_semantic(embedding, filters) {
                 return Some(results);
@@ -530,11 +618,11 @@ impl SearchResultCache {
     ) {
         let query_hash = Self::hash_query(query);
         let entry = CachedSearchResult::new(query_hash, query_embedding, filters, results);
-        self.store(&mut self.retained_bytes.lock(), entry);
+        self.store(&mut self.ledger.lock().retained_bytes, entry);
     }
 
     /// Insert `entry`, evicting the oldest ones until it fits both limits.
-    /// `retained` is the locked `retained_bytes`.
+    /// `retained` is the byte count of the locked `ledger`, here and below.
     fn store(&self, retained: &mut usize, entry: CachedSearchResult) {
         let cache_key = Self::cache_key(entry.query_hash, &entry.filter_params);
 
@@ -588,8 +676,11 @@ impl SearchResultCache {
     }
 
     /// Remove every entry that `discard` selects. Returns how many.
-    fn discard_where(&self, discard: impl Fn(&CachedSearchResult) -> bool) -> usize {
-        let mut retained = self.retained_bytes.lock();
+    fn discard_where(
+        &self,
+        retained: &mut usize,
+        mut discard: impl FnMut(&CachedSearchResult) -> bool,
+    ) -> usize {
         let mut discarded = 0usize;
         self.entries.retain(|_, entry| {
             let selected = discard(entry);
@@ -603,25 +694,32 @@ impl SearchResultCache {
     }
 
     /// Like [`Self::discard_where`], counted as invalidations.
-    fn invalidate_where(&self, discard: impl Fn(&CachedSearchResult) -> bool) -> usize {
-        let invalidated = self.discard_where(discard);
+    fn invalidate_where(
+        &self,
+        retained: &mut usize,
+        discard: impl FnMut(&CachedSearchResult) -> bool,
+    ) -> usize {
+        let invalidated = self.discard_where(retained, discard);
         self.stats
             .invalidations
             .fetch_add(invalidated as u64, Ordering::Relaxed);
         invalidated
     }
 
-    /// Remove expired entries
+    /// Remove expired entries and rejections
     pub fn remove_expired(&self) {
         let ttl = Duration::from_secs(self.config.ttl_seconds);
-        self.discard_where(|entry| entry.is_expired(ttl));
+        let mut ledger = self.ledger.lock();
+        ledger.rejections.remove_expired(ttl);
+        self.discard_where(&mut ledger.retained_bytes, |entry| entry.is_expired(ttl));
     }
 
     /// Invalidate cache entries for a specific workspace.
     ///
     /// Returns how many entries were evicted.
     pub fn invalidate_for_workspace(&self, workspace: Option<&str>) -> usize {
-        self.invalidate_where(|v| match workspace {
+        let retained = &mut self.ledger.lock().retained_bytes;
+        self.invalidate_where(retained, |v| match workspace {
             Some(ws) => {
                 v.filter_params.workspace.as_deref() == Some(ws)
                     || v.filter_params.global
@@ -643,15 +741,20 @@ impl SearchResultCache {
         // For now, we do a simple approach: invalidate all entries older than
         // a certain threshold or just clear all.
         // A more sophisticated approach would track memory IDs in each entry.
-        self.invalidate_where(|v| v.results.iter().any(|r| r.memory.id == memory_id));
+        let retained = &mut self.ledger.lock().retained_bytes;
+        self.invalidate_where(retained, |v| {
+            v.results.iter().any(|r| r.memory.id == memory_id)
+        });
     }
 
     /// Clear all cache entries. Returns how many entries were evicted.
+    ///
+    /// Also forgets rejected adoptions, which every other invalidation keeps.
     pub fn clear(&self) -> usize {
-        let mut retained = self.retained_bytes.lock();
+        let mut ledger = self.ledger.lock();
         let count = self.entries.len();
         self.entries.clear();
-        *retained = 0;
+        *ledger = Ledger::default();
         self.stats
             .invalidations
             .fetch_add(count as u64, Ordering::Relaxed);
@@ -661,7 +764,8 @@ impl SearchResultCache {
     /// Record feedback for a query (adjusts adaptive threshold).
     ///
     /// The MCP feedback contract identifies only the query and workspace.
-    /// Reconsider all adopted variants of that pair, including filtered pages.
+    /// Drop all adopted variants of that pair, including filtered pages, and let
+    /// none of them adopt again until the dropped listing would have expired.
     /// Keep original results and entries in other workspaces.
     pub fn record_feedback(&self, query: &str, filters: &CacheFilterParams, positive: bool) {
         let query_hash = Self::hash_query(query);
@@ -674,7 +778,20 @@ impl SearchResultCache {
             }
         }
         if !positive {
-            self.invalidate_where(|entry| entry.adopted && matches(entry));
+            // One lock for both steps, so no adoption slips in between.
+            let mut ledger = self.ledger.lock();
+            let Ledger {
+                retained_bytes,
+                rejections,
+            } = &mut *ledger;
+            self.invalidate_where(retained_bytes, |entry| {
+                let rejected = entry.adopted && matches(entry);
+                if rejected {
+                    let cache_key = Self::rejection_key(entry.query_hash, &entry.filter_params);
+                    rejections.insert(cache_key, entry.created_at);
+                }
+                rejected
+            });
         }
 
         // Adjust threshold based on feedback
@@ -713,7 +830,7 @@ impl SearchResultCache {
             evictions: self.stats.evictions.load(Ordering::Relaxed),
             current_threshold: self.current_threshold(),
             ttl_seconds: self.config.ttl_seconds,
-            bytes_used: *self.retained_bytes.lock(),
+            bytes_used: self.ledger.lock().retained_bytes,
             max_bytes: self.config.max_bytes,
         }
     }
@@ -1397,5 +1514,227 @@ mod tests {
         cache.record_feedback("adopter", &base, false);
         cache.record_feedback("source", &base, false);
         assert_eq!(cache.stats().entries, 14);
+    }
+
+    const SOURCE_EMBEDDING: [f32; 2] = [1.0, 0.0];
+
+    fn workspace_filters(workspace: &str) -> CacheFilterParams {
+        CacheFilterParams {
+            workspace: Some(workspace.to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// Cache a one-result listing that similar queries can adopt.
+    fn put_source(cache: &SearchResultCache, query: &str, filters: &CacheFilterParams, id: i64) {
+        let results = vec![make_test_result(id, "source", 0.9)];
+        cache.put(
+            query,
+            Some(SOURCE_EMBEDDING.to_vec()),
+            filters.clone(),
+            results,
+        );
+    }
+
+    /// Like [`put_source`], but created `age` ago.
+    fn put_aged_source(
+        cache: &SearchResultCache,
+        query: &str,
+        filters: &CacheFilterParams,
+        id: i64,
+        age: Duration,
+    ) {
+        let entry = CachedSearchResult {
+            created_at: Instant::now().checked_sub(age).expect("representable age"),
+            ..CachedSearchResult::new(
+                SearchResultCache::hash_query(query),
+                Some(SOURCE_EMBEDDING.to_vec()),
+                filters.clone(),
+                vec![make_test_result(id, "source", 0.9)],
+            )
+        };
+        cache.store(&mut cache.ledger.lock().retained_bytes, entry);
+    }
+
+    /// ID of the first result that `query` adopts, if it adopts any.
+    fn adopt(
+        cache: &SearchResultCache,
+        query: &str,
+        embedding: &[f32],
+        filters: &CacheFilterParams,
+    ) -> Option<i64> {
+        cache
+            .adopt_semantic(query, embedding, filters, 1)
+            .map(|page| page[0].memory.id)
+    }
+
+    fn rejection_count(cache: &SearchResultCache) -> usize {
+        cache.ledger.lock().rejections.0.len()
+    }
+
+    #[test]
+    fn a_rejected_listing_is_not_adopted_again_however_similar_the_query_is() {
+        for similarity in [0.97_f32, 1.0] {
+            let cache = SearchResultCache::new(AdaptiveCacheConfig::default());
+            let filters = workspace_filters("ws1");
+            let near = [similarity, (1.0 - similarity * similarity).sqrt()];
+            put_source(&cache, "a", &filters, 1);
+            assert_eq!(adopt(&cache, "b", &near, &filters), Some(1));
+
+            cache.record_feedback("b", &filters, false);
+            assert!(similarity > cache.current_threshold(), "still a match");
+            assert_eq!(adopt(&cache, "b", &near, &filters), None, "{similarity}");
+            assert!(cache.get("b", Some(&near), &filters).is_none());
+
+            // The same listing under another query is no way around it.
+            assert_eq!(adopt(&cache, "c", &near, &filters), Some(1));
+            put_source(&cache, "twin", &filters, 1);
+            assert_eq!(adopt(&cache, " B ", &near, &filters), None);
+
+            // The new listing is served, and losing it does not lift the block.
+            let own = vec![make_test_result(2, "own", 0.9)];
+            cache.put("b", Some(near.to_vec()), filters.clone(), own);
+            let served = cache.get_exact("b", &filters).expect("own listing");
+            assert_eq!(served[0].memory.id, 2);
+            cache.invalidate_for_memory(2);
+            assert!(cache.get_exact("b", &filters).is_none());
+            assert_eq!(adopt(&cache, "b", &near, &filters), None);
+
+            assert!(cache.get_exact("a", &filters).is_some());
+            assert_accounted(&cache, "rejection");
+        }
+    }
+
+    #[test]
+    fn a_rejection_ends_when_the_rejected_listing_would_have_expired() {
+        let mut cache = SearchResultCache::new(AdaptiveCacheConfig::default());
+        let filters = workspace_filters("ws1");
+        put_aged_source(&cache, "a", &filters, 1, Duration::from_secs(100));
+        assert_eq!(adopt(&cache, "b", &SOURCE_EMBEDDING, &filters), Some(1));
+        cache.record_feedback("b", &filters, false);
+
+        // A newer source does not prolong or shorten it, nor does new feedback.
+        put_source(&cache, "a", &filters, 1);
+        cache.record_feedback("b", &filters, false);
+        cache.remove_expired();
+        assert_eq!(adopt(&cache, "b", &SOURCE_EMBEDDING, &filters), None);
+
+        // Now the rejected listing is past its TTL. One counted from the
+        // feedback would still be running, like the one of the newer source.
+        cache.config.ttl_seconds = 60;
+        assert_eq!(adopt(&cache, "b", &SOURCE_EMBEDDING, &filters), Some(1));
+        assert_eq!(rejection_count(&cache), 1);
+        cache.remove_expired();
+        assert_eq!(rejection_count(&cache), 0);
+    }
+
+    #[test]
+    fn a_rejection_spares_other_workspaces_and_filters() {
+        let cache = SearchResultCache::new(AdaptiveCacheConfig::default());
+        let rejected = workspace_filters("ws1");
+        let others = [
+            workspace_filters("ws2"),
+            CacheFilterParams {
+                tags: Some(vec!["tag".to_string()]),
+                ..rejected.clone()
+            },
+        ];
+        for (id, filters) in (1..).zip(std::iter::once(&rejected).chain(&others)) {
+            put_source(&cache, "a", filters, id);
+        }
+        assert_eq!(adopt(&cache, "b", &SOURCE_EMBEDDING, &rejected), Some(1));
+
+        cache.record_feedback("b", &rejected, false);
+
+        assert_eq!(adopt(&cache, "b", &SOURCE_EMBEDDING, &rejected), None);
+        let resized = CacheFilterParams {
+            limit: Some(10),
+            ..rejected.clone()
+        };
+        put_source(&cache, "a", &resized, 4);
+        assert_eq!(adopt(&cache, "b", &SOURCE_EMBEDDING, &resized), None);
+        for (id, filters) in (2..).zip(&others) {
+            assert_eq!(adopt(&cache, "b", &SOURCE_EMBEDDING, filters), Some(id));
+        }
+    }
+
+    #[test]
+    fn only_an_explicit_clear_forgets_rejections_early() {
+        let cache = SearchResultCache::new(AdaptiveCacheConfig::default());
+        let filters = workspace_filters("ws1");
+        put_source(&cache, "a", &filters, 1);
+        assert_eq!(adopt(&cache, "b", &SOURCE_EMBEDDING, &filters), Some(1));
+        cache.record_feedback("b", &filters, false);
+
+        assert_eq!(cache.invalidate_for_workspace(Some("ws1")), 1);
+        put_source(&cache, "a", &filters, 1);
+        assert_eq!(adopt(&cache, "b", &SOURCE_EMBEDDING, &filters), None);
+
+        // The first observation always counts as a change.
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory database");
+        cache.observe_peer_commits(&conn).expect("data version");
+        let stats = cache.stats();
+        assert_eq!((stats.entries, stats.bytes_used), (0, 0));
+        put_source(&cache, "a", &filters, 1);
+        assert_eq!(adopt(&cache, "b", &SOURCE_EMBEDDING, &filters), None);
+
+        cache.clear();
+        assert_eq!(rejection_count(&cache), 0);
+        put_source(&cache, "a", &filters, 1);
+        assert_eq!(adopt(&cache, "b", &SOURCE_EMBEDDING, &filters), Some(1));
+    }
+
+    #[test]
+    fn remembered_rejections_are_bounded_and_the_first_to_expire_goes_first() {
+        let cache = SearchResultCache::new(AdaptiveCacheConfig::default());
+        let filters = workspace_filters("ws1");
+        let reject = |query: &str| {
+            let adopted = adopt(&cache, query, &SOURCE_EMBEDDING, &filters);
+            assert_eq!(adopted, Some(1), "{query}");
+            cache.record_feedback(query, &filters, false);
+        };
+        put_aged_source(&cache, "a", &filters, 1, Duration::from_secs(10));
+        reject("oldest");
+        put_source(&cache, "a", &filters, 1);
+
+        for i in 1..MAX_REJECTIONS {
+            reject(&format!("query {i}"));
+        }
+        assert_eq!(rejection_count(&cache), MAX_REJECTIONS);
+        let blocked = |query: &str| adopt(&cache, query, &SOURCE_EMBEDDING, &filters).is_none();
+        assert!(blocked("oldest"));
+
+        reject("one more");
+        assert_eq!(rejection_count(&cache), MAX_REJECTIONS);
+        assert!(!blocked("oldest"));
+        assert!(blocked("query 1") && blocked("one more"));
+        assert_accounted(&cache, "many rejections");
+    }
+
+    #[test]
+    fn a_concurrent_adoption_never_brings_a_rejected_listing_back() {
+        let filters = workspace_filters("ws1");
+        for round in 0..50 {
+            let cache = SearchResultCache::new(AdaptiveCacheConfig::default());
+            put_source(&cache, "a", &filters, 1);
+            std::thread::scope(|scope| {
+                for _ in 0..3 {
+                    scope.spawn(|| {
+                        for _ in 0..50 {
+                            adopt(&cache, "b", &SOURCE_EMBEDDING, &filters);
+                        }
+                    });
+                }
+                scope.spawn(|| {
+                    assert_eq!(adopt(&cache, "b", &SOURCE_EMBEDDING, &filters), Some(1));
+                    cache.record_feedback("b", &filters, false);
+                    for _ in 0..50 {
+                        assert!(cache.get_exact("b", &filters).is_none(), "round {round}");
+                    }
+                });
+            });
+            assert!(cache.get_exact("b", &filters).is_none(), "round {round}");
+            assert_accounted(&cache, "after the race");
+        }
     }
 }

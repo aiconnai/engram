@@ -1019,3 +1019,5 @@ Em 2026-12-21, sobre `e7c2a50f`, o owner solicitou revisão independente Sonnet 
 Em 2026-12-22 o responsável pediu correções no PR #294 após a revisão comercial, com benchmarks e CI completa antes de commit e push na mesma branch. A revisão abrange também as advertências do SDK Python e os limites inválidos de scope_search. Sem merge ou release.
 
 O parecer sobre b87f0ffe apontou sete itens. O responsável solicitou a correção de todos no PR #294 e nova execução dos benchmarks e da CI completa. O canvas registra o motivo da exceção local do DuckDB e os cenários de regressão.
+
+O parecer sobre 3f4f3b58 motivou a correção da readopção após feedback negativo (D) e de nomes pontuados (E). Para F, o responsável solicitou uma comparação quantitativa de qualidade e nova execução dos benchmarks e da CI completa antes de commit e push no PR #294. Sem merge ou release.

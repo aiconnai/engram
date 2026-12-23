@@ -599,7 +599,7 @@ impl Embedder for NearEmbedder {
 }
 
 #[test]
-fn negative_feedback_rechecks_adoptions_across_filters_in_the_workspace() {
+fn negative_feedback_blocks_adoptions_across_rejected_filters_in_the_workspace() {
     let mut ctx = test_ctx();
     ctx.embedder = Arc::new(NearEmbedder {
         dimensions: ctx.embedder.dimensions(),
@@ -636,17 +636,97 @@ fn negative_feedback_rechecks_adoptions_across_filters_in_the_workspace() {
     assert_eq!(ctx.search_cache.stats().entries, 2);
 
     search("near feedback listing", json!(null));
-    assert_eq!(
-        hits(),
-        (1, 2),
-        "searched again under the stricter threshold"
-    );
+    assert_eq!(hits(), (1, 2), "the rejected listing must be recomputed");
     search("near feedback listing", json!(["tagged"]));
-    assert_eq!(
-        hits(),
-        (1, 2),
-        "the tagged variant also rechecks similarity"
-    );
+    assert_eq!(hits(), (1, 2), "the tagged listing must also be recomputed");
+}
+
+const SOURCE_QUERY: &str = "rejected listing alpha";
+const REJECTING_QUERY: &str = "rejected listing beta";
+
+/// Gives `REJECTING_QUERY` the cosine `similarity` to every other text.
+struct RejectingEmbedder {
+    dimensions: usize,
+    similarity: f32,
+}
+
+impl Embedder for RejectingEmbedder {
+    fn embed(&self, text: &str) -> engram::error::Result<Vec<f32>> {
+        let similarity = if text == REJECTING_QUERY {
+            self.similarity
+        } else {
+            1.0
+        };
+        let mut vector = vec![0.0; self.dimensions];
+        vector[0] = similarity;
+        vector[1] = (1.0 - similarity * similarity).sqrt();
+        Ok(vector)
+    }
+
+    fn dimensions(&self) -> usize {
+        self.dimensions
+    }
+
+    fn model_name(&self) -> &str {
+        "rejected-listing-test"
+    }
+}
+
+#[test]
+fn a_rejected_listing_does_not_return_on_the_next_search_however_similar() {
+    for similarity in [0.97, 1.0] {
+        let mut ctx = test_ctx();
+        ctx.embedder = Arc::new(RejectingEmbedder {
+            dimensions: ctx.embedder.dimensions(),
+            similarity,
+        });
+        for workspace in ["default", "other"] {
+            for i in 0..3 {
+                create_in(&ctx, &format!("{SOURCE_QUERY} {i}"), workspace);
+                create_in(&ctx, &format!("{REJECTING_QUERY} {i}"), workspace);
+            }
+        }
+        // Each query matches only its own three memories by keyword, so the two
+        // listings start differently.
+        let search = |query: &str, workspace: &str| {
+            let params = json!({
+                "query": query, "strategy": "hybrid", "rerank": false,
+                "workspace": workspace, "limit": 2,
+            });
+            let ids = hit_ids(&search::memory_search(&ctx, params));
+            assert_eq!(ids.len(), 2, "{query} in {workspace}");
+            ids
+        };
+        let hits = || {
+            let stats = ctx.search_cache.stats();
+            (stats.exact_hits, stats.semantic_hits)
+        };
+
+        let source = search(SOURCE_QUERY, "default");
+        assert_eq!(search(REJECTING_QUERY, "default"), source, "adopted");
+        let other_source = search(SOURCE_QUERY, "other");
+        assert_eq!(search(REJECTING_QUERY, "other"), other_source, "adopted");
+        assert_eq!(hits(), (0, 2), "{similarity}");
+
+        let feedback = search::search_cache_feedback(
+            &ctx,
+            json!({"query": REJECTING_QUERY, "positive": false, "workspace": "default"}),
+        );
+        assert_eq!(feedback["recorded"], true, "{feedback}");
+        let threshold = ctx.search_cache.current_threshold();
+        assert!(similarity > threshold, "the source is still similar enough");
+
+        let fresh = search(REJECTING_QUERY, "default");
+        assert_eq!(hits(), (0, 2), "{similarity}: searched again");
+        assert_ne!(fresh, source, "{similarity}");
+
+        // The new listing is cached. Everything else is served as before.
+        assert_eq!(search(REJECTING_QUERY, "default"), fresh);
+        assert_eq!(hits(), (1, 2), "{similarity}");
+        assert_eq!(search(SOURCE_QUERY, "default"), source);
+        assert_eq!(search(REJECTING_QUERY, "other"), other_source);
+        assert_eq!(hits(), (3, 2), "{similarity}");
+    }
 }
 
 #[test]

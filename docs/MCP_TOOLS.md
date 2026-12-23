@@ -975,7 +975,7 @@ Extract patterns from Langfuse traces without saving. Preview mode for pattern d
 
 ### `search_cache_feedback`
 
-Report feedback on search results quality. Helps tune the adaptive cache threshold.
+Report search result quality and tune the adaptive cache threshold. Negative feedback removes adopted listings for the query in this workspace and blocks reuse for those filters until the original expiry, subject to cache capacity and clearing.
 
 - Tier: `standard`
 - Group: `search`

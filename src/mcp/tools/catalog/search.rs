@@ -228,7 +228,7 @@ pub const TOOLS: &[ToolDef] = &[
         },
     ToolDef {
             name: "search_cache_feedback",
-            description: "Report feedback on search results quality. Helps tune the adaptive cache threshold.",
+            description: "Report search result quality and tune the adaptive cache threshold. Negative feedback removes adopted listings for the query in this workspace and blocks reuse for those filters until the original expiry, subject to cache capacity and clearing.",
             schema: r#"{
                 "type": "object",
                 "properties": {

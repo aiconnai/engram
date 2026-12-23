@@ -629,13 +629,21 @@ struct Word {
     cut_character: bool,
 }
 
+/// Query word whose leading dot is never optional. `.net` with an entity `net`
+/// has the same form as `.env` with an entity `env`, so only the word itself
+/// tells the product name from a path.
+const DOTTED_NAME: &str = ".net";
+
 impl Word {
     /// Whether this query word mentions `name`, a word of an entity name. The
     /// leading dot of a path is optional, so `.github` mentions `GitHub`. A dot
-    /// in the name is not: `net` does not mention `.NET`.
+    /// in the name is not: `net` does not mention `.NET`. Nor does `.net` mention
+    /// `net`, see [`DOTTED_NAME`].
     fn mentions(&self, name: &Word) -> bool {
         self.cut_character == name.cut_character
-            && (self.text == name.text || self.text.strip_prefix('.') == Some(name.text.as_str()))
+            && (self.text == name.text
+                || (self.text != DOTTED_NAME
+                    && self.text.strip_prefix('.') == Some(name.text.as_str())))
     }
 }
 
@@ -1071,6 +1079,89 @@ mod tests {
         assert_eq!(boosted("京の予定"), Vec::<i64>::new());
         // Known limit: no word segmentation inside a run
         assert_eq!(boosted("東京出張"), Vec::<i64>::new());
+    }
+
+    /// Rerank `n` results that differ only in search rank and entity links.
+    fn rerank_neutral(conn: &rusqlite::Connection, n: usize, query: &str) -> Vec<RerankResult> {
+        let results = results_with_scores("Shared neutral content", &rrf_scores(n));
+        let reranked = Reranker::new().rerank(results, query, Some(conn));
+        assert_rerank_contract(&reranked, n);
+        reranked
+    }
+
+    #[test]
+    fn dotted_net_and_net_are_distinct_in_both_directions() {
+        // Memory 1 has no entity
+        let conn = entity_connection(&[(2, "net", "[]"), (3, ".NET", "[]")]);
+
+        for query in [
+            ".net",
+            "upgrade to .net 9",
+            "migrar para .NET.",
+            "port it (.NET)",
+            "o runtime \".NET\"",
+            "o runtime “.NET”",
+            ".NET, depois Java",
+            "C#/.NET",
+            "talvez .NET...",
+        ] {
+            let reranked = rerank_neutral(&conn, 3, query);
+            assert_eq!(boosted_ids(&reranked), vec![3], "{query}");
+            assert_eq!(ids(&reranked), vec![3, 1, 2], "{query}");
+        }
+
+        for query in [
+            "net",
+            "net revenue report",
+            "gross or net.",
+            "revenue (net)",
+            "the \"net\" value",
+            "net, not gross",
+            "fim. NET",
+            "...net",
+            "net...",
+        ] {
+            let reranked = rerank_neutral(&conn, 3, query);
+            assert_eq!(boosted_ids(&reranked), vec![2], "{query}");
+            assert_eq!(ids(&reranked), vec![2, 1, 3], "{query}");
+        }
+
+        let both = rerank_neutral(&conn, 3, "net revenue of .NET");
+        assert_eq!(boosted_ids(&both), vec![2, 3]);
+    }
+
+    #[test]
+    fn dotted_net_does_not_mention_net_without_a_dotted_entity() {
+        let conn = entity_connection(&[(2, "net", "[]"), (3, "Network", r#"["net"]"#)]);
+
+        let dotted = rerank_neutral(&conn, 3, "upgrade to .net 9");
+        assert_eq!(boosted_ids(&dotted), Vec::<i64>::new());
+        assert_eq!(ids(&dotted), vec![1, 2, 3]);
+
+        let plain = rerank_neutral(&conn, 3, "net revenue");
+        assert_eq!(boosted_ids(&plain), vec![2, 3]);
+        assert_eq!(ids(&plain), vec![2, 3, 1]);
+    }
+
+    #[test]
+    fn leading_dot_of_other_words_stays_optional() {
+        let conn = entity_connection(&[(2, "env", "[]"), (3, ".env", "[]"), (4, "GitHub", "[]")]);
+        // The dot is optional in the query only, so `.env` mentions both entities
+        let cases: [(&str, &[i64], &[i64]); 8] = [
+            (".github/workflows", &[4], &[4, 1, 2, 3]),
+            ("edit (.github).", &[4], &[4, 1, 2, 3]),
+            ("where is .env", &[2, 3], &[2, 3, 1, 4]),
+            ("copy \".env\", then stop.", &[2, 3], &[2, 3, 1, 4]),
+            ("env", &[2], &[2, 1, 3, 4]),
+            ("wait...env", &[2], &[2, 1, 3, 4]),
+            (".env, .github", &[2, 3, 4], &[2, 3, 4, 1]),
+            (".environment", &[], &[1, 2, 3, 4]),
+        ];
+        for (query, boosted, order) in cases {
+            let reranked = rerank_neutral(&conn, 4, query);
+            assert_eq!(boosted_ids(&reranked), boosted, "{query}");
+            assert_eq!(ids(&reranked), order, "{query}");
+        }
     }
 
     #[test]

@@ -64,3 +64,21 @@ O parecer sobre b87f0ffe apontou o tamanho das listagens em cache, a seletividad
 Na validação anterior com todos os recursos, a consulta recursiva sobre a tabela SQLite anexada falhou em quatro testes unitários de conexão e vizinhança e no teste de integração test_path_finding_end_to_end. O DuckDB 1.5.6 retornou erro 1 sem informação adicional. Uma reprodução com as bibliotecas do Engram isolou o otimizador common_subplan ao desativar uma otimização por vez. A mesma consulta passou com common_subplan desativado.
 
 O commit b87f0ffe restringiu o ajuste à conexão privada criada em src/graph/duckdb_graph/lifecycle.rs. Os 14 testes unitários e seis de integração do grafo passaram com as consultas originais. Ao atualizar o DuckDB, reavaliar o ajuste executando cargo test --profile ci --all-features --lib graph::duckdb_graph e cargo test --profile ci --all-features --test duckdb_graph_tests com e sem a configuração. Verificar em especial escopo e validade temporal nos saltos intermediários.
+
+## Revisão de 3f4f3b58
+
+**D. Feedback negativo.** A remoção e o registro da rejeição ocorrem sob o mesmo lock da adoção. O bloqueio acompanha a validade da listagem rejeitada para aquela consulta e aqueles filtros, inclusive se o tamanho da página mudar. Uma busca calculada para a própria consulta continua válida. Limpar o cache inteiro apaga os bloqueios. O registro mantém até 1.024 chaves separadas do orçamento dos resultados e, quando lotado, substitui a que venceria primeiro.
+
+**E. Nomes pontuados.** A busca distingue o token .NET de net nos dois sentidos. A exceção se restringe ao nome isolado. .github/workflows e .env ainda reconhecem GitHub e env. O ponto dentro de ASP.NET continua separando palavras.
+
+**F. Comparação quantitativa.** Rodar o teste def_ranking_quality de tests/retrieval_quality.rs com --nocapture em duas cópias idênticas. Na cópia de controle, substituir apenas normalize_scores de src/search/rerank.rs pela função de b87f0ffe. Cada conjunto é medido duas vezes por modo com o reranqueamento heurístico ativo, sem cache e com extração de entidades. Conferir os hashes dos conjuntos e os IDs brutos por consulta. As métricas abaixo são médias por consulta em dados sintéticos e não estimam a qualidade em produção.
+
+| Conjunto e modo | Consultas | MRR@10 antes → depois | nDCG@10 antes → depois | Recall@10 antes → depois |
+|---|---:|---:|---:|---:|
+| Representativo, lexical e híbrido separadamente | 6 por modo | 1 → 1 | 1 → 1 | 1 → 1 |
+| Candidato, lexical | 49 | 0,87755 → 0,87755 | 0,87152 → 0,87152 | 0,85714 → 0,85714 |
+| Candidato, híbrido TF-IDF | 49 | 0,93367 → 0,95190 | 0,93495 → 0,95338 | 0,94898 → 0,96939 |
+
+Na busca híbrida do conjunto candidato, 44 consultas tinham pelo menos três resultados. A lista dos dez primeiros mudou em 13 consultas. Só q-pt-para-backup mudou o primeiro colocado, de cl-senha para cl-backup. Todo o ganho de recall veio de q-en-typo-backup. Excluindo esse caso, o único com mudança no conjunto de IDs com bônus de entidade entre os dez primeiros, o nDCG@10 nas outras 48 consultas passou de 0,95443 para 0,96629.
+
+O peso efetivo do bônus de entidade pode mudar a ordem. Com scores de 0,80, 0,70 e 0,40 e bônus de 0,08 só para o segundo, a diferença final entre primeiro e segundo passa de +0,070 para −0,005. A razão preserva diferenças pequenas e permite essa inversão. Manter a normalização atual, acompanhando a relevância em conjuntos maiores com rótulos humanos.
