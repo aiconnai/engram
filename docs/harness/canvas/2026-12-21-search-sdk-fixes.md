@@ -90,3 +90,9 @@ Uma escrita pode remover a cópia exibida antes de o usuário avaliá-la. Guarda
 Cada histórico comporta 1.024 registros compartilhados entre workspaces. Ao atingir o limite, percorrer os registros para remover o primeiro a expirar. Sob pressão, o usuário pode perder a proteção antes do prazo. Nenhum desses registros armazena o texto, o vetor ou a lista de resultados.
 
 Repetir a escrita antes do feedback e a limpeza em outro workspace depois dele com similaridades 0,97 e 1,0. Recarregar a origem para verificar a rejeição. Em E, verificar nomes e aliases de .NET Core, .NET Foundation e ASP.NET. Em F, comparar as listas ordenadas e as métricas das mesmas consultas sintéticas sem alterar o cálculo.
+
+### Validade restante e limpeza periódica
+
+Com 1.024 chaves, comparar a origem da nova chave com a origem mais antiga já armazenada. Feedback tardio sobre uma listagem que expira antes das demais não deve remover uma proteção mais duradoura. Manter o maior prazo entre variantes de uma mesma chave, sem renovar a validade a partir do feedback. A seleção no limite continua linear no tamanho do histórico.
+
+Exercitar um ciclo de limpeza sem esperar pelo temporizador. Se houver exclusões, verificar que a listagem sai e a rejeição permanece. No teste concorrente, garantir que a cópia adotada desapareça antes do feedback e verificar que a rejeição ainda impede a readopção.

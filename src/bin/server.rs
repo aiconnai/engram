@@ -970,6 +970,35 @@ fn search_config_for(hnsw_enabled: bool) -> SearchConfig {
     }
 }
 
+/// One cycle of the `memory-cleanup` thread: delete expired memories and, once
+/// that committed, refresh what was derived from them. `hnsw` is `None` when the
+/// vector index is disabled. Failures are logged; the next cycle tries again.
+fn run_memory_cleanup_cycle_logged(
+    storage: &Storage,
+    hnsw: Option<&parking_lot::RwLock<engram::search::HnswIndex<i64>>>,
+    cache: &engram::search::SearchResultCache,
+    model: &str,
+) {
+    match storage.with_transaction(engram::storage::queries::cleanup_expired_memories) {
+        Ok(deleted) => {
+            if deleted > 0 {
+                tracing::info!("Cleaned up {} expired memories", deleted);
+                // Not `clear`: an expiry does not withdraw search feedback.
+                cache.invalidate_all();
+                if let Some(index) = hnsw {
+                    engram::search::hnsw_sync::sync_hnsw_for_model_logged(storage, index, model);
+                }
+            }
+        }
+        Err(e) => {
+            tracing::error!(
+                error = %engram::observability::redact::redacted(&e),
+                "Error cleaning up expired memories"
+            );
+        }
+    }
+}
+
 fn main() -> Result<()> {
     // Initialize logging to stderr (stdout is for MCP protocol)
     tracing_subscriber::registry()
@@ -1145,29 +1174,12 @@ fn main() -> Result<()> {
             );
 
             while token.wait_interval(interval) {
-                match cleanup_storage.with_transaction(|conn| {
-                    engram::storage::queries::cleanup_expired_memories(conn)
-                }) {
-                    Ok(deleted) => {
-                        if deleted > 0 {
-                            tracing::info!("Cleaned up {} expired memories", deleted);
-                            cleanup_cache.invalidate_all();
-                            if cleanup_hnsw_enabled {
-                                engram::search::hnsw_sync::sync_hnsw_for_model_logged(
-                                    &cleanup_storage,
-                                    &cleanup_hnsw,
-                                    &cleanup_model,
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            error = %engram::observability::redact::redacted(&e),
-                            "Error cleaning up expired memories"
-                        );
-                    }
-                }
+                run_memory_cleanup_cycle_logged(
+                    &cleanup_storage,
+                    cleanup_hnsw_enabled.then_some(cleanup_hnsw.as_ref()),
+                    &cleanup_cache,
+                    &cleanup_model,
+                );
             }
             tracing::info!("Memory cleanup thread stopped");
         });

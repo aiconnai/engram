@@ -475,6 +475,109 @@ crate::engram_server_only! {
         }
     }
 
+    /// Runs the function that the `memory-cleanup` thread calls on every interval.
+    #[test]
+    fn cleanup_cycle_drops_expired_results_but_keeps_search_feedback() {
+        let embedder = create_embedder(&EmbeddingConfig::default()).unwrap();
+        let (progress_tx, _rx) = std::sync::mpsc::channel();
+        let handler = EngramHandler::new(
+            Storage::open_in_memory().unwrap(),
+            embedder,
+            progress_tx,
+            search_config_for(true),
+        );
+        let cache = &handler.search_cache;
+        let run_cycle = || {
+            run_memory_cleanup_cycle_logged(
+                &handler.storage,
+                Some(handler.hnsw_index.as_ref()),
+                cache,
+                handler.embedder.model_name(),
+            );
+        };
+        let call = |tool: &str, params: Value| {
+            let response = handler.handle_tool_call(tool, params, None, None);
+            assert!(response.get("error").is_none(), "{tool}: {response}");
+            response
+        };
+        let create = |params: Value| call("memory_create", params)["id"].as_i64().unwrap();
+        let search = |query: &str| -> Vec<i64> {
+            let params = json!({
+                "query": query,
+                "workspace": "default",
+                "strategy": "semantic",
+                "rerank": false
+            });
+            let hits = call("memory_search", params);
+            let hits = hits.as_array().expect("search results");
+            hits.iter()
+                .map(|hit| hit["memory"]["id"].as_i64().unwrap())
+                .collect()
+        };
+        // Whether the query is answered with the listing of a similar one.
+        let adopts = |query: &str| {
+            let before = cache.stats().semantic_hits;
+            search(query);
+            cache.stats().semantic_hits > before
+        };
+        let reject = |query: &str| {
+            let params = json!({"query": query, "workspace": "default", "positive": false});
+            call("search_cache_feedback", params);
+        };
+
+        let kept = create(json!({"content": "shared topic kept", "workspace": "default"}));
+        let expiring = create(json!({
+            "content": "shared topic expiring",
+            "workspace": "default",
+            "tier": "daily",
+            "ttl_seconds": 3600
+        }));
+
+        // The embedder ignores punctuation and the cache key does not, so these
+        // are distinct queries with the same embedding.
+        let (source, rejected) = ("shared topic", "shared-topic");
+        let (judged_later, bystander) = ("shared/topic", "shared, topic");
+        assert!(!adopts(source));
+        assert!(adopts(rejected));
+        reject(rejected);
+        assert!(!adopts(rejected), "rejected before any cleanup");
+        assert!(adopts(judged_later));
+
+        // Nothing has expired yet, so the cycle must leave everything alone.
+        let entries = cache.stats().entries;
+        run_cycle();
+        assert_eq!(cache.stats().entries, entries);
+        assert!(handler.hnsw_index.read().contains(&expiring));
+
+        handler
+            .storage
+            .with_transaction(|conn| {
+                let sql = "UPDATE memories SET expires_at = '2000-01-01T00:00:00Z' WHERE id = ?1";
+                assert_eq!(conn.execute(sql, [expiring])?, 1);
+                Ok(())
+            })
+            .unwrap();
+        assert!(search(source).contains(&expiring), "still served from the cache");
+
+        run_cycle();
+
+        let expired_left = handler
+            .storage
+            .with_connection(engram::storage::queries::count_expired_memories)
+            .unwrap();
+        assert_eq!(expired_left, 0);
+        assert_eq!(cache.stats().entries, 0);
+        assert!(!handler.hnsw_index.read().contains(&expiring));
+        assert!(handler.hnsw_index.read().contains(&kept));
+        assert_eq!(search(source), [kept]);
+
+        // `clear` instead of `invalidate_all` would forget both of these.
+        assert!(!adopts(rejected), "the rejection must survive the cleanup");
+        reject(judged_later);
+        assert!(!adopts(judged_later), "late feedback must still find the adoption");
+        assert!(adopts(bystander), "other queries may adopt the new listing");
+    }
+
     #[cfg(feature = "hooks")]
     #[test]
     fn test_anonymous_and_readonly_principals_do_not_drain_pending_injections_and_errors_skip_post_tool_use() {

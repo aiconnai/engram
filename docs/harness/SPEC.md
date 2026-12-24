@@ -485,3 +485,5 @@ Na revisão de b87f0ffe, limitar o volume de resultados em cache e preservar a v
 Após feedback negativo, uma listagem rejeitada não deve voltar por similaridade alta durante sua validade. O ranking deve distinguir .NET de net nas duas direções e reconhecer nomes em .github/workflows e .env. Comparar a normalização atual com min-max nos dois conjuntos rotulados de recuperação, mantendo as demais condições fixas.
 
 Uma escrita entre a adoção e o feedback negativo deve preservar a associação com a consulta. A limpeza automática de memórias deve invalidar resultados e preservar rejeições até a expiração original, dentro dos limites do histórico. Testar nomes e aliases compostos com .NET e manter a normalização de scores.
+
+Ao atingir a capacidade do histórico de adoções ou rejeições, incluir o registro recebido na escolha do primeiro a expirar. Testar a preservação do feedback no ciclo periódico do servidor e forçar a invalidação entre adoção e feedback no teste concorrente.

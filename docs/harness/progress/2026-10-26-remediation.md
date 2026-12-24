@@ -1023,3 +1023,5 @@ O parecer sobre b87f0ffe apontou sete itens. O responsável solicitou a correç�
 O parecer sobre 3f4f3b58 motivou a correção da readopção após feedback negativo (D) e de nomes pontuados (E). Para F, o responsável solicitou uma comparação quantitativa de qualidade e nova execução dos benchmarks e da CI completa antes de commit e push no PR #294. Sem merge ou release.
 
 Na revisão de be0805ad, uma escrita antes do feedback (D1) e a limpeza automática após o feedback (D2) permitiram reutilizar resultados rejeitados. O responsável solicitou corrigir ambos, ampliar os testes de nomes compostos em E e manter F. Commit e push no PR #294 dependem dos benchmarks e da CI completa.
+
+A revisão de 2a8a1513 pediu cobertura do ciclo periódico do servidor (G1), retenção por validade restante nos dois históricos (G2) e uma invalidação garantida no teste concorrente (G3). Validar benchmarks e CI completa antes de commit e push no PR #294.
