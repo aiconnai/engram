@@ -672,35 +672,148 @@ impl Embedder for RejectingEmbedder {
     }
 }
 
+/// Each query matches only its own three memories by keyword, so the two
+/// listings of a workspace start differently.
+fn rejection_ctx(similarity: f32) -> handlers::HandlerContext {
+    let mut ctx = test_ctx();
+    ctx.embedder = Arc::new(RejectingEmbedder {
+        dimensions: ctx.embedder.dimensions(),
+        similarity,
+    });
+    for workspace in ["default", "other"] {
+        for i in 0..3 {
+            create_in(&ctx, &format!("{SOURCE_QUERY} {i}"), workspace);
+            create_in(&ctx, &format!("{REJECTING_QUERY} {i}"), workspace);
+        }
+    }
+    ctx
+}
+
+fn rejection_search(ctx: &handlers::HandlerContext, query: &str, workspace: &str) -> Vec<i64> {
+    let params = json!({
+        "query": query, "strategy": "hybrid", "rerank": false,
+        "workspace": workspace, "limit": 2,
+    });
+    let ids = hit_ids(&search::memory_search(ctx, params));
+    assert_eq!(ids.len(), 2, "{query} in {workspace}");
+    ids
+}
+
+/// Exact and semantic hits so far.
+fn cache_hits(ctx: &handlers::HandlerContext) -> (u64, u64) {
+    let stats = ctx.search_cache.stats();
+    (stats.exact_hits, stats.semantic_hits)
+}
+
+fn reject_in_default(ctx: &handlers::HandlerContext, similarity: f32) {
+    let feedback = search::search_cache_feedback(
+        ctx,
+        json!({"query": REJECTING_QUERY, "positive": false, "workspace": "default"}),
+    );
+    assert_eq!(feedback["recorded"], true, "{feedback}");
+    let threshold = ctx.search_cache.current_threshold();
+    assert!(similarity > threshold, "the source is still similar enough");
+}
+
+fn adopt_in_both_workspaces(ctx: &handlers::HandlerContext) {
+    for workspace in ["default", "other"] {
+        let source = rejection_search(ctx, SOURCE_QUERY, workspace);
+        let adopted = rejection_search(ctx, REJECTING_QUERY, workspace);
+        assert_eq!(adopted, source, "adopted in {workspace}");
+    }
+    assert_eq!(cache_hits(ctx), (0, 2), "one adoption per workspace");
+    assert_eq!(ctx.search_cache.stats().entries, 4);
+}
+
+/// Call after `adopt_in_both_workspaces`, a rejection in `default` and the
+/// eviction of every entry. Stores both sources again: `other` rejected nothing
+/// and must adopt its source, so only the rejection can stop `default`.
+fn assert_only_default_refuses_the_new_source(ctx: &handlers::HandlerContext, similarity: f32) {
+    assert_eq!(ctx.search_cache.stats().entries, 0, "no copy is left");
+    let source = rejection_search(ctx, SOURCE_QUERY, "default");
+    let other_source = rejection_search(ctx, SOURCE_QUERY, "other");
+    assert_eq!(cache_hits(ctx), (0, 2), "{similarity}: searched again");
+    assert_eq!(ctx.search_cache.stats().entries, 2, "stored again");
+
+    let adopted = rejection_search(ctx, REJECTING_QUERY, "other");
+    assert_eq!(adopted, other_source, "{similarity}: control");
+    assert_eq!(cache_hits(ctx), (0, 3), "{similarity}: control");
+
+    let fresh = rejection_search(ctx, REJECTING_QUERY, "default");
+    assert_eq!(cache_hits(ctx), (0, 3), "{similarity}: adopted again");
+    assert_ne!(fresh, source, "{similarity}");
+
+    // The new source was there to adopt all along.
+    assert_eq!(rejection_search(ctx, SOURCE_QUERY, "default"), source);
+    assert_eq!(cache_hits(ctx), (1, 3), "{similarity}");
+}
+
+#[test]
+fn feedback_after_a_write_evicted_the_adopted_listing_still_rejects_it() {
+    for similarity in [0.97, 1.0] {
+        let ctx = rejection_ctx(similarity);
+        adopt_in_both_workspaces(&ctx);
+
+        for workspace in ["default", "other"] {
+            create_in(&ctx, "unrelated write", workspace);
+        }
+        assert_eq!(ctx.search_cache.stats().entries, 0, "evicted by the writes");
+        reject_in_default(&ctx, similarity);
+
+        assert_only_default_refuses_the_new_source(&ctx, similarity);
+    }
+}
+
+#[test]
+fn a_rejection_survives_the_cleanup_of_an_expired_memory_elsewhere() {
+    for similarity in [0.97, 1.0] {
+        let ctx = rejection_ctx(similarity);
+        create_in(&ctx, "expired note", "expired");
+        // `memory_set_expiration` refuses a TTL that is already over.
+        let expired = ctx.storage.with_transaction(|conn| {
+            Ok(conn.execute(
+                "UPDATE memories SET expires_at = '2000-01-01T00:00:00Z'
+                 WHERE workspace = 'expired'",
+                [],
+            )?)
+        });
+        assert_eq!(expired.expect("expire the note"), 1);
+        adopt_in_both_workspaces(&ctx);
+
+        reject_in_default(&ctx, similarity);
+        assert_eq!(ctx.search_cache.stats().entries, 3, "one copy rejected");
+        let cleanup = handlers::dispatch(&ctx, "memory_cleanup_expired", json!({}));
+        assert_eq!(cleanup["deleted"], 1, "{cleanup}");
+
+        assert_only_default_refuses_the_new_source(&ctx, similarity);
+    }
+}
+
+#[test]
+fn a_rejection_survives_embedding_publication_for_a_deleted_memory() {
+    for similarity in [0.97, 1.0] {
+        let ctx = rejection_ctx(similarity);
+        adopt_in_both_workspaces(&ctx);
+        reject_in_default(&ctx, similarity);
+
+        // The job finished after its memory disappeared. There is no workspace to read.
+        engram::search::hnsw_sync::publish_drained_embedding(
+            &ctx.storage,
+            None,
+            &ctx.search_cache,
+            ctx.embedder.model_name(),
+            i64::MAX,
+        );
+        assert_only_default_refuses_the_new_source(&ctx, similarity);
+    }
+}
+
 #[test]
 fn a_rejected_listing_does_not_return_on_the_next_search_however_similar() {
     for similarity in [0.97, 1.0] {
-        let mut ctx = test_ctx();
-        ctx.embedder = Arc::new(RejectingEmbedder {
-            dimensions: ctx.embedder.dimensions(),
-            similarity,
-        });
-        for workspace in ["default", "other"] {
-            for i in 0..3 {
-                create_in(&ctx, &format!("{SOURCE_QUERY} {i}"), workspace);
-                create_in(&ctx, &format!("{REJECTING_QUERY} {i}"), workspace);
-            }
-        }
-        // Each query matches only its own three memories by keyword, so the two
-        // listings start differently.
-        let search = |query: &str, workspace: &str| {
-            let params = json!({
-                "query": query, "strategy": "hybrid", "rerank": false,
-                "workspace": workspace, "limit": 2,
-            });
-            let ids = hit_ids(&search::memory_search(&ctx, params));
-            assert_eq!(ids.len(), 2, "{query} in {workspace}");
-            ids
-        };
-        let hits = || {
-            let stats = ctx.search_cache.stats();
-            (stats.exact_hits, stats.semantic_hits)
-        };
+        let ctx = rejection_ctx(similarity);
+        let search = |query: &str, workspace: &str| rejection_search(&ctx, query, workspace);
+        let hits = || cache_hits(&ctx);
 
         let source = search(SOURCE_QUERY, "default");
         assert_eq!(search(REJECTING_QUERY, "default"), source, "adopted");
@@ -708,13 +821,7 @@ fn a_rejected_listing_does_not_return_on_the_next_search_however_similar() {
         assert_eq!(search(REJECTING_QUERY, "other"), other_source, "adopted");
         assert_eq!(hits(), (0, 2), "{similarity}");
 
-        let feedback = search::search_cache_feedback(
-            &ctx,
-            json!({"query": REJECTING_QUERY, "positive": false, "workspace": "default"}),
-        );
-        assert_eq!(feedback["recorded"], true, "{feedback}");
-        let threshold = ctx.search_cache.current_threshold();
-        assert!(similarity > threshold, "the source is still similar enough");
+        reject_in_default(&ctx, similarity);
 
         let fresh = search(REJECTING_QUERY, "default");
         assert_eq!(hits(), (0, 2), "{similarity}: searched again");

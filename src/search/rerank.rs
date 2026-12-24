@@ -1144,6 +1144,60 @@ mod tests {
     }
 
     #[test]
+    fn dotted_net_stays_distinct_from_net_inside_phrases() {
+        let conn = entity_connection(&[
+            (2, "net core", "[]"),
+            (3, ".NET Core", "[]"),
+            (4, "net", "[]"),
+            (5, ".NET", "[]"),
+            (6, "ASP.NET", "[]"),
+            (7, ".NET Foundation", "[]"),
+            (8, "net foundation", "[]"),
+        ]);
+        let cases: [(&str, &[i64]); 9] = [
+            (".NET Core", &[3, 5]),
+            ("migrar para .net core 9", &[3, 5]),
+            ("net core", &[2, 4]),
+            (".NET Foundation", &[5, 7]),
+            ("net foundation", &[4, 8]),
+            // A dot inside a word separates: `ASP.NET` is `asp` and `net`, not `.net`
+            ("ASP.NET", &[4, 6]),
+            ("asp net", &[4, 6]),
+            ("asp .net", &[5]),
+            ("ASP.NET Core", &[2, 4, 6]),
+        ];
+        for (query, boosted) in cases {
+            let reranked = rerank_neutral(&conn, 8, query);
+            assert_eq!(boosted_ids(&reranked), boosted, "{query}");
+        }
+    }
+
+    #[test]
+    fn aliases_with_dotted_net_match_only_their_own_spelling() {
+        let conn = entity_connection(&[
+            (2, "Dotnet Core", r#"["net core"]"#),
+            (3, "CoreCLR", r#"[".NET Core"]"#),
+            // The alias adds the spelling that the name does not match
+            (4, "net core", r#"[".NET Core"]"#),
+            (5, "Web Stack", r#"["ASP.NET"]"#),
+            (6, "DNF", r#"[".NET Foundation"]"#),
+        ]);
+        let cases: [(&str, &[i64]); 7] = [
+            (".NET Core", &[3, 4]),
+            ("net core", &[2, 4]),
+            (".NET Foundation", &[6]),
+            ("net foundation", &[]),
+            ("ASP.NET", &[5]),
+            ("asp .net", &[]),
+            ("ASP.NET Core", &[2, 4, 5]),
+        ];
+        for (query, boosted) in cases {
+            let reranked = rerank_neutral(&conn, 6, query);
+            assert_eq!(boosted_ids(&reranked), boosted, "{query}");
+        }
+    }
+
+    #[test]
     fn leading_dot_of_other_words_stays_optional() {
         let conn = entity_connection(&[(2, "env", "[]"), (3, ".env", "[]"), (4, "GitHub", "[]")]);
         // The dot is optional in the query only, so `.env` mentions both entities

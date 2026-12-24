@@ -82,3 +82,11 @@ O commit b87f0ffe restringiu o ajuste à conexão privada criada em src/graph/du
 Na busca híbrida do conjunto candidato, 44 consultas tinham pelo menos três resultados. A lista dos dez primeiros mudou em 13 consultas. Só q-pt-para-backup mudou o primeiro colocado, de cl-senha para cl-backup. Todo o ganho de recall veio de q-en-typo-backup. Excluindo esse caso, o único com mudança no conjunto de IDs com bônus de entidade entre os dez primeiros, o nDCG@10 nas outras 48 consultas passou de 0,95443 para 0,96629.
 
 O peso efetivo do bônus de entidade pode mudar a ordem. Com scores de 0,80, 0,70 e 0,40 e bônus de 0,08 só para o segundo, a diferença final entre primeiro e segundo passa de +0,070 para −0,005. A razão preserva diferenças pequenas e permite essa inversão. Manter a normalização atual, acompanhando a relevância em conjuntos maiores com rótulos humanos.
+
+### Feedback após invalidação em be0805ad
+
+Uma escrita pode remover a cópia exibida antes de o usuário avaliá-la. Guardar apenas os identificadores derivados da consulta, do workspace e dos filtros e o instante de criação da origem. O feedback não identifica uma exibição específica, então a rejeição cobre as variantes adotadas ainda válidas mesmo se já houver uma resposta própria. A limpeza de expiradas e a poda descartam resultados. Apenas a limpeza global explícita reinicia os dois históricos.
+
+Cada histórico comporta 1.024 registros compartilhados entre workspaces. Ao atingir o limite, percorrer os registros para remover o primeiro a expirar. Sob pressão, o usuário pode perder a proteção antes do prazo. Nenhum desses registros armazena o texto, o vetor ou a lista de resultados.
+
+Repetir a escrita antes do feedback e a limpeza em outro workspace depois dele com similaridades 0,97 e 1,0. Recarregar a origem para verificar a rejeição. Em E, verificar nomes e aliases de .NET Core, .NET Foundation e ASP.NET. Em F, comparar as listas ordenadas e as métricas das mesmas consultas sintéticas sem alterar o cálculo.

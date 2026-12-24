@@ -1151,7 +1151,7 @@ fn main() -> Result<()> {
                     Ok(deleted) => {
                         if deleted > 0 {
                             tracing::info!("Cleaned up {} expired memories", deleted);
-                            cleanup_cache.clear();
+                            cleanup_cache.invalidate_all();
                             if cleanup_hnsw_enabled {
                                 engram::search::hnsw_sync::sync_hnsw_for_model_logged(
                                     &cleanup_storage,

@@ -1021,3 +1021,5 @@ Em 2026-12-22 o responsável pediu correções no PR #294 após a revisão comer
 O parecer sobre b87f0ffe apontou sete itens. O responsável solicitou a correção de todos no PR #294 e nova execução dos benchmarks e da CI completa. O canvas registra o motivo da exceção local do DuckDB e os cenários de regressão.
 
 O parecer sobre 3f4f3b58 motivou a correção da readopção após feedback negativo (D) e de nomes pontuados (E). Para F, o responsável solicitou uma comparação quantitativa de qualidade e nova execução dos benchmarks e da CI completa antes de commit e push no PR #294. Sem merge ou release.
+
+Na revisão de be0805ad, uma escrita antes do feedback (D1) e a limpeza automática após o feedback (D2) permitiram reutilizar resultados rejeitados. O responsável solicitou corrigir ambos, ampliar os testes de nomes compostos em E e manter F. Commit e push no PR #294 dependem dos benchmarks e da CI completa.

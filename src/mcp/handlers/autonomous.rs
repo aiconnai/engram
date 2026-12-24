@@ -240,7 +240,7 @@ pub fn memory_garden(ctx: &HandlerContext, params: Value) -> Value {
             if deleted {
                 // ON DELETE SET NULL also changes summaries outside the garden's
                 // workspace. The action list only names the deleted sources.
-                ctx.search_cache.clear();
+                ctx.search_cache.invalidate_all();
             } else if !report.actions.is_empty() {
                 ctx.search_cache.invalidate_for_workspace(Some(workspace));
             }
@@ -586,6 +586,65 @@ mod tests {
         assert_eq!(result["memories_pruned"], 1, "{result}");
         assert_eq!(lookup(false), Value::Null);
         assert_eq!(lookup(true), Value::Null);
+    }
+
+    #[test]
+    fn garden_deletion_empties_the_search_cache_but_keeps_rejections() {
+        use crate::search::CacheFilterParams;
+        use crate::storage::create_memory;
+        use crate::types::{CreateMemoryInput, MemoryType};
+
+        let ctx = test_ctx();
+        let pruned = ctx
+            .storage
+            .with_transaction(|conn| {
+                create_memory(
+                    conn,
+                    &CreateMemoryInput {
+                        content: "garden source".into(),
+                        memory_type: MemoryType::Note,
+                        importance: Some(0.01),
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap()
+            .id;
+
+        // Invalidating only the garden's workspace would keep this listing.
+        let filters = CacheFilterParams {
+            workspace: Some("sibling".into()),
+            ..Default::default()
+        };
+        let embedding = [1.0_f32, 0.0];
+        let cache = &ctx.search_cache;
+        let put_a = || cache.put("a", Some(embedding.to_vec()), filters.clone(), Vec::new());
+        let adopts = |query| {
+            cache
+                .adopt_semantic(query, &embedding, &filters, 1)
+                .is_some()
+        };
+        put_a();
+        assert!(adopts("b"));
+        cache.record_feedback("b", &filters, false);
+        assert!(!adopts("b"));
+        assert_eq!(cache.stats().entries, 1, "only the listing of `a` is left");
+
+        let result = memory_garden(&ctx, json!({"workspace":"default"}));
+        assert_eq!(result["memories_pruned"], 1, "{result}");
+        let remaining: i64 = ctx
+            .storage
+            .with_connection(|conn| {
+                let sql = "SELECT COUNT(*) FROM memories WHERE id = ?1";
+                Ok(conn.query_row(sql, [pruned], |row| row.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(remaining, 0);
+        assert_eq!(cache.stats().entries, 0);
+
+        put_a();
+        assert!(!adopts("b"), "the rejection must survive the garden");
+        assert!(adopts("c"), "the new listing is adoptable by other queries");
     }
 
     #[test]
