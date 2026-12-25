@@ -14,7 +14,7 @@ package registries, and dated external sources.
 
 ### Changed
 
-- Vector search joins memories to their embeddings directly and reuses a decoding buffer across rows. This reduces per-row work in exact scans and when scoring HNSW candidates.
+- Vector search reads stored embeddings without copying them first and reuses one decoding buffer across rows. After the first vector, this saves two allocations per vector in exact scans and when scoring HNSW candidates. Eligibility checks for HNSW avoid repeated table scans when SQLite statistics are stale.
 - Search normalizes original scores within the reranking window and rewards entity links only when a name or alias matches the query. Recalibrate absolute score thresholds. The retrieval filter `min_score` runs before reranking, so the returned score can be lower.
 - Heuristic and multi-signal reranking reorder at most the first 100 hits and preserve the tail. Pages ending within the first 200 results share a candidate window. Deeper pages can shift as the window expands. For hybrid and semantic searches with the same filters and page size, only offset zero can adopt a similar query’s cached ordering. Later pages use the exact query while that listing remains cached.
 - Python and TypeScript expose additional search options. Legacy federation helpers operate locally. Scope search honors explicit non-negative limits, rejects invalid limits and treats null or omission as unbounded.

@@ -111,8 +111,35 @@ Na cópia de teste, suprimir a participação após a invalidação e injetar p�
 
 ## vector-scan-equivalence
 
-The exact scan ranks eligible vectors from one SQLite snapshot. Keep `memories` as the outer loop when joining the embedding by its unique memory ID. The existing tie-breaker uses scan order. Borrow each blob only while its row is valid and reuse one decoding buffer per scan. Selection still needs O(n d + n log k) time for n vectors of dimension d and O(d + k) working space for decoding and ranking.
+The exact scan ranks eligible vectors from one SQLite snapshot and uses scan order to break score ties. PR #296 first replaced the scalar subquery of `6ec3d717` with a join. Review found that the join could change the order of ties (J1) and scan the whole vector table for each memory (J2). The scan goes back to the `6ec3d717` query. The PR keeps three changes in how rows are read. Each blob is borrowed while its row is valid, the vector and ID column positions are resolved once per scan, and one `Vec<f32>` is reused for decoding.
 
-Compare against the previous scalar subquery and a separate decoder. Exercise ties, workspace and visibility filters, candidate IDs, model and dimension checks, malformed blobs and project boosts. Verify result order and scores before comparing latency. An approximate index would change recall and would leave the exact fallback untouched.
+### Risks
 
-Use the unchanged Criterion search suite and compare the same 10,000-memory query against `6ec3d717` on one machine. Report the host and latency separately from the GitHub measurement. The 10 ms target applies to the synthetic benchmark. Revert the query and decoder together if equivalence fails. No storage migration is needed.
+| Risk | Trigger | Effect | Mitigation | Test |
+|---|---|---|---|---|
+| J1. Tie order changes | After `ANALYZE` on 1,500 memories with equal vectors, the join read `idx_memories_workspace_created` while the subquery read `idx_memories_workspace_scope`. | The same 60 memories were eligible, but the first ID changed from 154 to 189 in semantic and hybrid search. | Restore the scalar subquery and its filters. | `ties_follow_the_scalar_scan_before_and_after_analyze` compares both strategies and several pages with the `6ec3d717` query. |
+| J2. Quadratic vector scan | Statistics were collected when `embeddings` had one row, and the table then grew. The join planned `SCAN m` followed by `SCAN e`. | With 10,000 memories, full-scan steps rose from 9,999 to 99,999,999. | Restore the scalar subquery, which used the primary key in the same run. | `vector_growth_after_analyze_keeps_the_scan_linear` grows the table without refreshing statistics and bounds full-scan steps by the number of memories. `vectors_are_read_by_key_and_ties_keep_the_original_order` requires the primary-key lookup, including after `ANALYZE` with four vectors. |
+| J2. Repeated scans while choosing between HNSW and exact search | With stale statistics, SQLite can turn the eligibility checks in `6ec3d717` into joins and rescan the vectors for each memory or sampled ID. | Choosing a search path can cost more than scanning all vectors once. | Test whether a scalar subquery returning 1 is non-null. Keep both the capped count and the sample lookup correlated by primary key. | `vector_growth_after_analyze_keeps_the_scan_linear` checks counts and bounds full-scan and VM steps for both probes. |
+| Buffer exposes an earlier vector | A malformed or non-finite vector sits between valid rows. | A memory could receive the score of another row. | Clear the buffer before each decode and skip rejected blobs. The borrow checker keeps a borrowed blob from outliving its row. | `reused_decode_buffer_never_exposes_the_previous_vector` and `each_score_comes_from_the_vector_of_its_own_row` |
+| Borrowed read treats a non-BLOB value differently | SQLite stores text or a number whose `length()` matches the expected size. | A typed error could become a skipped row. | Skip only `NULL` and return `InvalidColumnType` for other types. | `non_blob_vectors_fail_only_when_their_length_matches_the_dimension` |
+
+J1 and J2 were reproduced only with planner statistics present. Existing databases may already have these statistics, for example after maintenance with an external tool. Restoring the query matches the tie order of `6ec3d717` under the same statistics. It does not fix one order for every plan, because SQLite can still choose another index when statistics change.
+
+### Complexity
+
+For n memories that pass the filters, v stored vectors, dimension d and k finalists, the restored scan takes O(n log v + n d + n log k) time. The first term is one primary-key lookup per memory. With the J2 plan, the join visited O(n v) vector rows. Decoding and ranking need O(d + k) working space. The borrowed read removes the `Vec<u8>` allocation for each vector, and reusing the buffer removes the `Vec<f32>` allocation after the first. The time complexity is unchanged.
+
+### Alternatives
+
+| Approach | Decision | Reason |
+|---|---|---|
+| `CROSS JOIN` with `memories` on the left | Rejected | It fixes the loop order but leaves the index choice to SQLite, which allowed J1 and J2. |
+| Break ties by memory ID | Rejected | The order would be stable but different from `6ec3d717`. |
+| Approximate index | Rejected | It would change recall and leave the exact fallback untouched. |
+| Previous query with borrowed reads and a reused buffer | Accepted | It keeps the `6ec3d717` query and avoids two allocations per vector after the first. |
+
+### Measurement and reversal
+
+Verify result order and scores before comparing latency. The latency figures published for PR #296 include the join and do not describe this version. Use the same query on every side. Comparing with `6ec3d717` measures the three row-reading changes together. To isolate buffer reuse, compare with a disposable copy of this version that only moves `let mut buffer = Vec::new()` inside the row loop. Use the unchanged Criterion search suite with 10,000 memories on one machine. Report the host and latency separately from the GitHub measurement. The 10 ms target applies to the synthetic benchmark.
+
+If equivalence fails, restore the owned read and `decode_embedding_blob` in `rank_current_vectors`. The query can stay as it is. No storage migration is needed.

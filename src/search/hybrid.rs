@@ -513,17 +513,16 @@ impl VectorScan {
     }
 }
 
-/// Match the embedding `e` of `m` that is valid for the query model (?1) and
-/// dimension (?2). `memory_id` is the primary key, so at most one row matches.
-const CURRENT_VECTOR_MATCH: &str = "e.memory_id=m.id
-    AND (?1 IS NULL OR e.model = ?1)
-    AND e.dimensions = ?2 AND length(e.embedding)=4*e.dimensions";
+/// The embedding of `m` that is valid for the query model (?1) and dimension (?2).
+const CURRENT_VECTOR_SOURCE: &str = "FROM embeddings e WHERE e.memory_id=m.id
+                 AND (?1 IS NULL OR e.model = ?1)
+                 AND e.dimensions = ?2 AND length(e.embedding)=4*e.dimensions";
 
-/// Build the scan that selects `columns` plus `current_vector`. Memories without
-/// a valid vector yield no row.
+/// Build the scan that selects `columns` plus `current_vector`.
 ///
-/// Scan order breaks score ties. SQLite keeps the left table of a CROSS JOIN
-/// in the outer loop, so memories still drive the scan even for sparse vectors.
+/// The row order breaks score ties. It does not depend on `columns`: no index
+/// covers the filters (`has_embedding` is in none), so the selected columns
+/// cannot change the query plan.
 fn build_vector_scan(
     columns: &str,
     candidate_ids: Option<&[MemoryId]>,
@@ -531,8 +530,8 @@ fn build_vector_scan(
     options: &SearchOptions,
 ) -> Result<VectorScan> {
     let select = format!(
-        "{columns}, e.embedding AS current_vector
-         FROM memories m CROSS JOIN embeddings e ON {CURRENT_VECTOR_MATCH}"
+        "{columns},
+                (SELECT e.embedding {CURRENT_VECTOR_SOURCE}) AS current_vector"
     );
     build_filtered_select(&select, candidate_ids, query, options)
 }
@@ -541,62 +540,92 @@ fn build_vector_scan(
 ///
 /// Rows without a valid vector for this model and dimension do not count: they
 /// can never be results, and after a model change they would hide a selective
-/// search. EXISTS checks that without returning or decoding any vector.
+/// search. The probe checks that without returning or decoding any vector.
 fn count_eligible(
     conn: &Connection,
     query: QueryVector<'_>,
     options: &SearchOptions,
     cap: usize,
 ) -> Result<usize> {
-    let VectorScan { sql, mut params } =
-        build_filtered_select("1 FROM memories m", None, query, options)?;
-    let sql = format!(
-        "SELECT COUNT(*) FROM ({sql} AND EXISTS (SELECT 1 FROM embeddings e WHERE {CURRENT_VECTOR_MATCH}) LIMIT ?)"
-    );
-    params.push(Box::new(i64::try_from(cap).unwrap_or(i64::MAX)));
-    let probe = VectorScan { sql, params };
-    let bound = probe.param_refs();
-    let count: i64 = conn.query_row(&probe.sql, bound.as_slice(), |row| row.get(0))?;
-    Ok(limit_as_count(count))
+    run_count(conn, &build_eligible_probe(query, options, cap)?)
 }
 
 /// Count the members of `sample` the exact scan would score.
-///
-/// The correlated `m.id` makes every member one primary-key lookup. With an
-/// `IN` list the planner may walk a whole workspace index instead.
 fn count_eligible_in_sample(
     conn: &Connection,
     sample: &[MemoryId],
     query: QueryVector<'_>,
     options: &SearchOptions,
 ) -> Result<usize> {
-    let VectorScan { sql, mut params } =
-        build_filtered_select("1 FROM memories m", None, query, options)?;
-    // The sample must bind last: a bare `?` is numbered after all earlier ones.
-    let sql = format!(
-        "SELECT COALESCE(SUM(EXISTS (
-             {sql} AND m.id = sample.value AND EXISTS (SELECT 1 FROM embeddings e WHERE {CURRENT_VECTOR_MATCH})
-         )), 0) FROM json_each(?) AS sample"
-    );
-    params.push(Box::new(serde_json::to_string(sample)?));
-    let probe = VectorScan { sql, params };
+    run_count(conn, &build_sample_probe(sample, query, options)?)
+}
+
+/// Run a probe that returns a single count.
+fn run_count(conn: &Connection, probe: &VectorScan) -> Result<usize> {
     let bound = probe.param_refs();
     let count: i64 = conn.query_row(&probe.sql, bound.as_slice(), |row| row.get(0))?;
     Ok(limit_as_count(count))
 }
 
-/// Apply the same filters to the scan and both eligibility probes. The caller
-/// supplies the projection and FROM clause with `memories m`. Parameters ?1
-/// and ?2 are reserved for [`CURRENT_VECTOR_MATCH`] in the join or EXISTS.
+/// Build the query of [`count_eligible`].
+///
+/// Use a scalar subquery for the vector check. SQLite can turn EXISTS in
+/// a WHERE clause into a join, and with statistics older than the vectors it
+/// then reads all of `embeddings` for every memory. A scalar subquery stays
+/// separate and finds its one vector by primary key. It selects the constant 1,
+/// so it is NULL exactly when no valid vector exists.
+fn build_eligible_probe(
+    query: QueryVector<'_>,
+    options: &SearchOptions,
+    cap: usize,
+) -> Result<VectorScan> {
+    let VectorScan { sql, mut params } = build_filtered_select("1", None, query, options)?;
+    let sql = format!(
+        "SELECT COUNT(*) FROM (
+             {sql} AND (SELECT 1 {CURRENT_VECTOR_SOURCE}) IS NOT NULL LIMIT ?
+         )"
+    );
+    params.push(Box::new(i64::try_from(cap).unwrap_or(i64::MAX)));
+    Ok(VectorScan { sql, params })
+}
+
+/// Build the query of [`count_eligible_in_sample`].
+///
+/// The correlated `m.id` allows one primary-key lookup per member. With an `IN`
+/// list the planner may walk a whole workspace index instead. The vector check
+/// is scalar for the reason given in [`build_eligible_probe`]: joined with the
+/// vectors, `memories` could be scanned for every member too. The outer EXISTS
+/// is inside SUM, outside the WHERE clause that SQLite rewrites.
+fn build_sample_probe(
+    sample: &[MemoryId],
+    query: QueryVector<'_>,
+    options: &SearchOptions,
+) -> Result<VectorScan> {
+    let VectorScan { sql, mut params } = build_filtered_select("1", None, query, options)?;
+    // The sample must bind last: a bare `?` is numbered after all earlier ones.
+    let sql = format!(
+        "SELECT COALESCE(SUM(EXISTS (
+             {sql} AND m.id = sample.value
+               AND (SELECT 1 {CURRENT_VECTOR_SOURCE}) IS NOT NULL
+         )), 0) FROM json_each(?) AS sample"
+    );
+    params.push(Box::new(serde_json::to_string(sample)?));
+    Ok(VectorScan { sql, params })
+}
+
+/// Select `select` from the memories that pass every search filter. The one
+/// source of eligibility for scan and probe. It binds ?1 (model) and ?2
+/// (dimension) for [`CURRENT_VECTOR_SOURCE`], which the caller must include.
 fn build_filtered_select(
-    select_from: &str,
+    select: &str,
     candidate_ids: Option<&[MemoryId]>,
     query: QueryVector<'_>,
     options: &SearchOptions,
 ) -> Result<VectorScan> {
     let now = Utc::now().to_rfc3339();
     let mut sql = format!(
-        "SELECT {select_from}
+        "SELECT {select}
+         FROM memories m
          WHERE m.valid_to IS NULL AND m.has_embedding = 1
            AND (m.expires_at IS NULL OR m.expires_at > ?3)"
     );
@@ -1026,6 +1055,8 @@ fn rrf_hybrid_search_with_hnsw(
     Ok(results)
 }
 
+#[cfg(test)]
+mod sparse_plan;
 #[cfg(test)]
 mod tests {
     #[test]
@@ -2184,7 +2215,7 @@ mod tests {
             }
         }
 
-        /// The steps of a query plan, outer loops first.
+        /// The steps of a query plan, in the order SQLite reports them.
         fn query_plan(conn: &Connection, scan: &VectorScan) -> Vec<String> {
             let mut stmt = conn
                 .prepare(&format!("EXPLAIN QUERY PLAN {}", scan.sql))
@@ -2205,12 +2236,12 @@ mod tests {
         }
 
         #[test]
-        fn memories_drive_the_join_and_ties_keep_the_original_order() {
+        fn vectors_are_read_by_key_and_ties_keep_the_original_order() {
             let storage = Storage::open_in_memory().unwrap();
             storage
                 .with_transaction(|conn| {
                     seed_corpus(conn);
-                    // Make every similarity tie so a traversal change is observable.
+                    // Make every similarity tie so a change of row order is observable.
                     conn.execute("UPDATE embeddings SET embedding = (SELECT embedding FROM embeddings WHERE memory_id = 1)", [])?;
                     Ok(())
                 })
@@ -2224,11 +2255,11 @@ mod tests {
                 project_context_path: Some("/repo/a".to_string()),
                 ..Default::default()
             };
-            // Short lists compete with the workspace indexes for the outer loop.
+            // Short lists compete with the workspace indexes for access to `memories`.
             let candidates: [MemoryId; 16] =
                 [30, 4, 11, 47, 25, 2, 58, 13, 36, 7, 41, 19, 52, 9, 22, 60];
-            // Statistics of a nearly empty `embeddings` tempt the planner to start
-            // there, which would change the order of ties.
+            // Statistics of a nearly empty `embeddings` must change neither the
+            // lookup by key nor the order of ties.
             for few_vectors in [false, true] {
                 if few_vectors {
                     // IDs 5, 8 and 11 are eligible in beta. ID 4 also lets
@@ -2261,13 +2292,10 @@ mod tests {
                         let context = format!("{name}, {ids:?}, {few_vectors}: {steps:#?}");
                         let of_memories = |step: &&String| reads_table(step, "memories", "m");
                         let of_vectors = |step: &&String| reads_table(step, "embeddings", "e");
-                        let outer = steps.iter().position(|step| of_memories(&step));
-                        let inner = steps.iter().position(|step| of_vectors(&step));
-                        assert!(outer.is_some() && outer < inner, "{context}");
-                        if !few_vectors {
-                            let by_key = |step: &String| step.contains("PRIMARY KEY");
-                            assert!(steps.iter().filter(of_vectors).all(by_key), "{context}");
-                        }
+                        let by_key = |step: &String| step.contains("PRIMARY KEY");
+                        assert!(steps.iter().any(|step| of_memories(&step)), "{context}");
+                        assert!(steps.iter().any(|step| of_vectors(&step)), "{context}");
+                        assert!(steps.iter().filter(of_vectors).all(by_key), "{context}");
 
                         // A rowid probe and a lookup by (type, rowid) can yield
                         // identical ordering. Compare the actual rows, not index names.
@@ -3084,3 +3112,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod tied_scan;
