@@ -70,6 +70,18 @@ fn scalar_order(conn: &Connection) -> Vec<MemoryId> {
         .collect()
 }
 
+/// Final score of the tied vector at `rank`, its 1-based position in the whole
+/// scalar order. The default weight and RRF constant are spelled out so the
+/// reference cannot follow a change in the fusion code or its configuration.
+fn reference_score(strategy: SearchStrategy, rank: usize) -> f32 {
+    match strategy {
+        SearchStrategy::SemanticOnly => 1.0,
+        // Nothing matches the text, so only the semantic side contributes.
+        SearchStrategy::Hybrid => 0.6 / (60.0 + rank as f32),
+        SearchStrategy::KeywordOnly => unreachable!("the test ranks vectors only"),
+    }
+}
+
 #[test]
 fn ties_follow_the_scalar_scan_before_and_after_analyze() {
     let storage = Storage::open_in_memory().unwrap();
@@ -119,12 +131,18 @@ fn ties_follow_the_scalar_scan_before_and_after_analyze() {
                     let scores = (hit.match_info.semantic_score, hit.match_info.keyword_score);
                     assert_eq!(scores, (Some(1.0), None), "{case}");
                 }
-                let actual: Vec<MemoryId> = hits.iter().map(|hit| hit.memory.id).collect();
-                let page: Vec<MemoryId> = expected
+                let actual: Vec<(MemoryId, u32)> = hits
                     .iter()
-                    .copied()
+                    .map(|hit| (hit.memory.id, hit.score.to_bits()))
+                    .collect();
+                // Number the whole order before cutting the page: a later page
+                // must keep its global ranks.
+                let page: Vec<(MemoryId, u32)> = expected
+                    .iter()
+                    .zip(1..)
                     .skip(offset as usize)
                     .take(limit as usize)
+                    .map(|(&id, rank)| (id, reference_score(strategy, rank).to_bits()))
                     .collect();
                 assert_eq!(actual, page, "{case}");
             }

@@ -592,42 +592,64 @@ fn build_eligible_probe(
 /// Build the query of [`count_eligible_in_sample`].
 ///
 /// The correlated `m.id` allows one primary-key lookup per member. With an `IN`
-/// list the planner may walk a whole workspace index instead. The vector check
-/// is scalar for the reason given in [`build_eligible_probe`]: joined with the
-/// vectors, `memories` could be scanned for every member too. The outer EXISTS
-/// is inside SUM, outside the WHERE clause that SQLite rewrites.
+/// list the planner may walk a whole workspace index instead.
+///
+/// The key must stay the only WHERE term. SQLite can turn an EXISTS found there,
+/// such as the filter on tag presence, into a join, and with statistics older
+/// than the memories it then scans all of `memories` for every member. The
+/// filters are therefore tested in the CASE, which yields NULL for a member that
+/// is missing, filtered out or without a valid vector. COUNT skips those.
 fn build_sample_probe(
     sample: &[MemoryId],
     query: QueryVector<'_>,
     options: &SearchOptions,
 ) -> Result<VectorScan> {
-    let VectorScan { sql, mut params } = build_filtered_select("1", None, query, options)?;
+    let Filters { sql, mut params } = build_filters(None, query, options)?;
     // The sample must bind last: a bare `?` is numbered after all earlier ones.
     let sql = format!(
-        "SELECT COALESCE(SUM(EXISTS (
-             {sql} AND m.id = sample.value
-               AND (SELECT 1 {CURRENT_VECTOR_SOURCE}) IS NOT NULL
-         )), 0) FROM json_each(?) AS sample"
+        "SELECT COUNT((
+             SELECT CASE WHEN {sql} THEN (SELECT 1 {CURRENT_VECTOR_SOURCE}) END
+             FROM memories m WHERE m.id = sample.value
+         )) FROM json_each(?) AS sample"
     );
     params.push(Box::new(serde_json::to_string(sample)?));
     Ok(VectorScan { sql, params })
 }
 
-/// Select `select` from the memories that pass every search filter. The one
-/// source of eligibility for scan and probe. It binds ?1 (model) and ?2
-/// (dimension) for [`CURRENT_VECTOR_SOURCE`], which the caller must include.
+/// Select `select` from the memories that pass [`build_filters`].
 fn build_filtered_select(
     select: &str,
     candidate_ids: Option<&[MemoryId]>,
     query: QueryVector<'_>,
     options: &SearchOptions,
 ) -> Result<VectorScan> {
-    let now = Utc::now().to_rfc3339();
-    let mut sql = format!(
+    let Filters { sql, params } = build_filters(candidate_ids, query, options)?;
+    let sql = format!(
         "SELECT {select}
          FROM memories m
-         WHERE m.valid_to IS NULL AND m.has_embedding = 1
-           AND (m.expires_at IS NULL OR m.expires_at > ?3)"
+         WHERE {sql}"
+    );
+    Ok(VectorScan { sql, params })
+}
+
+/// A condition on `m`, not a whole statement, with the values it binds.
+struct Filters {
+    sql: String,
+    params: Vec<Box<dyn rusqlite::ToSql>>,
+}
+
+/// Build the condition that a memory `m` passes every search filter. The one
+/// source of eligibility for scan and probes. It binds ?1 (model) and ?2
+/// (dimension) for [`CURRENT_VECTOR_SOURCE`], which the caller must include.
+fn build_filters(
+    candidate_ids: Option<&[MemoryId]>,
+    query: QueryVector<'_>,
+    options: &SearchOptions,
+) -> Result<Filters> {
+    let now = Utc::now().to_rfc3339();
+    let mut sql = String::from(
+        "m.valid_to IS NULL AND m.has_embedding = 1
+           AND (m.expires_at IS NULL OR m.expires_at > ?3)",
     );
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![
         Box::new(query.model.map(str::to_owned)),
@@ -724,7 +746,7 @@ fn build_filtered_select(
         params.push(Box::new(format!("{}/", escaped) + "%"));
     }
 
-    Ok(VectorScan { sql, params })
+    Ok(Filters { sql, params })
 }
 
 /// A scored vector waiting for hydration. Orders best first: higher score,

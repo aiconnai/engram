@@ -1,12 +1,14 @@
-//! The vector scan and the eligibility probes must stay linear when
-//! `embeddings` grew after `ANALYZE`.
+//! The vector scan and the eligibility probes must stay linear when their
+//! tables grew after `ANALYZE`.
 //!
-//! The statistics then still promise a single vector. A planner that trusts
-//! them may read the whole table again for every memory. These tests run the
-//! production queries and count their work, not their time or plan text.
+//! The statistics then still promise a single vector or memory. A planner that
+//! trusts them may read a whole table again for every memory or sampled ID.
+//! These tests run the production queries and count their work, not their time
+//! or plan text.
 
 use rusqlite::types::ValueRef;
 use rusqlite::{params, StatementStatus};
+use serde_json::json;
 
 use super::*;
 use crate::storage::Storage;
@@ -66,11 +68,41 @@ fn insert_vector(conn: &Connection, id: MemoryId) {
     .unwrap();
 }
 
+fn is_tagged(id: MemoryId) -> bool {
+    id % 3 != 0
+}
+
+/// Tag the memory, if it is a tagged one. Even IDs get a second tag, which must
+/// not count the memory twice.
+fn insert_tags(conn: &Connection, id: MemoryId) {
+    const TAGS: i64 = 50;
+    if !is_tagged(id) {
+        return;
+    }
+    let second = (id % 2 == 0).then_some(id % TAGS + 1);
+    for tag in [Some((id - 1) % TAGS + 1), second].into_iter().flatten() {
+        conn.prepare_cached("INSERT OR IGNORE INTO tags (id, name) VALUES (?1, 'tag-' || ?1)")
+            .unwrap()
+            .execute(params![tag])
+            .unwrap();
+        conn.prepare_cached("INSERT INTO memory_tags (memory_id, tag_id) VALUES (?1, ?2)")
+            .unwrap()
+            .execute(params![id, tag])
+            .unwrap();
+    }
+}
+
 /// How many vectors the planner believes exist.
 fn estimated_vectors(conn: &Connection) -> i64 {
+    estimated_rows(conn, "embeddings")
+}
+
+/// How many rows of `table` the planner believes exist. Partial indexes report
+/// fewer rows than their table, hence the maximum.
+fn estimated_rows(conn: &Connection, table: &str) -> i64 {
     conn.query_row(
-        "SELECT CAST(stat AS INTEGER) FROM sqlite_stat1 WHERE tbl = 'embeddings'",
-        [],
+        "SELECT MAX(CAST(stat AS INTEGER)) FROM sqlite_stat1 WHERE tbl = ?1",
+        [table],
         |row| row.get(0),
     )
     .unwrap()
@@ -227,4 +259,106 @@ fn vector_growth_after_analyze_keeps_the_scan_linear() {
             assert_linear_scans(&conn, total, &format!("{context}, fresh"));
         }
     }
+}
+
+/// Run the production queries with a `tags.exists` filter and no workspace.
+fn assert_linear_tag_filters(conn: &Connection, total: i64, context: &str) {
+    const ABSENT: Option<&str> = Some("absent");
+    let values = [1.0, 0.0];
+    // The sample production draws when every stored vector is indexed.
+    let sample = sample_indexed_ids(conn, |id| id % 20 != 3).unwrap();
+    assert!(sample.len() > SELECTIVITY_SAMPLE / 2, "{context}");
+
+    for (name, exists, model) in [
+        ("tagged", true, Some("m")),
+        ("untagged", false, Some("m")),
+        // Rejects every member: no probe can stop early at a match.
+        ("tagged, absent model", true, ABSENT),
+    ] {
+        let context = format!("{context}, {name}");
+        let options = SearchOptions {
+            filter: Some(json!({"tags": {"exists": exists}})),
+            ..Default::default()
+        };
+        let query = QueryVector {
+            values: &values,
+            model,
+        };
+        let expected: Vec<MemoryId> = (1..=total)
+            .filter(|&id| model != ABSENT && is_eligible(id, model) && is_tagged(id) == exists)
+            .collect();
+        let sampled = sample
+            .iter()
+            .filter(|id| expected.binary_search(id).is_ok())
+            .count();
+        assert_eq!(expected.is_empty(), model == ABSENT, "{context}");
+        assert_eq!(sampled == 0, model == ABSENT, "{context}");
+
+        let scan = build_vector_scan(RANKING_COLUMNS, None, query, &options).unwrap();
+        let (found, scan_fullscan, scan_vm) = run(conn, &scan);
+        assert_eq!(found, expected, "{context}");
+
+        let count = build_eligible_probe(query, &options, HNSW_MAX_CANDIDATES).unwrap();
+        let (counted, count_fullscan, count_vm) = run_probe(conn, &count);
+        let eligible = expected.len().min(HNSW_MAX_CANDIDATES);
+        assert_eq!(counted, eligible as i64, "{context}");
+
+        let probe = build_sample_probe(&sample, query, &options).unwrap();
+        let (counted, sample_fullscan, sample_vm) = run_probe(conn, &probe);
+        assert_eq!(counted, sampled as i64, "{context}");
+
+        // Each query may visit its own input once: every memory, or the sample.
+        for (name, visited, fullscan_steps, vm_steps) in [
+            ("scan", total, scan_fullscan, scan_vm),
+            ("count probe", total, count_fullscan, count_vm),
+            (
+                "sample probe",
+                sample.len() as i64,
+                sample_fullscan,
+                sample_vm,
+            ),
+        ] {
+            let context = format!("{context}; {name}: {fullscan_steps} scan, {vm_steps} VM steps");
+            assert!(fullscan_steps <= visited, "{context}");
+            assert!(vm_steps <= visited * MAX_VM_STEPS_PER_MEMORY, "{context}");
+        }
+    }
+}
+
+/// `tags.exists` adds an EXISTS of its own to the filters. SQLite can join that
+/// one with `memories`, and with statistics of a single memory it then reads
+/// all of `memories` for every member of the sample.
+#[test]
+fn tag_presence_filter_after_growth_keeps_the_probes_linear() {
+    const TABLES: [&str; 4] = ["memories", "embeddings", "tags", "memory_tags"];
+    // Twice the sample, so a pass over the memories for each member stands out.
+    let total = 2 * SELECTIVITY_SAMPLE as i64;
+    let storage = Storage::open_in_memory().unwrap();
+    let conn = storage.connection();
+    let insert = |id: MemoryId| {
+        insert_memory(&conn, id);
+        insert_vector(&conn, id);
+        insert_tags(&conn, id);
+    };
+
+    // One valid tagged memory is analyzed, then every table grows.
+    insert(1);
+    conn.execute_batch("ANALYZE").unwrap();
+    (2..=total).for_each(insert);
+    for table in TABLES {
+        assert_eq!(estimated_rows(&conn, table), 1, "{table}: not stale");
+    }
+    assert_linear_tag_filters(&conn, total, "stale");
+
+    conn.execute_batch("ANALYZE").unwrap();
+    for table in TABLES {
+        let stored: i64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(stored > 1, "{table}: did not grow");
+        assert_eq!(estimated_rows(&conn, table), stored, "{table}: not fresh");
+    }
+    assert_linear_tag_filters(&conn, total, "fresh");
 }
