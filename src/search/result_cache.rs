@@ -261,7 +261,7 @@ impl Default for AdaptiveCacheConfig {
     }
 }
 
-/// Most rejections remembered at once (roughly 100 KiB). They have this limit of
+/// Most rejections remembered at once (roughly 120 KiB). They have this limit of
 /// their own instead of counting towards `max_bytes`.
 const MAX_REJECTIONS: usize = 1024;
 
@@ -270,8 +270,11 @@ const MAX_REJECTIONS: usize = 1024;
 ///
 /// Maps the cache key of the query to the creation time of the rejected listing.
 /// The rejection therefore ends when that listing would have expired.
+///
+/// The number next to that time is the order of registration, which breaks ties.
+/// The second field is the next number to give out.
 #[derive(Default)]
-struct Rejections(HashMap<String, Instant>);
+struct Rejections(HashMap<String, (Instant, u64)>, u64);
 
 impl Rejections {
     /// Remember a rejection. At the limit, forget the one that expires first, which
@@ -283,25 +286,33 @@ impl Rejections {
         {
             return;
         }
-        // Different page sizes can have adopted sources of different ages.
+        let new = (created_at, self.1);
+        self.1 += 1;
+        // Different page sizes can have adopted sources of different ages. A record
+        // that does not last longer now also keeps its place among tied ones.
         self.0
             .entry(cache_key)
-            .and_modify(|at| *at = (*at).max(created_at))
-            .or_insert(created_at);
+            .and_modify(|known| {
+                if created_at > known.0 {
+                    *known = new;
+                }
+            })
+            .or_insert(new);
     }
 
     fn contains(&self, cache_key: &str, ttl: Duration) -> bool {
         self.0
             .get(cache_key)
-            .is_some_and(|created_at| created_at.elapsed() <= ttl)
+            .is_some_and(|(created_at, _)| created_at.elapsed() <= ttl)
     }
 
     fn remove_expired(&mut self, ttl: Duration) {
-        self.0.retain(|_, created_at| created_at.elapsed() <= ttl);
+        self.0
+            .retain(|_, (created_at, _)| created_at.elapsed() <= ttl);
     }
 }
 
-/// Most served adoptions remembered at once (roughly 120 KiB). Like the rejections,
+/// Most served adoptions remembered at once (roughly 130 KiB). Like the rejections,
 /// they have this limit of their own instead of counting towards `max_bytes`.
 const MAX_SERVED_ADOPTIONS: usize = 1024;
 
@@ -324,30 +335,41 @@ struct ServedAdoption {
 /// At the limit, which all workspaces share, the adoption that expires first is
 /// forgotten, even if it is the new one. Late feedback on that one rejects nothing
 /// unless its copy is still cached.
+///
+/// Numbered like [`Rejections`].
 #[derive(Default)]
-struct ServedAdoptions(HashMap<String, ServedAdoption>);
+struct ServedAdoptions(HashMap<String, (ServedAdoption, u64)>, u64);
 
 impl ServedAdoptions {
     fn insert(&mut self, cache_key: String, served: ServedAdoption) {
         let created_at = served.created_at;
         if self.0.len() >= MAX_SERVED_ADOPTIONS
             && !self.0.contains_key(&cache_key)
-            && !forget_first_to_expire(&mut self.0, created_at, |known| known.created_at)
+            && !forget_first_to_expire(&mut self.0, created_at, |(known, number)| {
+                (known.created_at, *number)
+            })
         {
             return;
         }
+        let new_number = self.1;
+        self.1 += 1;
         // As for rejections, page sizes share a key but not always a source.
         self.0
             .entry(cache_key)
-            .and_modify(|known| known.created_at = known.created_at.max(created_at))
-            .or_insert(served);
+            .and_modify(|(known, number)| {
+                if created_at > known.created_at {
+                    known.created_at = created_at;
+                    *number = new_number;
+                }
+            })
+            .or_insert((served, new_number));
     }
 
     /// Remove the adoptions that feedback on `feedback_key` is about, and return
     /// the key and the listing's creation time of those that are not expired.
     fn take(&mut self, feedback_key: u64, ttl: Duration) -> Vec<(String, Instant)> {
         let mut taken = Vec::new();
-        self.0.retain(|cache_key, served| {
+        self.0.retain(|cache_key, (served, _)| {
             let selected = served.feedback_key == feedback_key;
             if selected && served.created_at.elapsed() <= ttl {
                 taken.push((cache_key.clone(), served.created_at));
@@ -358,7 +380,8 @@ impl ServedAdoptions {
     }
 
     fn remove_expired(&mut self, ttl: Duration) {
-        self.0.retain(|_, known| known.created_at.elapsed() <= ttl);
+        self.0
+            .retain(|_, (known, _)| known.created_at.elapsed() <= ttl);
     }
 }
 
@@ -366,18 +389,18 @@ impl ServedAdoptions {
 /// the record whose listing is the oldest.
 ///
 /// Returns `false` and drops nothing if the new record would expire before all
-/// others. On a tie the new one gets the room, because its query was used last.
-/// Among tied old records the smallest key goes, so the choice is reproducible.
+/// others. On a tie the record registered first goes, so the new one gets the room.
+/// `order` returns a record's creation time and its number, unique in the history.
 fn forget_first_to_expire<T>(
     remembered: &mut HashMap<String, T>,
     new_created_at: Instant,
-    created_at: impl Fn(&T) -> Instant,
+    order: impl Fn(&T) -> (Instant, u64),
 ) -> bool {
     let first = remembered
         .iter()
-        .map(|(cache_key, record)| (created_at(record), cache_key))
-        .min();
-    if let Some((first_created_at, first)) = first {
+        .map(|(cache_key, record)| (order(record), cache_key))
+        .min_by_key(|(order, _)| *order);
+    if let Some(((first_created_at, _), first)) = first {
         if new_created_at < first_created_at {
             return false;
         }
@@ -1990,15 +2013,15 @@ mod tests {
 
     #[test]
     fn a_concurrent_invalidation_never_loses_late_feedback() {
+        const INVALIDATIONS: usize = 200;
         let filters = workspace_filters("ws1");
         for round in 0..20 {
             let cache = SearchResultCache::new(AdaptiveCacheConfig::default());
-            // Held while the other thread may not adopt `b`. A thread that panics
-            // releases it, and nothing waits for an event, so no failure hangs.
+            // Held while the other thread may not adopt `b`.
             let adopting_b = Mutex::new(());
             std::thread::scope(|scope| {
                 scope.spawn(|| {
-                    for _ in 0..200 {
+                    for _ in 0..INVALIDATIONS {
                         cache.invalidate_all();
                     }
                 });
@@ -2012,14 +2035,13 @@ mod tests {
                     }
                 });
                 scope.spawn(|| {
-                    // The invalidations end, so this finds the source eventually.
-                    // The other thread adopts too, but nothing is rejected yet.
-                    loop {
+                    // Nothing is rejected yet, and each invalidation can take the
+                    // source from one attempt at most, so one of these succeeds.
+                    let served = (0..=INVALIDATIONS).any(|_| {
                         put_source(&cache, "a", &filters, 1);
-                        if adopt(&cache, "b", &SOURCE_EMBEDDING, &filters).is_some() {
-                            break;
-                        }
-                    }
+                        adopt(&cache, "b", &SOURCE_EMBEDDING, &filters).is_some()
+                    });
+                    assert!(served, "round {round}");
                     {
                         // No copy of `b` is left, so only the record of the served
                         // adoption can tell the feedback what to reject.
@@ -2040,6 +2062,91 @@ mod tests {
             put_source(&cache, "a", &filters, 1);
             let page = adopt(&cache, "b", &SOURCE_EMBEDDING, &filters);
             assert_eq!(page, None, "round {round}");
+            assert_accounted(&cache, "after the race");
+        }
+    }
+
+    /// Unlike in the test above, nothing holds adoptions of `b` back while the
+    /// feedback is given. Every adopter is known to adopt `b` again between the
+    /// invalidation and the feedback, and goes on until the feedback is over.
+    #[test]
+    fn late_feedback_holds_against_concurrent_adoptions_of_the_same_query() {
+        use std::sync::mpsc;
+
+        const ADOPTERS: usize = 3;
+        /// Limit of each wait. A panic elsewhere closes the channel and ends it early.
+        const PATIENCE: Duration = Duration::from_secs(10);
+        let filters = workspace_filters("ws1");
+        let elsewhere = workspace_filters("ws2");
+        for round in 0..100 {
+            let cache = SearchResultCache::new(AdaptiveCacheConfig::default());
+            put_source(&cache, "a", &filters, 1);
+            put_source(&cache, "a", &elsewhere, 2);
+            // Served as well, but not what the feedback is about.
+            assert_eq!(adopt(&cache, "c", &SOURCE_EMBEDDING, &filters), Some(1));
+            assert_eq!(adopt(&cache, "b", &SOURCE_EMBEDDING, &elsewhere), Some(2));
+            std::thread::scope(|scope| {
+                let mut adopters = Vec::new();
+                for _ in 0..ADOPTERS {
+                    let (report, reports) = mpsc::channel();
+                    let (signal, signals) = mpsc::channel();
+                    let (cache, filters) = (&cache, &filters);
+                    scope.spawn(move || {
+                        let adopt_b = || adopt(cache, "b", &SOURCE_EMBEDDING, filters);
+                        report.send(adopt_b()).expect("report before the race");
+                        signals.recv_timeout(PATIENCE).expect("no race");
+                        report.send(adopt_b()).expect("report in the race");
+
+                        let deadline = Instant::now() + PATIENCE;
+                        loop {
+                            // At least once, and in no set order with the feedback.
+                            adopt_b();
+                            let signal = signals.try_recv();
+                            if signal.is_ok() {
+                                break;
+                            }
+                            assert_eq!(signal, Err(mpsc::TryRecvError::Empty), "no feedback");
+                            assert!(Instant::now() < deadline, "no feedback in time");
+                        }
+                        assert_eq!(adopt_b(), None, "round {round}");
+                    });
+                    adopters.push((reports, signal));
+                }
+                let assert_all_adopted = |id: i64| {
+                    for (reports, _) in &adopters {
+                        let page = reports.recv_timeout(PATIENCE);
+                        assert_eq!(page, Ok(Some(id)), "round {round}");
+                    }
+                };
+                let signal_all = || {
+                    for (_, signal) in &adopters {
+                        signal.send(()).expect("an adopter is gone");
+                    }
+                };
+
+                assert_all_adopted(1);
+                // They all wait now, so both sources and all three copies go.
+                assert_eq!(cache.invalidate_all(), 5, "round {round}");
+                // A new ID, which no adoption before the invalidation can report.
+                put_source(&cache, "a", &filters, 3);
+                put_source(&cache, "a", &elsewhere, 2);
+                signal_all();
+                assert_all_adopted(3);
+                // They do not wait for this, but keep adopting until the signal.
+                cache.record_feedback("b", &filters, false);
+                signal_all();
+            });
+
+            // Nothing was invalidated since, so a copy that got past the feedback
+            // would still be here, and so would the record of its adoption.
+            assert!(cache.get_exact("b", &filters).is_none(), "round {round}");
+            let counts = (rejection_count(&cache), adoption_count(&cache));
+            assert_eq!(counts, (1, 2), "round {round}");
+
+            // Only `b` in `ws1` is refused. The sources stayed in place all along.
+            assert_eq!(adopt(&cache, "b", &SOURCE_EMBEDDING, &filters), None);
+            assert_eq!(adopt(&cache, "c", &SOURCE_EMBEDDING, &filters), Some(3));
+            assert_eq!(adopt(&cache, "b", &SOURCE_EMBEDDING, &elsewhere), Some(2));
             assert_accounted(&cache, "after the race");
         }
     }
@@ -2159,8 +2266,8 @@ mod tests {
         }
 
         fn created_at(&self, key: &str) -> Option<Instant> {
-            let rejected = self.rejections.0.get(key).copied();
-            let adopted = self.adoptions.0.get(key).map(|known| known.created_at);
+            let rejected = self.rejections.0.get(key).map(|known| known.0);
+            let adopted = self.adoptions.0.get(key).map(|known| known.0.created_at);
             assert_eq!(rejected, adopted, "{key}");
             rejected
         }
@@ -2202,6 +2309,87 @@ mod tests {
         assert_eq!(histories.created_at("new"), Some(base));
         assert_eq!(histories.created_at("0000"), None);
         assert_eq!(histories.created_at("0001"), Some(base));
+    }
+
+    #[test]
+    fn a_new_record_with_the_smallest_key_outlives_older_tied_ones() {
+        let base = Instant::now();
+        let mut histories = Histories::full(|_| base);
+
+        // Sorts before all digits.
+        histories.insert("-", base);
+        histories.insert("new", base);
+
+        histories.assert_full();
+        assert_eq!(histories.created_at("-"), Some(base));
+        assert_eq!(histories.created_at("new"), Some(base));
+        assert_eq!(histories.created_at("0000"), None);
+        assert_eq!(histories.created_at("0001"), None);
+        assert_eq!(histories.created_at("0002"), Some(base));
+    }
+
+    #[test]
+    fn tied_records_leave_a_full_history_in_order_of_registration() {
+        let base = Instant::now();
+        let mut histories = Histories::full(|_| base);
+        // Each key sorts before all earlier ones, so the smallest is always the newest.
+        let newcomers = (0..2 * Histories::LIMIT)
+            .rev()
+            .map(|i| format!("-{}", Histories::key(i)));
+        let registered: Vec<String> = (0..Histories::LIMIT)
+            .map(Histories::key)
+            .chain(newcomers)
+            .collect();
+
+        // The second half of the newcomers displaces the first half.
+        for (first, new) in registered.iter().zip(&registered[MAX_REJECTIONS..]) {
+            assert_eq!(histories.created_at(first), Some(base), "{first}");
+            histories.insert(new, base);
+            histories.assert_full();
+            assert_eq!(histories.created_at(first), None, "{first}");
+            assert_eq!(histories.created_at(new), Some(base), "{new}");
+        }
+    }
+
+    #[test]
+    fn an_update_that_prolongs_nothing_keeps_the_place_among_tied_records() {
+        let base = Instant::now();
+        let at = |secs: u64| base + Duration::from_secs(secs);
+        let mut histories = Histories::full(|_| at(100));
+
+        histories.insert("0000", at(100));
+        histories.insert("0000", at(1));
+        histories.assert_full();
+        assert_eq!(histories.created_at("0000"), Some(at(100)));
+
+        histories.insert("new", at(100));
+        histories.assert_full();
+        assert_eq!(histories.created_at("0000"), None);
+        assert_eq!(histories.created_at("0001"), Some(at(100)));
+    }
+
+    #[test]
+    fn a_prolonged_record_goes_after_those_already_tied_at_its_new_time() {
+        let base = Instant::now();
+        let at = |secs: u64| base + Duration::from_secs(secs);
+        let mut histories = Histories::full(|i| at(if i == 0 { 100 } else { 200 }));
+
+        histories.insert("0000", at(200));
+        histories.assert_full();
+
+        // All others had that time before it.
+        for i in 1..Histories::LIMIT {
+            histories.insert(&format!("new {i}"), at(200));
+            histories.assert_full();
+            assert_eq!(histories.created_at(&Histories::key(i)), None);
+            assert_eq!(histories.created_at("0000"), Some(at(200)), "record {i}");
+        }
+
+        // These newcomers got it later.
+        histories.insert("last", at(200));
+        histories.assert_full();
+        assert_eq!(histories.created_at("0000"), None);
+        assert_eq!(histories.created_at("new 1"), Some(at(200)));
     }
 
     #[test]

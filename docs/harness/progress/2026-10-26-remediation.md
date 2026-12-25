@@ -1025,3 +1025,7 @@ O parecer sobre 3f4f3b58 motivou a correção da readopção após feedback nega
 Na revisão de be0805ad, uma escrita antes do feedback (D1) e a limpeza automática após o feedback (D2) permitiram reutilizar resultados rejeitados. O responsável solicitou corrigir ambos, ampliar os testes de nomes compostos em E e manter F. Commit e push no PR #294 dependem dos benchmarks e da CI completa.
 
 A revisão de 2a8a1513 pediu cobertura do ciclo periódico do servidor (G1), retenção por validade restante nos dois históricos (G2) e uma invalidação garantida no teste concorrente (G3). Validar benchmarks e CI completa antes de commit e push no PR #294.
+
+A revisão de a16943ec motivou os testes do agendamento e das falhas de limpeza (H1), o desempate por ordem de registro (H2), a disputa pela mesma chave após invalidação (H3) e o limite de tentativas (H4). O responsável pediu benchmarks e CI completa antes do commit e push no PR #294.
+
+A revisão de H1–H4 demonstrou dois falsos positivos. O teste de concorrência podia esgotar as tentativas antes da invalidação e o teste de encerramento aceitava uma thread em pânico. O responsável pediu corrigir ambos e parametrizar o SQL de preparação. Validar H1–H4 e I1–I3 juntos antes de commit e push no PR #294.

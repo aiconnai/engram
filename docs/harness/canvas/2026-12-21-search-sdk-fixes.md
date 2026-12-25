@@ -96,3 +96,15 @@ Repetir a escrita antes do feedback e a limpeza em outro workspace depois dele c
 Com 1.024 chaves, comparar a origem da nova chave com a origem mais antiga já armazenada. Feedback tardio sobre uma listagem que expira antes das demais não deve remover uma proteção mais duradoura. Manter o maior prazo entre variantes de uma mesma chave, sem renovar a validade a partir do feedback. A seleção no limite continua linear no tamanho do histórico.
 
 Exercitar um ciclo de limpeza sem esperar pelo temporizador. Se houver exclusões, verificar que a listagem sai e a rejeição permanece. No teste concorrente, garantir que a cópia adotada desapareça antes do feedback e verificar que a rejeição ainda impede a readopção.
+
+### Desempate e concorrência após a16943ec
+
+Adoções da mesma origem têm o mesmo vencimento. Ao atingir o limite, comparar primeiro a validade e depois a ordem de registro. O valor da chave não deve decidir a expulsão. Verificar inserções consecutivas com chaves em ordem inversa e medir os dois históricos cheios com vencimentos distintos e empatados.
+
+A limpeza periódica deve continuar funcionando com o índice vetorial desativado. Uma falha na transação não deve invalidar as listagens. Exercitar o agendamento e o encerramento da tarefa. Separar o teste em que a invalidação precede obrigatoriamente o feedback daquele em que novas adoções da mesma consulta disputam o acesso ao cache. Verificar a rejeição com uma origem disponível ao final.
+
+### Verificação de I1–I3
+
+Depois da primeira adoção, invalidar o cache, repor a origem e liberar os participantes da disputa com o feedback. Exigir uma tentativa de cada participante na nova fase. Verificar que a espera longa recebe o sinal de encerramento e retorna normalmente. A ausência de escritor ativo, isoladamente, também ocorre quando a thread falha.
+
+Na cópia de teste, suprimir a participação após a invalidação e injetar pânico na thread de limpeza durante o cenário de espera longa. Cada alteração deve fazer falhar o teste correspondente. Na preparação dos testes de expiração, usar o mesmo comando parametrizado e conferir que apenas uma linha foi alterada.

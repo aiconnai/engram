@@ -487,3 +487,7 @@ Após feedback negativo, uma listagem rejeitada não deve voltar por similaridad
 Uma escrita entre a adoção e o feedback negativo deve preservar a associação com a consulta. A limpeza automática de memórias deve invalidar resultados e preservar rejeições até a expiração original, dentro dos limites do histórico. Testar nomes e aliases compostos com .NET e manter a normalização de scores.
 
 Ao atingir a capacidade do histórico de adoções ou rejeições, incluir o registro recebido na escolha do primeiro a expirar. Testar a preservação do feedback no ciclo periódico do servidor e forçar a invalidação entre adoção e feedback no teste concorrente.
+
+Em cada histórico cheio, descartar primeiro o registro mais antigo entre os que expiram juntos, sem renovar a validade original. Verificar o agendamento da limpeza, o caminho sem HNSW e a preservação do cache em caso de erro. Testar a disputa pela mesma consulta após invalidação e limitar as tentativas nos testes concorrentes.
+
+Exigir participação de cada thread na fase posterior à invalidação e confirmar que a espera da limpeza termina normalmente no encerramento. Vincular o ID da memória como parâmetro nas duas preparações de expiração.
