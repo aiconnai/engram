@@ -8,8 +8,8 @@
 | Active plan | `docs/harness/progress/2026-10-26-remediation.md` |
 | Last review | `2026-12-19 — post-review independente pré-tag v0.24.1 (CHANGELOG + channel-matrix + readiness + SPEC; subagente read-only, REVIEW_VERDICT PASS): docs/harness/reviews/2026-12-19-remediation-2026-10-26-v3-post.md (cobre e97b6551..62fd5192 na branch chore/prepare-v0241-notes-and-matrix). Parecer técnico independente, NÃO substitui receipts humanos H1 pendentes.` |
 | Last sensors | `docs/harness/.sensors-last (verified by sensors.sh verify-current)` |
-| Last commit | `62fd51928f9d2386c081ac6793d79010167d11c6` |
-| Last live-state check | `2026-12-19 — pré-tag v0.24.1 sobre e97b6551 (CHANGELOG 0.24.1 + channel-matrix observed_utc). Após sensores completos: check-live-state.sh --progress docs/harness/progress.md. Recibo humano H1 pendente.` |
+| Last commit | `e7c2a50f72f185243d3607931af5dd4d987dff56` |
+| Last live-state check | `Pós-merge #292 (e7c2a50f): referência atualizada após falha estrita com 62fd5192. Validar no candidato com sensors.sh full, verify-current e check-live-state.sh --progress docs/harness/progress.md. Recibos humanos H1 pendentes.` |
 
 > Resumo vivo, **≤150 linhas** (task H6). Orçamentos, medição e regras de retenção:
 > [`context-budget.md`](./context-budget.md). O texto anterior deste arquivo foi movido
