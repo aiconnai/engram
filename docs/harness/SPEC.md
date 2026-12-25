@@ -491,3 +491,7 @@ Ao atingir a capacidade do histórico de adoções ou rejeições, incluir o reg
 Em cada histórico cheio, descartar primeiro o registro mais antigo entre os que expiram juntos, sem renovar a validade original. Verificar o agendamento da limpeza, o caminho sem HNSW e a preservação do cache em caso de erro. Testar a disputa pela mesma consulta após invalidação e limitar as tentativas nos testes concorrentes.
 
 Exigir participação de cada thread na fase posterior à invalidação e confirmar que a espera da limpeza termina normalmente no encerramento. Vincular o ID da memória como parâmetro nas duas preparações de expiração.
+
+## Varredura vetorial (2026-12-25)
+
+Reduzir o custo do cenário híbrido com 10 mil memórias sem alterar os filtros, a ordem de desempate ou as pontuações. Comparar a consulta e a decodificação com a versão de `6ec3d717`. O [plano de verificação](./canvas/2026-12-21-search-sdk-fixes.md#vector-scan-equivalence) distingue a meta de 10 ms das medições de cada máquina.

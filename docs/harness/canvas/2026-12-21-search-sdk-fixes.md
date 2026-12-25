@@ -108,3 +108,11 @@ A limpeza periódica deve continuar funcionando com o índice vetorial desativad
 Depois da primeira adoção, invalidar o cache, repor a origem e liberar os participantes da disputa com o feedback. Exigir uma tentativa de cada participante na nova fase. Verificar que a espera longa recebe o sinal de encerramento e retorna normalmente. A ausência de escritor ativo, isoladamente, também ocorre quando a thread falha.
 
 Na cópia de teste, suprimir a participação após a invalidação e injetar pânico na thread de limpeza durante o cenário de espera longa. Cada alteração deve fazer falhar o teste correspondente. Na preparação dos testes de expiração, usar o mesmo comando parametrizado e conferir que apenas uma linha foi alterada.
+
+## vector-scan-equivalence
+
+The exact scan ranks eligible vectors from one SQLite snapshot. Keep `memories` as the outer loop when joining the embedding by its unique memory ID. The existing tie-breaker uses scan order. Borrow each blob only while its row is valid and reuse one decoding buffer per scan. Selection still needs O(n d + n log k) time for n vectors of dimension d and O(d + k) working space for decoding and ranking.
+
+Compare against the previous scalar subquery and a separate decoder. Exercise ties, workspace and visibility filters, candidate IDs, model and dimension checks, malformed blobs and project boosts. Verify result order and scores before comparing latency. An approximate index would change recall and would leave the exact fallback untouched.
+
+Use the unchanged Criterion search suite and compare the same 10,000-memory query against `6ec3d717` on one machine. Report the host and latency separately from the GitHub measurement. The 10 ms target applies to the synthetic benchmark. Revert the query and decoder together if equivalence fails. No storage migration is needed.

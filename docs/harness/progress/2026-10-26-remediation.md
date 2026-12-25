@@ -1029,3 +1029,7 @@ A revisão de 2a8a1513 pediu cobertura do ciclo periódico do servidor (G1), ret
 A revisão de a16943ec motivou os testes do agendamento e das falhas de limpeza (H1), o desempate por ordem de registro (H2), a disputa pela mesma chave após invalidação (H3) e o limite de tentativas (H4). O responsável pediu benchmarks e CI completa antes do commit e push no PR #294.
 
 A revisão de H1–H4 demonstrou dois falsos positivos. O teste de concorrência podia esgotar as tentativas antes da invalidação e o teste de encerramento aceitava uma thread em pânico. O responsável pediu corrigir ambos e parametrizar o SQL de preparação. Validar H1–H4 e I1–I3 juntos antes de commit e push no PR #294.
+
+## vector-scan-equivalence
+
+O PR #294 foi integrado em `6ec3d717`. Na [CI da main](https://github.com/aiconnai/engram/actions/runs/51810240929/job/160173320615), a busca híbrida com 10 mil memórias registrou mediana de 10,205 ms. A etapa vetorial ainda executava uma subconsulta e alocava dois buffers por linha. O [plano de verificação](../canvas/2026-12-21-search-sdk-fixes.md#vector-scan-equivalence) cobre a junção direta e a reutilização de memória. Publicar a mudança em PR separado após os testes de equivalência, benchmarks e CI completa.
