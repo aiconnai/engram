@@ -765,7 +765,7 @@ Search memories using hybrid search (keyword + semantic). Automatically selects 
 |-------|------|----------|---------|
 | `query` | `string` | yes | Search query |
 | `limit` | `integer` | no | Default: `20`. |
-| `offset` | `integer` | no | Number of results to skip Default: `0`. |
+| `offset` | `integer` | no | Number of results to skip. With unchanged data, pages ending within the first 200 hits share a candidate window. Deeper pages may shift as more candidates are considered. Default: `0`. |
 | `min_score` | `number` | no | Default: `0.1`. |
 | `tags` | `array` | no | Items: `string`. |
 | `memory_type` | `string` | no | Filter by memory type (preferred field; alias: type) |
@@ -776,7 +776,8 @@ Search memories using hybrid search (keyword + semantic). Automatically selects 
 | `include_transcripts` | `boolean` | no | Include transcript chunk memories (excluded by default) Default: `false`. |
 | `include_archived` | `boolean` | no | Include archived memories in search results (default: false) Default: `false`. |
 | `strategy` | `string` | no | Force specific strategy (auto selects based on query; keyword/semantic are aliases for keyword_only/semantic_only) Allowed: `auto`, `keyword`, `keyword_only`, `semantic`, `semantic_only`, `hybrid`. |
-| `explain` | `boolean` | no | Include match explanations Default: `false`. |
+| `explain` | `boolean` | no | Include match explanations and a degraded field if query embedding fails and keyword search is used Default: `false`. |
+| `skip_cache` | `boolean` | no | Bypass search result cache reads and writes for this request Default: `false`. |
 | `rerank` | `boolean` | no | Apply reranking to improve result quality Default: `true`. |
 | `rerank_strategy` | `string` | no | Reranking strategy to use Default: `heuristic`. Allowed: `none`, `heuristic`, `multi_signal`. |
 | `policy_rerank` | `boolean` | no | Apply memory policy retrieval_priority as an opt-in rerank layer after hybrid search. Default: `false`. |
@@ -974,7 +975,7 @@ Extract patterns from Langfuse traces without saving. Preview mode for pattern d
 
 ### `search_cache_feedback`
 
-Report feedback on search results quality. Helps tune the adaptive cache threshold.
+Report search result quality and tune the adaptive cache threshold. Negative feedback removes adopted listings for the query in this workspace and blocks reuse for those filters until the original expiry, subject to cache capacity and clearing.
 
 - Tier: `standard`
 - Group: `search`
@@ -2416,6 +2417,7 @@ Search for memories whose content matches a query within a given scope, includin
 
 | Input | Type | Required | Summary |
 |-------|------|----------|---------|
+| `limit` | `integer` | no | Maximum matching IDs to return, newest first. Omit for all matches. Minimum: `0`. |
 | `query` | `string` | yes | Substring to search for within scoped memories. |
 | `scope_path` | `string` | yes | Hierarchical scope path to search within (e.g. "global/org:acme/user:alice"). |
 

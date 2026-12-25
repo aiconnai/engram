@@ -241,6 +241,15 @@ pub fn move_scope(conn: &Connection, memory_id: i64, new_scope: &MemoryScope) ->
 /// want the scope itself *plus* all its ancestors, we collect the set of
 /// ancestor paths (including the scope itself) and build an OR clause.
 pub fn search_scoped(conn: &Connection, query: &str, scope: &MemoryScope) -> Result<Vec<i64>> {
+    search_scoped_limited(conn, query, scope, None)
+}
+
+pub(crate) fn search_scoped_limited(
+    conn: &Connection,
+    query: &str,
+    scope: &MemoryScope,
+    limit: Option<i64>,
+) -> Result<Vec<i64>> {
     // Build list: scope itself + all ancestors.
     let mut paths: Vec<String> = vec![scope.path.clone()];
     for ancestor in scope.ancestors() {
@@ -261,7 +270,7 @@ pub fn search_scoped(conn: &Connection, query: &str, scope: &MemoryScope) -> Res
     let placeholders: Vec<String> = paths.iter().map(|_| "?".to_string()).collect();
     let in_clause = placeholders.join(", ");
     let sql = format!(
-        "SELECT id FROM memories WHERE content LIKE ? AND scope_path IN ({}) ORDER BY id DESC",
+        "SELECT id FROM memories WHERE content LIKE ? AND scope_path IN ({}) ORDER BY id DESC LIMIT ?",
         in_clause
     );
 
@@ -275,6 +284,7 @@ pub fn search_scoped(conn: &Connection, query: &str, scope: &MemoryScope) -> Res
         param_values.push(Box::new(p.clone()));
     }
 
+    param_values.push(Box::new(limit.unwrap_or(-1)));
     let refs: Vec<&dyn rusqlite::types::ToSql> = param_values.iter().map(|b| b.as_ref()).collect();
 
     let ids: Vec<i64> = stmt
@@ -526,6 +536,18 @@ mod tests {
         insert(&conn, 4, "bob personal note", "global/org:acme/user:bob");
 
         let alice_scope = MemoryScope::parse("global/org:acme/user:alice").unwrap();
+
+        // Apply the limit after visibility filtering, newest first.
+        for (limit, expected) in [
+            (None, vec![3, 2, 1]),
+            (Some(2), vec![3, 2]),
+            (Some(0), vec![]),
+        ] {
+            assert_eq!(
+                search_scoped_limited(&conn, "", &alice_scope, limit).unwrap(),
+                expected
+            );
+        }
 
         // "knowledge" only in global memory
         let ids = search_scoped(&conn, "knowledge", &alice_scope).unwrap();

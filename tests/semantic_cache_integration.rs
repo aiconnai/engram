@@ -450,6 +450,435 @@ fn search_cache_is_not_a_side_channel_between_principals() {
     assert!(!own.to_string().contains("roadmap"), "{own}");
 }
 
+fn hit_ids(response: &Value) -> Vec<i64> {
+    response
+        .as_array()
+        .unwrap_or_else(|| panic!("results array expected: {response}"))
+        .iter()
+        .map(|hit| hit["memory"]["id"].as_i64().expect("memory id"))
+        .collect()
+}
+
+#[test]
+fn a_write_also_evicts_the_listing_adopted_from_a_similar_query() {
+    let mut ctx = test_ctx();
+    ctx.embedder = Arc::new(CountingEmbedder {
+        dimensions: ctx.embedder.dimensions(),
+        calls: 0.into(),
+    });
+    let created: Vec<i64> = (0..6)
+        .map(|i| create_sample_memory(&ctx, &format!("adopted listing entry {i}"), "adopted"))
+        .collect();
+    let search = |query: &str, offset: i64| {
+        let params = json!({
+            "query": query, "strategy": "hybrid", "workspace": "default",
+            "limit": 2, "offset": offset,
+        });
+        search::memory_search(&ctx, params)
+    };
+
+    let first = search("adopted listing", 0);
+    let semantic_hits = ctx.search_cache.stats().semantic_hits;
+    assert_eq!(search("entry listing", 0), first, "adopted page");
+    assert_eq!(ctx.search_cache.stats().semantic_hits, semantic_hits + 1);
+    assert_eq!(ctx.search_cache.stats().entries, 2);
+
+    // Each cached listing holds the whole window, so the write is noticed even
+    // when the changed memory was not on the page that was served.
+    let shown = hit_ids(&first);
+    let hidden = created.iter().find(|id| !shown.contains(id)).unwrap();
+    let updated = memory_crud::memory_update(
+        &ctx,
+        json!({"id": hidden, "content": "rewritten without those words"}),
+    );
+    assert_eq!(updated["id"], *hidden, "{updated}");
+    assert_eq!(ctx.search_cache.stats().entries, 0);
+}
+
+#[test]
+fn cached_listings_stay_within_the_byte_budget() {
+    const CONTENT_BYTES: usize = 4096;
+    let mut ctx = test_ctx();
+    for i in 0..12 {
+        let filler = "x".repeat(CONTENT_BYTES);
+        create_sample_memory(&ctx, &format!("budget listing {i} {filler}"), "budget");
+    }
+    // Each `limit` has its own cache key, so every search caches a listing.
+    let search = |ctx: &handlers::HandlerContext, limit: usize| {
+        let params = json!({
+            "query": "budget listing", "strategy": "hybrid", "workspace": "default",
+            "limit": limit,
+        });
+        let found = search::memory_search(ctx, params);
+        assert_eq!(hit_ids(&found).len(), limit, "{found}");
+    };
+
+    search(&ctx, 1);
+    let one = ctx.search_cache.stats().bytes_used;
+    assert!(
+        one > 6 * CONTENT_BYTES,
+        "the whole window counts, not just the page: {one}"
+    );
+
+    let max_bytes = 2 * one + one / 2;
+    ctx.search_cache = Arc::new(SearchResultCache::new(AdaptiveCacheConfig {
+        max_bytes,
+        ..Default::default()
+    }));
+    for limit in 1..=8 {
+        search(&ctx, limit);
+        assert!(ctx.search_cache.stats().bytes_used <= max_bytes, "{limit}");
+    }
+
+    let stats = search::search_cache_stats(&ctx, json!({}));
+    assert_eq!(stats["entries"], 2, "{stats}");
+    assert_eq!(stats["evictions"], 6, "{stats}");
+    assert_eq!(stats["max_bytes"], max_bytes, "{stats}");
+}
+
+#[test]
+fn an_adopted_listing_expires_together_with_its_source() {
+    use std::time::Duration;
+
+    let mut ctx = test_ctx();
+    ctx.embedder = Arc::new(CountingEmbedder {
+        dimensions: ctx.embedder.dimensions(),
+        calls: 0.into(),
+    });
+    ctx.search_cache = Arc::new(SearchResultCache::new(AdaptiveCacheConfig {
+        ttl_seconds: 2,
+        ..Default::default()
+    }));
+    create_sample_memory(&ctx, "short lived listing", "ttl");
+    let search = |query: &str| {
+        let params = json!({"query": query, "strategy": "hybrid", "workspace": "default"});
+        let found = search::memory_search(&ctx, params);
+        assert_eq!(hit_ids(&found).len(), 1, "{query}: {found}");
+    };
+
+    search("source listing");
+    std::thread::sleep(Duration::from_millis(1000));
+    search("adopting listing");
+    let adopted = ctx.search_cache.stats();
+    assert_eq!(adopted.semantic_hits, 1);
+
+    // Past the source's TTL, but well within one counted from the adoption.
+    std::thread::sleep(Duration::from_millis(1100));
+    search("adopting listing");
+    assert_eq!(ctx.search_cache.stats().hits, adopted.hits, "recomputed");
+}
+
+/// Cosine similarity between a text starting with "near" and any other one:
+/// above the initial 0.90 threshold of `test_ctx`, below the 0.91 that one
+/// negative feedback leads to.
+const NEAR_SIMILARITY: f32 = 0.905;
+
+struct NearEmbedder {
+    dimensions: usize,
+}
+
+impl Embedder for NearEmbedder {
+    fn embed(&self, text: &str) -> engram::error::Result<Vec<f32>> {
+        let mut vector = vec![0.0; self.dimensions];
+        if text.starts_with("near") {
+            vector[0] = NEAR_SIMILARITY;
+            vector[1] = (1.0 - NEAR_SIMILARITY * NEAR_SIMILARITY).sqrt();
+        } else {
+            vector[0] = 1.0;
+        }
+        Ok(vector)
+    }
+
+    fn dimensions(&self) -> usize {
+        self.dimensions
+    }
+
+    fn model_name(&self) -> &str {
+        "near-similarity-test"
+    }
+}
+
+#[test]
+fn negative_feedback_blocks_adoptions_across_rejected_filters_in_the_workspace() {
+    let mut ctx = test_ctx();
+    ctx.embedder = Arc::new(NearEmbedder {
+        dimensions: ctx.embedder.dimensions(),
+    });
+    for i in 0..3 {
+        create_sample_memory(&ctx, &format!("feedback listing {i}"), "tagged");
+    }
+    let search = |query: &str, tags: Value| {
+        let params = json!({
+            "query": query, "strategy": "hybrid", "workspace": "default",
+            "limit": 2, "tags": tags,
+        });
+        let found = search::memory_search(&ctx, params);
+        assert_eq!(hit_ids(&found).len(), 2, "{query}: {found}");
+    };
+    let hits = || {
+        let stats = ctx.search_cache.stats();
+        (stats.exact_hits, stats.semantic_hits)
+    };
+
+    for tags in [json!(null), json!(["tagged"])] {
+        search("feedback listing", tags.clone());
+        search("near feedback listing", tags);
+    }
+    assert_eq!(hits(), (0, 2), "both filter sets adopted");
+    search("near feedback listing", json!(null));
+    assert_eq!(hits(), (1, 2), "the adopted listing answers repeats");
+
+    let feedback = search::search_cache_feedback(
+        &ctx,
+        json!({"query": "near feedback listing", "positive": false, "workspace": "default"}),
+    );
+    assert_eq!(feedback["recorded"], true, "{feedback}");
+    assert_eq!(ctx.search_cache.stats().entries, 2);
+
+    search("near feedback listing", json!(null));
+    assert_eq!(hits(), (1, 2), "the rejected listing must be recomputed");
+    search("near feedback listing", json!(["tagged"]));
+    assert_eq!(hits(), (1, 2), "the tagged listing must also be recomputed");
+}
+
+const SOURCE_QUERY: &str = "rejected listing alpha";
+const REJECTING_QUERY: &str = "rejected listing beta";
+
+/// Gives `REJECTING_QUERY` the cosine `similarity` to every other text.
+struct RejectingEmbedder {
+    dimensions: usize,
+    similarity: f32,
+}
+
+impl Embedder for RejectingEmbedder {
+    fn embed(&self, text: &str) -> engram::error::Result<Vec<f32>> {
+        let similarity = if text == REJECTING_QUERY {
+            self.similarity
+        } else {
+            1.0
+        };
+        let mut vector = vec![0.0; self.dimensions];
+        vector[0] = similarity;
+        vector[1] = (1.0 - similarity * similarity).sqrt();
+        Ok(vector)
+    }
+
+    fn dimensions(&self) -> usize {
+        self.dimensions
+    }
+
+    fn model_name(&self) -> &str {
+        "rejected-listing-test"
+    }
+}
+
+/// Each query matches only its own three memories by keyword, so the two
+/// listings of a workspace start differently.
+fn rejection_ctx(similarity: f32) -> handlers::HandlerContext {
+    let mut ctx = test_ctx();
+    ctx.embedder = Arc::new(RejectingEmbedder {
+        dimensions: ctx.embedder.dimensions(),
+        similarity,
+    });
+    for workspace in ["default", "other"] {
+        for i in 0..3 {
+            create_in(&ctx, &format!("{SOURCE_QUERY} {i}"), workspace);
+            create_in(&ctx, &format!("{REJECTING_QUERY} {i}"), workspace);
+        }
+    }
+    ctx
+}
+
+fn rejection_search(ctx: &handlers::HandlerContext, query: &str, workspace: &str) -> Vec<i64> {
+    let params = json!({
+        "query": query, "strategy": "hybrid", "rerank": false,
+        "workspace": workspace, "limit": 2,
+    });
+    let ids = hit_ids(&search::memory_search(ctx, params));
+    assert_eq!(ids.len(), 2, "{query} in {workspace}");
+    ids
+}
+
+/// Exact and semantic hits so far.
+fn cache_hits(ctx: &handlers::HandlerContext) -> (u64, u64) {
+    let stats = ctx.search_cache.stats();
+    (stats.exact_hits, stats.semantic_hits)
+}
+
+fn reject_in_default(ctx: &handlers::HandlerContext, similarity: f32) {
+    let feedback = search::search_cache_feedback(
+        ctx,
+        json!({"query": REJECTING_QUERY, "positive": false, "workspace": "default"}),
+    );
+    assert_eq!(feedback["recorded"], true, "{feedback}");
+    let threshold = ctx.search_cache.current_threshold();
+    assert!(similarity > threshold, "the source is still similar enough");
+}
+
+fn adopt_in_both_workspaces(ctx: &handlers::HandlerContext) {
+    for workspace in ["default", "other"] {
+        let source = rejection_search(ctx, SOURCE_QUERY, workspace);
+        let adopted = rejection_search(ctx, REJECTING_QUERY, workspace);
+        assert_eq!(adopted, source, "adopted in {workspace}");
+    }
+    assert_eq!(cache_hits(ctx), (0, 2), "one adoption per workspace");
+    assert_eq!(ctx.search_cache.stats().entries, 4);
+}
+
+/// Call after `adopt_in_both_workspaces`, a rejection in `default` and the
+/// eviction of every entry. Stores both sources again: `other` rejected nothing
+/// and must adopt its source, so only the rejection can stop `default`.
+fn assert_only_default_refuses_the_new_source(ctx: &handlers::HandlerContext, similarity: f32) {
+    assert_eq!(ctx.search_cache.stats().entries, 0, "no copy is left");
+    let source = rejection_search(ctx, SOURCE_QUERY, "default");
+    let other_source = rejection_search(ctx, SOURCE_QUERY, "other");
+    assert_eq!(cache_hits(ctx), (0, 2), "{similarity}: searched again");
+    assert_eq!(ctx.search_cache.stats().entries, 2, "stored again");
+
+    let adopted = rejection_search(ctx, REJECTING_QUERY, "other");
+    assert_eq!(adopted, other_source, "{similarity}: control");
+    assert_eq!(cache_hits(ctx), (0, 3), "{similarity}: control");
+
+    let fresh = rejection_search(ctx, REJECTING_QUERY, "default");
+    assert_eq!(cache_hits(ctx), (0, 3), "{similarity}: adopted again");
+    assert_ne!(fresh, source, "{similarity}");
+
+    // The new source was there to adopt all along.
+    assert_eq!(rejection_search(ctx, SOURCE_QUERY, "default"), source);
+    assert_eq!(cache_hits(ctx), (1, 3), "{similarity}");
+}
+
+#[test]
+fn feedback_after_a_write_evicted_the_adopted_listing_still_rejects_it() {
+    for similarity in [0.97, 1.0] {
+        let ctx = rejection_ctx(similarity);
+        adopt_in_both_workspaces(&ctx);
+
+        for workspace in ["default", "other"] {
+            create_in(&ctx, "unrelated write", workspace);
+        }
+        assert_eq!(ctx.search_cache.stats().entries, 0, "evicted by the writes");
+        reject_in_default(&ctx, similarity);
+
+        assert_only_default_refuses_the_new_source(&ctx, similarity);
+    }
+}
+
+#[test]
+fn a_rejection_survives_the_cleanup_of_an_expired_memory_elsewhere() {
+    for similarity in [0.97, 1.0] {
+        let ctx = rejection_ctx(similarity);
+        create_in(&ctx, "expired note", "expired");
+        // `memory_set_expiration` refuses a TTL that is already over.
+        let expired = ctx.storage.with_transaction(|conn| {
+            Ok(conn.execute(
+                "UPDATE memories SET expires_at = '2000-01-01T00:00:00Z'
+                 WHERE workspace = 'expired'",
+                [],
+            )?)
+        });
+        assert_eq!(expired.expect("expire the note"), 1);
+        adopt_in_both_workspaces(&ctx);
+
+        reject_in_default(&ctx, similarity);
+        assert_eq!(ctx.search_cache.stats().entries, 3, "one copy rejected");
+        let cleanup = handlers::dispatch(&ctx, "memory_cleanup_expired", json!({}));
+        assert_eq!(cleanup["deleted"], 1, "{cleanup}");
+
+        assert_only_default_refuses_the_new_source(&ctx, similarity);
+    }
+}
+
+#[test]
+fn a_rejection_survives_embedding_publication_for_a_deleted_memory() {
+    for similarity in [0.97, 1.0] {
+        let ctx = rejection_ctx(similarity);
+        adopt_in_both_workspaces(&ctx);
+        reject_in_default(&ctx, similarity);
+
+        // The job finished after its memory disappeared. There is no workspace to read.
+        engram::search::hnsw_sync::publish_drained_embedding(
+            &ctx.storage,
+            None,
+            &ctx.search_cache,
+            ctx.embedder.model_name(),
+            i64::MAX,
+        );
+        assert_only_default_refuses_the_new_source(&ctx, similarity);
+    }
+}
+
+#[test]
+fn a_rejected_listing_does_not_return_on_the_next_search_however_similar() {
+    for similarity in [0.97, 1.0] {
+        let ctx = rejection_ctx(similarity);
+        let search = |query: &str, workspace: &str| rejection_search(&ctx, query, workspace);
+        let hits = || cache_hits(&ctx);
+
+        let source = search(SOURCE_QUERY, "default");
+        assert_eq!(search(REJECTING_QUERY, "default"), source, "adopted");
+        let other_source = search(SOURCE_QUERY, "other");
+        assert_eq!(search(REJECTING_QUERY, "other"), other_source, "adopted");
+        assert_eq!(hits(), (0, 2), "{similarity}");
+
+        reject_in_default(&ctx, similarity);
+
+        let fresh = search(REJECTING_QUERY, "default");
+        assert_eq!(hits(), (0, 2), "{similarity}: searched again");
+        assert_ne!(fresh, source, "{similarity}");
+
+        // The new listing is cached. Everything else is served as before.
+        assert_eq!(search(REJECTING_QUERY, "default"), fresh);
+        assert_eq!(hits(), (1, 2), "{similarity}");
+        assert_eq!(search(SOURCE_QUERY, "default"), source);
+        assert_eq!(search(REJECTING_QUERY, "other"), other_source);
+        assert_eq!(hits(), (3, 2), "{similarity}");
+    }
+}
+
+#[test]
+fn shallow_pages_without_rerank_match_the_full_window_and_keep_the_project_boost() {
+    let ctx = test_ctx();
+    for i in 0..30 {
+        create_sample_memory(&ctx, &format!("boostprobe {i}"), "plain");
+    }
+    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+    // The longest content has the lowest BM25 rank: only the boost lifts it.
+    let boosted = memory_crud::memory_create(
+        &ctx,
+        json!({
+            "content": format!("boostprobe{}", " filler".repeat(60)),
+            "tags": ["project-context"],
+            "metadata": {"project_path": cwd.to_string_lossy()},
+            "workspace": "default",
+        }),
+    );
+    let page = |strategy: &str, limit: usize, offset: usize| {
+        // HNSW is off here, so uncached semantic pages use the exact scan.
+        // TF-IDF similarity can be negative: keep every memory eligible.
+        let params = json!({
+            "query": "boostprobe", "strategy": strategy, "rerank": false,
+            "workspace": "default", "min_score": -1.0, "skip_cache": true,
+            "limit": limit, "offset": offset,
+        });
+        hit_ids(&search::memory_search(&ctx, params))
+    };
+
+    let boosted_id = boosted["id"].as_i64().expect("boosted id");
+    assert_eq!(page("keyword", 1, 0), [boosted_id]);
+    for strategy in ["keyword", "semantic"] {
+        let whole = page(strategy, 200, 0);
+        assert_eq!(whole.len(), 31, "{strategy}");
+        for offset in 0..whole.len() {
+            assert_eq!(
+                page(strategy, 1, offset),
+                whole[offset..=offset],
+                "{strategy}: offset {offset}"
+            );
+        }
+    }
+}
+
 struct CountingEmbedder {
     dimensions: usize,
     calls: std::sync::atomic::AtomicUsize,
@@ -517,9 +946,11 @@ fn search_cache_hit_wire_compatibility() {
     // Cover both response shapes and both fresh-search formatting branches.
     for global in [false, true] {
         ctx.principal = (!global).then(|| reader("tenant-a"));
+        // Hybrid, because keyword searches never embed the query and so have no
+        // semantic cache tier.
         let mut params = json!({
-            "query": "cachecompat", "global": global, "strategy": "keyword",
-            "rerank": global, "policy_rerank": true, "tags": ["roadmap"], "offset": 1, "limit": 2,
+            "query": "cachecompat", "global": global, "strategy": "hybrid",
+            "rerank": global, "policy_rerank": true, "tags": ["roadmap"], "offset": 0, "limit": 2,
         });
         if !global {
             params["workspace"] = json!("tenant-a");
@@ -536,7 +967,7 @@ fn search_cache_hit_wire_compatibility() {
                 if global { 4 } else { 3 }
             );
             assert!(row["memory"]["id"].is_i64() && row["score"].is_number());
-            assert_eq!(row["match_info"]["strategy"], "keyword_only");
+            assert_eq!(row["match_info"]["strategy"], "hybrid");
             assert_eq!(row["memory"]["tags"], json!(["roadmap"]));
             if global {
                 assert_eq!(row["workspace"], row["memory"]["workspace"]);
@@ -563,7 +994,7 @@ fn search_cache_hit_wire_compatibility() {
         let hits = ctx.search_cache.stats();
         assert_eq!(hits.exact_hits, before.exact_hits + 1);
         assert_eq!(hits.semantic_hits, before.semantic_hits + 1);
-        assert_eq!(hits.entries, before.entries + 1);
+        assert_eq!(hits.entries, before.entries + 2);
 
         let mut bypass = params.clone();
         bypass["skip_cache"] = json!(true);
@@ -592,8 +1023,14 @@ fn search_cache_hit_wire_compatibility() {
 
         let mut other_tag = params;
         other_tag["tags"] = json!(["private"]);
-        assert_eq!(search::memory_search(&ctx, other_tag), json!([]));
-        assert_eq!(embedder.calls(), calls + 7);
-        assert_eq!(ctx.search_cache.stats().hits, hits.hits);
+        let private = search::memory_search(&ctx, other_tag);
+        assert_eq!(private.as_array().unwrap().len(), 1);
+        assert_eq!(private[0]["memory"]["tags"], json!(["private"]));
+        assert_eq!(
+            private[0]["memory"]["content"],
+            "cachecompat personal notes for tomorrow"
+        );
+        assert_eq!(embedder.calls(), calls + 6);
+        assert_eq!(ctx.search_cache.stats().hits, hits.hits + 1);
     }
 }

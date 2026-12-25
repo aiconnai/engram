@@ -161,7 +161,7 @@ pub fn publish_drained_embedding(
     });
     match workspace {
         Ok(ws) => cache.invalidate_for_workspace(Some(&ws)),
-        Err(_) => cache.clear(),
+        Err(_) => cache.invalidate_all(),
     };
 }
 

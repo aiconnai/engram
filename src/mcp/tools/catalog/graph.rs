@@ -625,6 +625,7 @@ pub const TOOLS: &[ToolDef] = &[
             schema: r#"{
                 "type": "object",
                 "properties": {
+                    "limit": {"type": "integer", "minimum": 0, "description": "Maximum matching IDs to return, newest first. Omit for all matches."},
                     "query": {
                         "type": "string",
                         "description": "Substring to search for within scoped memories."

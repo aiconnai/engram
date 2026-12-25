@@ -145,3 +145,7 @@ try {
 ## License
 
 MIT
+
+## Search and scope limits
+
+The legacy `federationSearch` method calls local `scope_search`. It returns matching IDs, newest first. Pass `limit` to cap the result count on servers supporting this option. Omit it to retrieve all matches. The federation helpers do not connect to remote peers.

@@ -2,14 +2,21 @@
 //!
 //! Uses SQLite FTS5 with BM25 ranking for high-quality keyword search.
 
+use std::collections::HashMap;
+
+use super::with_read_snapshot;
 use chrono::Utc;
-use rusqlite::Connection;
+use rusqlite::{params_from_iter, Connection};
 
 use crate::error::Result;
 use crate::storage::filter::{parse_filter, SqlBuilder};
-use crate::storage::queries::{load_tags, memory_from_row};
+use crate::storage::queries::memory_from_row;
 use crate::text_util::{ceil_char_boundary, floor_char_boundary};
-use crate::types::{MatchInfo, Memory, MemoryScope, SearchStrategy};
+use crate::types::{MatchInfo, Memory, MemoryId, MemoryScope, SearchStrategy};
+
+/// Memories whose tags are loaded per SQL statement (well below SQLite's
+/// variable limit).
+const TAG_BATCH: usize = 500;
 
 /// BM25 search result with score
 #[derive(Debug)]
@@ -282,21 +289,11 @@ pub fn bm25_search_complete_with_options(
     sql.push_str(" ORDER BY bm25(memories_fts) LIMIT ?");
     params.push(Box::new(limit));
 
-    let mut stmt = conn.prepare(&sql)?;
-    let mut results = Vec::new();
-
     let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
+    let scored = with_read_snapshot(conn, || load_scored_memories(conn, &sql, &param_refs))?;
 
-    let rows = stmt.query_map(param_refs.as_slice(), |row| {
-        let memory = memory_from_row(row)?;
-        let score: f32 = row.get("score")?;
-        Ok((memory, score))
-    })?;
-
-    for row in rows {
-        let (mut memory, score) = row?;
-        memory.tags = load_tags(conn, memory.id)?;
-
+    let mut results = Vec::with_capacity(scored.len());
+    for (memory, score) in scored {
         // SQLite FTS5 bm25() returns negative scores where more negative = stronger match (e.g. -10.0 is stronger than -0.1).
         // Since all returned rows matched the FTS index, map matched results into [0.5, 1.0) monotonically,
         // ensuring even low-IDF / single-document matches pass minimum score filters while preserving ranking.
@@ -323,6 +320,46 @@ pub fn bm25_search_complete_with_options(
     }
 
     Ok(results)
+}
+
+/// Run the ranked query, then attach tags with one statement per [`TAG_BATCH`]
+/// rows. Keeps the row order; no rows means no tag statement.
+fn load_scored_memories(
+    conn: &Connection,
+    sql: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<(Memory, f32)>> {
+    let mut stmt = conn.prepare(sql)?;
+    let mut scored = stmt
+        .query_map(params, |row| {
+            let memory = memory_from_row(row)?;
+            let score: f32 = row.get("score")?;
+            Ok((memory, score))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    for batch in scored.chunks_mut(TAG_BATCH) {
+        // `load_tags` has no ORDER BY: it walks the (memory_id, tag_id) primary
+        // key, so its tags come out by tag ID. State that order explicitly here.
+        let placeholders = vec!["?"; batch.len()].join(", ");
+        let mut tag_stmt = conn.prepare(&format!(
+            "SELECT mt.memory_id, t.name FROM memory_tags mt
+             JOIN tags t ON t.id = mt.tag_id
+             WHERE mt.memory_id IN ({placeholders})
+             ORDER BY mt.memory_id, mt.tag_id"
+        ))?;
+        let ids = batch.iter().map(|(memory, _)| memory.id);
+        let mut tag_rows = tag_stmt.query(params_from_iter(ids))?;
+        let mut tags: HashMap<MemoryId, Vec<String>> = HashMap::with_capacity(batch.len());
+        while let Some(row) = tag_rows.next()? {
+            tags.entry(row.get(0)?).or_default().push(row.get(1)?);
+        }
+        for (memory, _) in batch {
+            memory.tags = tags.remove(&memory.id).unwrap_or_default();
+        }
+    }
+
+    Ok(scored)
 }
 
 /// Phrase search using FTS5 phrase queries
@@ -449,7 +486,7 @@ fn escape_fts5_term(term: &str) -> String {
 }
 
 /// Extract which query terms matched in the content
-fn extract_matched_terms(query: &str, content: &str) -> Vec<String> {
+pub(super) fn extract_matched_terms(query: &str, content: &str) -> Vec<String> {
     let content_lower = content.to_lowercase();
     query
         .split_whitespace()
@@ -464,23 +501,34 @@ fn extract_matched_terms(query: &str, content: &str) -> Vec<String> {
         .collect()
 }
 
-/// Lowercase `text` char by char, remembering for every byte of the lowercased
-/// copy the byte range of the ORIGINAL char it came from.
+/// Lowercase `text` char by char, the folding that [`original_span`] can undo.
+/// `str::to_lowercase` differs: it picks the final sigma from its context.
+fn lowercase_by_char(text: &str) -> String {
+    let mut lowered = String::with_capacity(text.len());
+    lowered.extend(text.chars().flat_map(char::to_lowercase));
+    lowered
+}
+
+/// Map the non-empty byte range `lowered_start..lowered_end` of
+/// `lowercase_by_char(text)` to the byte range of the ORIGINAL chars it came from.
 ///
 /// Case folding can change byte length (`ẞ` is 3 bytes, `ß` is 2; `İ` is 2 bytes,
 /// its lowercase `i̇` is 3), so an offset found in the lowercased copy is only
-/// meaningful in the original through this map.
-fn lowercase_with_origin(text: &str) -> (String, Vec<(usize, usize)>) {
-    let mut lowered = String::with_capacity(text.len());
-    let mut origin = Vec::with_capacity(text.len());
+/// meaningful in the original through this walk. It runs once per match and
+/// allocates nothing, unlike a map holding an entry for every byte.
+fn original_span(text: &str, lowered_start: usize, lowered_end: usize) -> (usize, usize) {
+    let mut span_start = None;
+    let mut lowered_pos = 0;
     for (start, ch) in text.char_indices() {
-        let end = start + ch.len_utf8();
-        for lower in ch.to_lowercase() {
-            lowered.push(lower);
-            origin.extend(std::iter::repeat_n((start, end), lower.len_utf8()));
+        lowered_pos += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if span_start.is_none() && lowered_pos > lowered_start {
+            span_start = Some(start);
+        }
+        if lowered_pos >= lowered_end {
+            return (span_start.unwrap_or(start), start + ch.len_utf8());
         }
     }
-    (lowered, origin)
+    (span_start.unwrap_or(text.len()), text.len())
 }
 
 /// Generate highlight snippets from content (since FTS5 snippet() doesn't work with external content)
@@ -488,7 +536,7 @@ fn lowercase_with_origin(text: &str) -> (String, Vec<(usize, usize)>) {
 /// Matching is case-insensitive, but every offset used to cut the snippet is a
 /// char boundary of the original `content` (never an offset into the lowercased
 /// copy).
-fn generate_highlights(query: &str, content: &str) -> Vec<String> {
+pub(super) fn generate_highlights(query: &str, content: &str) -> Vec<String> {
     let terms: Vec<&str> = query
         .split_whitespace()
         .map(|t| t.trim_matches(|c| c == '"' || c == '*' || c == '+' || c == '-'))
@@ -499,17 +547,16 @@ fn generate_highlights(query: &str, content: &str) -> Vec<String> {
         return vec![];
     }
 
-    let (content_lower, origin) = lowercase_with_origin(content);
+    let content_lower = lowercase_by_char(content);
 
     // Find the first matching term and extract context around it
     for term in &terms {
-        let (term_lower, _) = lowercase_with_origin(term);
+        let term_lower = lowercase_by_char(term);
         let Some(pos) = content_lower.find(&term_lower) else {
             continue;
         };
-        // Both ends are in-bounds: `term_lower` is non-empty and matched at `pos`.
-        let match_start = origin[pos].0;
-        let match_end = origin[pos + term_lower.len() - 1].1;
+        // The range is in-bounds: `term_lower` is non-empty and matched at `pos`.
+        let (match_start, match_end) = original_span(content, pos, pos + term_lower.len());
 
         let start = floor_char_boundary(content, match_start.saturating_sub(30));
         let end = ceil_char_boundary(content, match_end.saturating_add(30));
@@ -761,5 +808,321 @@ mod tests {
         assert!(weak_norm > zero_norm);
         assert_eq!(zero_norm, 0.5);
         assert!(strong_norm > 0.95);
+    }
+
+    #[test]
+    fn test_original_span_matches_a_per_byte_origin_map() {
+        let text = "aẞİ éΣς K𝔘z";
+        let mut lowered = String::new();
+        let mut origin = Vec::new();
+        for (start, ch) in text.char_indices() {
+            for lower in ch.to_lowercase() {
+                lowered.push(lower);
+                origin.extend(vec![(start, start + ch.len_utf8()); lower.len_utf8()]);
+            }
+        }
+
+        assert_eq!(lowercase_by_char(text), lowered);
+        for start in 0..lowered.len() {
+            for end in start + 1..=lowered.len() {
+                assert_eq!(
+                    original_span(text, start, end),
+                    (origin[start].0, origin[end - 1].1),
+                    "lowered range {start}..{end}"
+                );
+            }
+        }
+    }
+
+    // =========================================================================
+    // Batched Tag Loading Tests
+    // =========================================================================
+
+    mod tag_batches {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use rusqlite::params;
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+        use super::super::*;
+        use crate::storage::queries::load_tags;
+        use crate::storage::Storage;
+        use crate::types::{StorageConfig, StorageMode};
+
+        const TIMESTAMP: &str = "2026-01-01T00:00:00+00:00";
+
+        /// Insert a tagged memory without the cost of `create_memory`.
+        fn insert_tagged(conn: &Connection, content: &str, tags: &[&str]) -> MemoryId {
+            conn.prepare_cached(
+                "INSERT INTO memories (content, workspace, created_at, updated_at)
+                 VALUES (?1, 'default', ?2, ?2)",
+            )
+            .unwrap()
+            .execute(params![content, TIMESTAMP])
+            .unwrap();
+            let id = conn.last_insert_rowid();
+            for tag in tags {
+                conn.prepare_cached("INSERT OR IGNORE INTO tags (name) VALUES (?1)")
+                    .unwrap()
+                    .execute([tag])
+                    .unwrap();
+                conn.prepare_cached(
+                    "INSERT INTO memory_tags (memory_id, tag_id)
+                     SELECT ?1, id FROM tags WHERE name = ?2",
+                )
+                .unwrap()
+                .execute(params![id, tag])
+                .unwrap();
+            }
+            id
+        }
+
+        /// Run `search` and return the SQL statements the connection started.
+        fn traced<T>(storage: &Storage, search: impl FnOnce(&Connection) -> T) -> (T, Vec<String>) {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&log);
+            let mut conn = storage.connection();
+            conn.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = event {
+                        sink.lock().unwrap().push(sql.to_string());
+                    }
+                }),
+            )
+            .unwrap();
+            let output = search(&conn);
+            conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+                .unwrap();
+            let statements = log.lock().unwrap().clone();
+            (output, statements)
+        }
+
+        fn count_containing(statements: &[String], needle: &str) -> usize {
+            statements.iter().filter(|sql| sql.contains(needle)).count()
+        }
+
+        fn ids_of(hits: &[Bm25Result]) -> Vec<MemoryId> {
+            hits.iter().map(|hit| hit.memory.id).collect()
+        }
+
+        fn assert_tags_match_load_tags(conn: &Connection, hits: &[Bm25Result]) {
+            for hit in hits {
+                assert_eq!(hit.memory.tags, load_tags(conn, hit.memory.id).unwrap());
+            }
+        }
+
+        #[test]
+        fn tag_statements_grow_per_batch_not_per_row() {
+            let storage = Storage::open_in_memory().unwrap();
+            storage
+                .with_transaction(|conn| {
+                    for i in 0..=TAG_BATCH {
+                        // Neighbouring rows differ, so a misassigned tag shows up.
+                        let own = format!("own-{}", i % 7);
+                        insert_tagged(conn, "needle in a haystack", &["bulk", &own]);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+
+            for (limit, batches) in [(20, 1), (TAG_BATCH, 1), (TAG_BATCH + 1, 2)] {
+                let (hits, statements) = traced(&storage, |conn| {
+                    bm25_search(conn, "needle", limit as i64, false).unwrap()
+                });
+                assert_eq!(hits.len(), limit);
+                assert_eq!(
+                    count_containing(&statements, "memory_tags"),
+                    batches,
+                    "limit {limit}"
+                );
+                assert!(hits.iter().all(|hit| hit.memory.tags.len() == 2));
+                assert_tags_match_load_tags(&storage.connection(), &hits);
+            }
+        }
+
+        #[test]
+        fn rank_order_tags_and_explanations_are_preserved() {
+            let storage = Storage::open_in_memory().unwrap();
+            // Tag IDs follow first use, not the per-memory insertion order.
+            let tag_sets: [&[&str]; 3] = [&["zeta", "alpha"], &["mid", "alpha", "zeta"], &[]];
+            let ids: Vec<MemoryId> = storage
+                .with_transaction(|conn| {
+                    Ok((0..12)
+                        .map(|i| {
+                            // Later rows are shorter, so BM25 ranks them first.
+                            let content = format!("needle{}", " filler".repeat(24 - 2 * i));
+                            insert_tagged(conn, &content, tag_sets[i % tag_sets.len()])
+                        })
+                        .collect())
+                })
+                .unwrap();
+            let conn = storage.connection();
+
+            let hits = bm25_search(&conn, "needle", 50, true).unwrap();
+            let best_first: Vec<MemoryId> = ids.iter().rev().copied().collect();
+            assert_eq!(ids_of(&hits), best_first);
+            assert!(hits.windows(2).all(|pair| pair[0].score >= pair[1].score));
+            assert_tags_match_load_tags(&conn, &hits);
+            for hit in &hits {
+                let slot = ids.iter().position(|&id| id == hit.memory.id).unwrap();
+                let expected: &[&str] = match slot % tag_sets.len() {
+                    0 => &["zeta", "alpha"],
+                    1 => &["zeta", "alpha", "mid"],
+                    _ => &[],
+                };
+                assert_eq!(hit.memory.tags, expected);
+                assert_eq!(hit.matched_terms, ["needle"]);
+                assert_eq!(
+                    hit.highlights,
+                    generate_highlights("needle", &hit.memory.content)
+                );
+            }
+
+            // The tag filter picks the rows; each one still carries all its tags.
+            let wanted = ["mid".to_string()];
+            let filtered = bm25_search_complete_with_options(
+                &conn,
+                "needle",
+                50,
+                false,
+                None,
+                None,
+                false,
+                false,
+                Some("default"),
+                None,
+                None,
+                None,
+                Some(&wanted),
+                None,
+            )
+            .unwrap();
+            assert_eq!(ids_of(&filtered), [ids[10], ids[7], ids[4], ids[1]]);
+            assert!(filtered
+                .iter()
+                .all(|hit| hit.memory.tags == ["zeta", "alpha", "mid"]));
+            assert!(filtered
+                .iter()
+                .all(|hit| hit.matched_terms.is_empty() && hit.highlights.is_empty()));
+        }
+
+        #[test]
+        fn untagged_rows_stay_empty_and_empty_results_skip_the_tag_query() {
+            let storage = Storage::open_in_memory().unwrap();
+            storage
+                .with_transaction(|conn| Ok(insert_tagged(conn, "needle", &[])))
+                .unwrap();
+            let search = |query: &str, limit: i64| {
+                traced(&storage, |conn| {
+                    bm25_search(conn, query, limit, false).unwrap()
+                })
+            };
+
+            let (hits, _) = search("needle", 10);
+            assert_eq!(hits.len(), 1);
+            assert!(hits[0].memory.tags.is_empty());
+
+            for (query, limit) in [("absent", 10), ("needle", 0)] {
+                let (hits, statements) = search(query, limit);
+                assert!(hits.is_empty());
+                assert_eq!(count_containing(&statements, "memory_tags"), 0);
+            }
+        }
+
+        #[test]
+        fn tags_come_from_the_snapshot_that_ranked_the_rows() {
+            let dir = tempfile::tempdir().unwrap();
+            let config = StorageConfig {
+                db_path: dir.path().join("bm25.db").to_string_lossy().to_string(),
+                storage_mode: StorageMode::Local,
+                cloud_uri: None,
+                encrypt_cloud: false,
+                confidence_half_life_days: 30.0,
+                auto_sync: false,
+                sync_debounce_ms: 5000,
+            };
+            let reader = Storage::open(config.clone()).unwrap();
+            let writer = Storage::open(config).unwrap();
+            let id = reader
+                .with_transaction(|conn| Ok(insert_tagged(conn, "needle", &["before"])))
+                .unwrap();
+
+            // Commit from a second connection right before the tags are read.
+            let committed = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&committed);
+            let mut conn = reader.connection();
+            conn.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |event: TraceEvent<'_>| {
+                    let TraceEvent::Stmt(_, sql) = event else {
+                        return;
+                    };
+                    if !sql.contains("memory_tags") || flag.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let result = writer.with_transaction(|conn| {
+                        conn.execute("DELETE FROM memory_tags WHERE memory_id = ?1", [id])?;
+                        Ok(())
+                    });
+                    flag.store(result.is_ok(), Ordering::SeqCst);
+                }),
+            )
+            .unwrap();
+            let during = bm25_search(&conn, "needle", 5, false).unwrap();
+            conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+                .unwrap();
+
+            assert!(
+                committed.load(Ordering::SeqCst),
+                "the other connection must commit between the rows and the tags"
+            );
+            assert_eq!(during[0].memory.tags, ["before"]);
+            assert!(conn.is_autocommit(), "the read snapshot must be closed");
+
+            let after = bm25_search(&conn, "needle", 5, false).unwrap();
+            assert!(after[0].memory.tags.is_empty());
+        }
+
+        #[test]
+        fn read_snapshot_is_deferred_and_reuses_an_open_transaction() {
+            let storage = Storage::open_in_memory().unwrap();
+            storage
+                .with_transaction(|conn| Ok(insert_tagged(conn, "needle", &["kept"])))
+                .unwrap();
+            let search = |conn: &Connection| bm25_search(conn, "needle", 5, false).unwrap();
+
+            let (hits, statements) = traced(&storage, search);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(count_containing(&statements, "BEGIN DEFERRED"), 1);
+            assert_eq!(count_containing(&statements, "BEGIN IMMEDIATE"), 0);
+            assert!(storage.connection().is_autocommit());
+
+            storage.connection().execute_batch("BEGIN").unwrap();
+            let (hits, statements) = traced(&storage, search);
+            assert_eq!(hits[0].memory.tags, ["kept"]);
+            assert_eq!(count_containing(&statements, "BEGIN"), 0);
+            assert_eq!(count_containing(&statements, "COMMIT"), 0);
+            assert!(
+                !storage.connection().is_autocommit(),
+                "the caller's transaction must stay open"
+            );
+            storage.connection().execute_batch("ROLLBACK").unwrap();
+        }
+
+        #[test]
+        fn tag_errors_propagate_and_close_the_snapshot() {
+            let storage = Storage::open_in_memory().unwrap();
+            storage
+                .with_transaction(|conn| Ok(insert_tagged(conn, "needle", &["broken"])))
+                .unwrap();
+            let conn = storage.connection();
+            // A BLOB name cannot be read as a string.
+            conn.execute("UPDATE tags SET name = x'00'", []).unwrap();
+
+            assert!(bm25_search(&conn, "needle", 5, false).is_err());
+            assert!(conn.is_autocommit(), "a failed search must not leak BEGIN");
+        }
     }
 }

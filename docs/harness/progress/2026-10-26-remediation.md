@@ -1011,3 +1011,21 @@ Following PR `#290` merge into `main` (`2cda17b1111c57faab708729c8370d265c875182
 Following PR `#291` merge into `main` (`e97b6551ebd58fccad023f622c707546bac9a462`) and green `v0.24.1` dry-runs (`Release` `50526643444`, `SDK Release` `50526645972`), owner selected preparing a pre-tag release-hygiene PR (`chore/prepare-v0241-notes-and-matrix`) over `e97b6551` and stopping before merge:
 - **Changes (`62fd519`):** moved all `6` entries (`#291` Wave 3A+3C, `#290` Deduplication/Global checkpoints/Delta sync/Decay/Maintenance) from `## [Unreleased]` into `## [0.24.1] - 2026-12-19` in `CHANGELOG.md` (with `Version History` entry), refreshed `observed_utc` in `docs/releases/channel-matrix.toml` (`2026-11-19T05:50:13Z` → `2026-12-19T19:42:27Z`) after read-only channel re-observation, updated `docs/releases/v0.24.1-readiness.md` (recording `#290`/`#291` and dry-runs), and appended pre-tag scope to `docs/harness/SPEC.md`. Zero Rust, manifest (`engram-types` remains `0.24.0`), lockfile, SDK, workflow, or harness-script changes.
 - **Verification & review:** `extract-release-notes.sh v0.24.1` (`_Release date: 2026-12-19_`, includes `#290`/`#291`), `bump-version.py --check` (`OK`), `test_bump_version.py` (`34/34 OK`), `test_sdk_release_workflow.py` (`15/15 OK`), `check-public-claims.py` (`PASS`), `check-advertised-contracts.py` (`PASS`, `19908` lines), `check-security-exceptions.py` (`PASS (1 governed records)`), and independent read-only post-review [`2026-12-19-remediation-2026-10-26-v3-post.md`](../reviews/2026-12-19-remediation-2026-10-26-v3-post.md) (`REVIEW_VERDICT: PASS` over `e97b6551..62fd5192`, opinion only). Merge, tag signing/push (`v0.24.1`), GitHub Release, external registry publication, and human `H1` receipts remain separate/pending.
+
+## search-sdk-fixes
+
+Em 2026-12-21, sobre `e7c2a50f`, o owner solicitou revisão independente Sonnet 5.6 medium e CI antes de commit, push e PR. O [canvas](../canvas/2026-12-21-search-sdk-fixes.md) cobre ranking, paginação, cache, varredura vetorial, contratos dos SDKs e simulação de garden. O primeiro parecer estático aprovou a árvore `551392df` com observações. A revisão motivou registro no changelog, compatibilidade de limite nulo e eliminação de leituras de conteúdo e tags descartadas durante a ampliação de candidatos HNSW. Revalidar a árvore final antes de publicar. Sem merge ou release.
+
+Em 2026-12-22 o responsável pediu correções no PR #294 após a revisão comercial, com benchmarks e CI completa antes de commit e push na mesma branch. A revisão abrange também as advertências do SDK Python e os limites inválidos de scope_search. Sem merge ou release.
+
+O parecer sobre b87f0ffe apontou sete itens. O responsável solicitou a correção de todos no PR #294 e nova execução dos benchmarks e da CI completa. O canvas registra o motivo da exceção local do DuckDB e os cenários de regressão.
+
+O parecer sobre 3f4f3b58 motivou a correção da readopção após feedback negativo (D) e de nomes pontuados (E). Para F, o responsável solicitou uma comparação quantitativa de qualidade e nova execução dos benchmarks e da CI completa antes de commit e push no PR #294. Sem merge ou release.
+
+Na revisão de be0805ad, uma escrita antes do feedback (D1) e a limpeza automática após o feedback (D2) permitiram reutilizar resultados rejeitados. O responsável solicitou corrigir ambos, ampliar os testes de nomes compostos em E e manter F. Commit e push no PR #294 dependem dos benchmarks e da CI completa.
+
+A revisão de 2a8a1513 pediu cobertura do ciclo periódico do servidor (G1), retenção por validade restante nos dois históricos (G2) e uma invalidação garantida no teste concorrente (G3). Validar benchmarks e CI completa antes de commit e push no PR #294.
+
+A revisão de a16943ec motivou os testes do agendamento e das falhas de limpeza (H1), o desempate por ordem de registro (H2), a disputa pela mesma chave após invalidação (H3) e o limite de tentativas (H4). O responsável pediu benchmarks e CI completa antes do commit e push no PR #294.
+
+A revisão de H1–H4 demonstrou dois falsos positivos. O teste de concorrência podia esgotar as tentativas antes da invalidação e o teste de encerramento aceitava uma thread em pânico. O responsável pediu corrigir ambos e parametrizar o SQL de preparação. Validar H1–H4 e I1–I3 juntos antes de commit e push no PR #294.

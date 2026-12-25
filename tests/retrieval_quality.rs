@@ -35,6 +35,7 @@ const CORPUS_JSON: &str = include_str!("fixtures/retrieval_quality/corpus.json")
 const CANDIDATE_CORPUS_JSON: &str =
     include_str!("fixtures/retrieval_quality/candidate_corpus.json");
 const BASELINE_JSON: &str = include_str!("fixtures/retrieval_quality/baseline.json");
+const CANDIDATE_FLOORS_JSON: &str = include_str!("../docs/quality/candidate-floors.json");
 
 #[derive(Clone, Deserialize)]
 struct Corpus {
@@ -208,9 +209,18 @@ struct EvalReport {
     misses: Vec<String>,
 }
 
+/// Evaluation of raw retrieval (`rerank: false`), which the committed baseline
+/// and floors were measured with.
 fn evaluate_report(corpus: &Corpus, mode: Mode) -> EvalReport {
-    let ctx = context();
-    let mut ids = HashMap::new();
+    evaluate_report_with_rerank(corpus, mode, false)
+}
+
+/// Store and index the fixture memories. Returns the fixture key of each ID.
+fn load_corpus(ctx: &HandlerContext, corpus: &Corpus, mode: Mode) -> BTreeMap<i64, String> {
+    let mut ids = BTreeMap::new();
+    // The TF-IDF embedder sums in `HashMap` order, so embedding the same text
+    // twice may differ in the last bit and break the tie between duplicates.
+    let mut embeddings: HashMap<&str, Vec<f32>> = HashMap::new();
 
     for memory in &corpus.memories {
         let memory_type = memory
@@ -239,26 +249,85 @@ fn evaluate_report(corpus: &Corpus, mode: Mode) -> EvalReport {
             })
             .expect("fixture memory must be valid");
         if mode == Mode::HybridTfidf {
-            let embedding = ctx
-                .embedder
-                .embed(&memory.content)
-                .expect("deterministic embedding");
+            let content = memory.content.as_str();
+            let vector = embeddings.entry(content).or_insert_with(|| {
+                ctx.embedder
+                    .embed(content)
+                    .expect("deterministic embedding")
+            });
             let model = ctx.embedder.model_name().to_owned();
             ctx.storage
                 .with_transaction(|conn| {
-                    persist_computed_embedding(
-                        conn,
-                        created.id,
-                        &memory.content,
-                        &embedding,
-                        &model,
-                    )
+                    persist_computed_embedding(conn, created.id, content, vector, &model)
                 })
                 .expect("fixture embedding must persist");
         }
         ids.insert(created.id, memory.key.clone());
         ctx.fuzzy_engine.lock().add_to_vocabulary(&memory.content);
     }
+    ids
+}
+
+/// The query text to search for: typo-corrected when the fixture asks for it.
+fn effective_query(ctx: &HandlerContext, query: &FixtureQuery) -> String {
+    if !query.fuzzy {
+        return query.query.clone();
+    }
+    ctx.fuzzy_engine
+        .lock()
+        .correct_query(&query.query)
+        .corrected_query
+        .unwrap_or_else(|| query.query.clone())
+}
+
+/// Fraction of the relevant memories that are among the first `k` results.
+fn recall_at(query: &FixtureQuery, ranked: &[&str], k: usize) -> f64 {
+    let found = ranked
+        .iter()
+        .take(k)
+        .filter(|key| query.relevance.contains_key(**key))
+        .count();
+    found as f64 / query.relevance.len() as f64
+}
+
+/// Reciprocal rank of the first relevant memory in `ranked`, 0.0 if none.
+fn reciprocal_rank_of(query: &FixtureQuery, ranked: &[&str]) -> f64 {
+    ranked
+        .iter()
+        .position(|key| query.relevance.contains_key(*key))
+        .map_or(0.0, |rank| 1.0 / (rank + 1) as f64)
+}
+
+/// nDCG with gain `2^grade - 1` over the first `k` results.
+fn ndcg_at(query: &FixtureQuery, ranked: &[&str], k: usize) -> f64 {
+    let gain =
+        |rank: usize, grade: u8| (2_f64.powf(f64::from(grade)) - 1.0) / ((rank + 2) as f64).log2();
+    let dcg: f64 = ranked
+        .iter()
+        .take(k)
+        .enumerate()
+        .map(|(rank, key)| gain(rank, *query.relevance.get(*key).unwrap_or(&0)))
+        .sum();
+    let mut grades: Vec<u8> = query.relevance.values().copied().collect();
+    grades.sort_unstable_by(|a, b| b.cmp(a));
+    let ideal: f64 = grades
+        .iter()
+        .take(k)
+        .enumerate()
+        .map(|(rank, grade)| gain(rank, *grade))
+        .sum();
+    // `+ 0.0` normalizes the negative zero produced by an empty float sum.
+    if ideal == 0.0 {
+        0.0
+    } else {
+        dcg / ideal + 0.0
+    }
+}
+
+/// `rerank: true` measures what clients get by default (heuristic strategy).
+fn evaluate_report_with_rerank(corpus: &Corpus, mode: Mode, rerank: bool) -> EvalReport {
+    let ctx = context();
+    let ids = load_corpus(&ctx, corpus, mode);
 
     let key_workspace: HashMap<&str, &str> = corpus
         .memories
@@ -274,20 +343,11 @@ fn evaluate_report(corpus: &Corpus, mode: Mode) -> EvalReport {
     let mut ndcg_sum = 0.0;
 
     for query in &corpus.queries {
-        let effective_query = if query.fuzzy {
-            ctx.fuzzy_engine
-                .lock()
-                .correct_query(&query.query)
-                .corrected_query
-                .unwrap_or_else(|| query.query.clone())
-        } else {
-            query.query.clone()
-        };
         let mut params = json!({
-            "query": effective_query,
+            "query": effective_query(&ctx, query),
             "workspace": query.workspace,
             "limit": 10,
-            "rerank": false,
+            "rerank": rerank,
             "skip_cache": true
         });
         if let Some(tier) = &query.tier {
@@ -352,34 +412,12 @@ fn evaluate_report(corpus: &Corpus, mode: Mode) -> EvalReport {
                 relevant.len()
             ));
         }
-        let recall = found as f64 / relevant.len() as f64;
+        let keys: Vec<&str> = ranked.iter().map(|(key, _)| key.as_str()).collect();
+        let recall = recall_at(query, &keys, 10);
         recall_sum += recall;
-
-        let reciprocal_rank = ranked
-            .iter()
-            .position(|(key, _)| relevant.contains(key.as_str()))
-            .map_or(0.0, |rank| 1.0 / (rank + 1) as f64);
+        let reciprocal_rank = reciprocal_rank_of(query, &keys);
         reciprocal_rank_sum += reciprocal_rank;
-
-        let dcg: f64 = ranked
-            .iter()
-            .take(10)
-            .enumerate()
-            .map(|(rank, (key, _))| {
-                let grade = f64::from(*query.relevance.get(key).unwrap_or(&0));
-                (2_f64.powf(grade) - 1.0) / ((rank + 2) as f64).log2()
-            })
-            .sum();
-        let mut grades: Vec<u8> = query.relevance.values().copied().collect();
-        grades.sort_unstable_by(|a, b| b.cmp(a));
-        let ideal: f64 = grades
-            .iter()
-            .take(10)
-            .enumerate()
-            .map(|(rank, grade)| (2_f64.powf(f64::from(*grade)) - 1.0) / ((rank + 2) as f64).log2())
-            .sum();
-        // `+ 0.0` normalizes the negative zero produced by an empty float sum.
-        let ndcg = if ideal == 0.0 { 0.0 } else { dcg / ideal } + 0.0;
+        let ndcg = ndcg_at(query, &keys, 10);
         ndcg_sum += ndcg;
 
         let discouraged_hits = ranked
@@ -734,9 +772,518 @@ fn candidate_evaluator_reports_missing_relevant_memory_as_miss_not_violation() {
 fn candidate_evaluation_is_deterministic() {
     let corpus = candidate_corpus();
     for mode in Mode::ALL {
-        let first = evaluate_report(&corpus, mode);
-        let second = evaluate_report(&corpus, mode);
-        assert_eq!(first.metrics, second.metrics, "{} drifted", mode.name());
+        for rerank in [false, true] {
+            let first = evaluate_report_with_rerank(&corpus, mode, rerank);
+            let second = evaluate_report_with_rerank(&corpus, mode, rerank);
+            assert_eq!(
+                first.metrics,
+                second.metrics,
+                "{} drifted (rerank={rerank})",
+                mode.name()
+            );
+        }
+    }
+}
+
+/// Accepted floors for `corpus` and `mode` from `docs/quality/candidate-floors.json`.
+fn accepted_floors(corpus: &Corpus, mode: Mode) -> Metrics {
+    let document: Value = serde_json::from_str(CANDIDATE_FLOORS_JSON).expect("valid floors");
+    let entry = document["corpora"]
+        .as_array()
+        .expect("floors corpora")
+        .iter()
+        .find(|entry| entry["name"] == corpus.name && entry["version"] == corpus.version)
+        .expect("floors entry for the corpus");
+    let floor = |metric: &str| {
+        entry["floors"][mode.name()][metric]
+            .as_f64()
+            .unwrap_or_else(|| panic!("{}: missing floor {metric}", mode.name()))
+    };
+    Metrics {
+        recall_at_10: floor("recall@10"),
+        mrr: floor("mrr"),
+        ndcg_at_10: floor("ndcg@10"),
+    }
+}
+
+/// The default mode (`rerank: true`) must not rank worse than raw retrieval.
+///
+/// The floors are the ones accepted for `rerank: false`, reused as a lower
+/// bound: they are not measurements of the reranked mode. Calibrate dedicated
+/// floors from the metrics this test prints (`--nocapture`).
+#[test]
+fn default_rerank_does_not_regress_retrieval_quality() {
+    const TOLERANCE: f64 = 1e-9;
+
+    let mut failures = Vec::new();
+    for corpus_json in [CORPUS_JSON, CANDIDATE_CORPUS_JSON] {
+        let corpus: Corpus = serde_json::from_str(corpus_json).expect("valid corpus fixture");
+        for mode in Mode::ALL {
+            let raw = evaluate_report(&corpus, mode).metrics;
+            let report = evaluate_report_with_rerank(&corpus, mode, true);
+            let reranked = report.metrics;
+            let floors = accepted_floors(&corpus, mode);
+            let label = format!("{} [{}]", corpus.name, mode.name());
+            println!("{label}: rerank=false {raw:?}; rerank=true {reranked:?}");
+
+            failures.extend(report.violations.iter().map(|v| format!("{label}: {v}")));
+            for (source, bound) in [("rerank=false", raw), ("floor", floors)] {
+                for (metric, observed, minimum) in [
+                    ("mrr", reranked.mrr, bound.mrr),
+                    ("ndcg@10", reranked.ndcg_at_10, bound.ndcg_at_10),
+                ] {
+                    if observed + TOLERANCE < minimum {
+                        failures.push(format!(
+                            "{label}: {metric} {observed} is below {source} {minimum}"
+                        ));
+                    }
+                }
+            }
+            if reranked.recall_at_10 + TOLERANCE < floors.recall_at_10 {
+                failures.push(format!(
+                    "{label}: recall@10 {} is below floor {}",
+                    reranked.recall_at_10, floors.recall_at_10
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A client threshold calibrated on reranked scores must also fit searches with
+/// one or two hits, which keep the retrieval order.
+#[test]
+fn small_result_sets_share_the_reranked_score_scale() {
+    let ctx = context();
+    for hits in 1..=3 {
+        for index in 0..hits {
+            ctx.storage
+                .with_transaction(|conn| {
+                    create_memory(
+                        conn,
+                        &CreateMemoryInput {
+                            content: format!("scaleprobe entry{}", " filler".repeat(index)),
+                            workspace: Some(format!("scale-{hits}")),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .expect("probe memory must be valid");
+        }
+    }
+    let search = |hits: usize, extra: Value| {
+        let mut params = json!({
+            "query": "scaleprobe",
+            "workspace": format!("scale-{hits}"),
+            "limit": 10,
+            "explain": true,
+            "skip_cache": true
+        });
+        for (key, value) in extra.as_object().expect("argument object") {
+            params[key] = value.clone();
+        }
+        let response = handlers::dispatch(&ctx, "memory_search", params);
+        let results = result_array(&response)
+            .unwrap_or_else(|| panic!("search returned {response}"))
+            .to_vec();
+        assert_eq!(results.len(), hits, "{response}");
+        results
+    };
+    let ids = |results: &[Value]| -> Vec<i64> {
+        results
+            .iter()
+            .map(|result| result["memory"]["id"].as_i64().expect("memory id"))
+            .collect()
+    };
+
+    // Bounds of the first score: 0.6 is the weight of the normalized original
+    // score; three first places in the multi-signal fusion add up to 2/61.
+    for (strategy, lowest, highest) in [("heuristic", 0.6, 1.0), ("multi_signal", 0.032, 0.0328)] {
+        for hits in 1..=3 {
+            let label = format!("{strategy} with {hits} hits");
+            let results = search(hits, json!({ "rerank_strategy": strategy }));
+            let scores: Vec<f64> = results
+                .iter()
+                .map(|result| result["score"].as_f64().expect("score"))
+                .collect();
+
+            assert!(
+                (lowest..=highest).contains(&scores[0]),
+                "{label}: {scores:?}"
+            );
+            assert!(
+                scores.windows(2).all(|pair| pair[0] >= pair[1]),
+                "{label}: {scores:?}"
+            );
+            for result in &results {
+                assert_eq!(
+                    result["rerank_info"]["final_score"], result["score"],
+                    "{label}"
+                );
+            }
+            if hits < 3 {
+                let raw = search(hits, json!({ "rerank": false }));
+                assert_eq!(ids(&results), ids(&raw), "{label}: order");
+            }
+        }
+    }
+}
+
+/// Near-equal keyword hits must not be driven apart by reranking, and a third
+/// hit must not change the scores of the first two.
+#[test]
+fn close_keyword_hits_keep_close_scores_after_reranking() {
+    let ctx = context();
+    let create = |workspace: &str, content: String| {
+        ctx.storage
+            .with_transaction(|conn| {
+                create_memory(
+                    conn,
+                    &CreateMemoryInput {
+                        content,
+                        workspace: Some(workspace.to_owned()),
+                        ..Default::default()
+                    },
+                )
+            })
+            .expect("probe memory must be valid");
+    };
+    // BM25 separates hits only if the term is rare in the whole index
+    for index in 0..20 {
+        create("noise", format!("background note number {index}"));
+    }
+    for (workspace, fillers) in [("pair", &[0, 1][..]), ("trio", &[0, 1, 20][..])] {
+        for &count in fillers {
+            let content = format!("closeprobe entry{}", " filler".repeat(count));
+            create(workspace, content);
+        }
+    }
+    let search = |workspace: &str| -> Vec<(f64, f64)> {
+        let params = json!({
+            "query": "closeprobe",
+            "workspace": workspace,
+            "strategy": "keyword",
+            "explain": true,
+            "skip_cache": true
+        });
+        let response = handlers::dispatch(&ctx, "memory_search", params);
+        result_array(&response)
+            .unwrap_or_else(|| panic!("search returned {response}"))
+            .iter()
+            .map(|result| {
+                let raw = &result["rerank_info"]["original_score"];
+                let score = &result["score"];
+                (raw.as_f64().expect("raw"), score.as_f64().expect("score"))
+            })
+            .collect()
+    };
+
+    let (pair, trio) = (search("pair"), search("trio"));
+    assert_eq!((pair.len(), trio.len()), (2, 3), "{pair:?} {trio:?}");
+    let [(best_raw, best), (close_raw, close)] = [pair[0], pair[1]];
+    assert!(best_raw > close_raw, "distinct search scores: {pair:?}");
+    assert!(close_raw > 0.95 * best_raw, "close search scores: {pair:?}");
+    assert!(best >= close && close > 0.95 * best, "{pair:?}");
+    for (alone, with_third) in pair.iter().zip(&trio) {
+        assert!((alone.1 - with_third.1).abs() < 1e-6, "{pair:?} {trio:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ranking comparison between two source revisions (finding F).
+// ---------------------------------------------------------------------------
+
+/// One `DEF_METRICS` line. Every list keeps rank or corpus order.
+#[derive(Serialize)]
+struct DefLine<'a> {
+    schema: &'static str,
+    corpus: &'a str,
+    version: &'a str,
+    corpus_sha256: String,
+    mode: &'static str,
+    memories: usize,
+    queries: usize,
+    /// Queries with enough results (3) for the reranker to reorder them.
+    reorderable: usize,
+    /// Queries with an entity boost in the returned results.
+    entity_boosted: usize,
+    /// Queries that return another workspace's memory once the filter is off.
+    foreign_competitors: usize,
+    metrics: BTreeMap<&'static str, f64>,
+    results: Vec<DefQuery<'a>>,
+}
+
+#[derive(Serialize)]
+struct DefQuery<'a> {
+    query: &'a str,
+    /// Strategy that ran; `None` if nothing was found.
+    strategy: Option<String>,
+    /// Fixture keys in final order, at most 10.
+    ids: Vec<&'a str>,
+    /// Same search with `rerank: false`. If this differs between revisions,
+    /// retrieval changed too and `ids` cannot be attributed to the reranker.
+    raw_ids: Vec<&'a str>,
+    /// Members of `ids` with an entity boost. If this differs, entity matching
+    /// changed too.
+    entity_ids: Vec<&'a str>,
+    metrics: BTreeMap<&'static str, f64>,
+}
+
+/// Fail on label or isolation setups that would make the metrics meaningless.
+fn assert_corpus_is_evaluable(corpus: &Corpus) {
+    assert!(!corpus.memories.is_empty() && !corpus.queries.is_empty());
+    let workspaces: HashMap<&str, &str> = corpus
+        .memories
+        .iter()
+        .map(|memory| (memory.key.as_str(), memory.workspace.as_str()))
+        .collect();
+    assert_eq!(workspaces.len(), corpus.memories.len(), "duplicate keys");
+    for query in &corpus.queries {
+        let workspace = query.workspace.as_str();
+        assert!(!query.relevance.is_empty(), "{}: no labels", query.key);
+        for key in query.relevance.keys() {
+            assert_eq!(
+                workspaces.get(key.as_str()),
+                Some(&workspace),
+                "{}: labeled memory {key} is not in the queried workspace",
+                query.key
+            );
+        }
+        assert!(
+            workspaces.values().any(|other| *other != workspace),
+            "{}: no other workspace to isolate from",
+            query.key
+        );
+    }
+}
+
+/// `memory_search` hits. `workspace: None` searches every workspace.
+fn def_search(
+    ctx: &HandlerContext,
+    query: &FixtureQuery,
+    mode: Mode,
+    workspace: Option<&str>,
+    rerank: bool,
+) -> Vec<Value> {
+    let mut params = json!({
+        "query": effective_query(ctx, query),
+        "limit": 10,
+        "rerank": rerank,
+        "explain": true,
+        "skip_cache": true
+    });
+    if mode == Mode::Lexical {
+        // The automatic choice would fuse BM25 with an empty vector list, or
+        // run an empty vector search for long queries.
+        params["strategy"] = json!("keyword");
+    }
+    if let Some(workspace) = workspace {
+        params["workspace"] = json!(workspace);
+    }
+    if let Some(tier) = &query.tier {
+        params["tier"] = json!(tier);
+    }
+    if query.include_transcripts {
+        params["include_transcripts"] = json!(true);
+    }
+    let response = handlers::dispatch(ctx, "memory_search", params);
+    if rerank {
+        assert_eq!(response["reranked"], json!(true), "{response}");
+        assert_eq!(response["strategy"], json!("Heuristic"), "{response}");
+    }
+    result_array(&response)
+        .unwrap_or_else(|| panic!("{}: search returned {response}", query.key))
+        .to_vec()
+}
+
+/// The reranker scored every hit, and recency separated none of them: the
+/// fixtures are created together, so their age in whole days is equal and the
+/// clock cannot influence the order.
+///
+/// Sets below 3 results are exempt, since revisions may score them differently.
+fn assert_rerank_applied(query: &FixtureQuery, hits: &[Value]) {
+    let number = |hit: &Value, pointer: &str| {
+        hit.pointer(pointer)
+            .and_then(Value::as_f64)
+            .unwrap_or_else(|| panic!("{}: no number at {pointer} in {hit}", query.key))
+    };
+    if hits.len() < 3 {
+        return;
+    }
+    let recency = number(&hits[0], "/rerank_info/components/recency");
+    for hit in hits {
+        assert!(
+            number(hit, "/rerank_info/rerank_score") > 0.0,
+            "{}: hit was not reranked: {hit}",
+            query.key
+        );
+        assert_eq!(
+            number(hit, "/rerank_info/final_score"),
+            number(hit, "/score")
+        );
+        assert_eq!(
+            number(hit, "/rerank_info/components/recency"),
+            recency,
+            "{}: recency is not neutral",
+            query.key
+        );
+    }
+}
+
+fn hit_workspace(hit: &Value) -> &str {
+    hit["memory"]["workspace"].as_str().expect("hit workspace")
+}
+
+/// Fixture keys of `hits`, which must all belong to the queried workspace.
+fn isolated_keys<'a>(
+    ids: &'a BTreeMap<i64, String>,
+    corpus: &Corpus,
+    query: &FixtureQuery,
+    hits: &[Value],
+) -> Vec<&'a str> {
+    hits.iter()
+        .map(|hit| {
+            let id = hit["memory"]["id"].as_i64().expect("hit id");
+            let key = ids.get(&id).expect("hit must be a fixture memory");
+            let stored = corpus.memories.iter().find(|memory| memory.key == *key);
+            assert!(
+                hit_workspace(hit) == query.workspace
+                    && stored.is_some_and(|memory| memory.workspace == query.workspace),
+                "{}: {key} leaked from another workspace",
+                query.key
+            );
+            key.as_str()
+        })
+        .collect()
+}
+
+/// Evaluate one corpus in one mode and serialize its `DEF_METRICS` line.
+///
+/// Entities are linked with `memory_extract_entities`, as a client would do:
+/// creating a memory links none, and without links the entity boost, which
+/// competes with the normalized search score, would never apply.
+fn def_metrics_line(corpus_json: &str, mode: Mode) -> String {
+    let corpus: Corpus = serde_json::from_str(corpus_json).expect("valid corpus fixture");
+    assert_corpus_is_evaluable(&corpus);
+    let ctx = context();
+    let ids = load_corpus(&ctx, &corpus, mode);
+    let mut entities = 0;
+    for id in ids.keys() {
+        let response = handlers::dispatch(&ctx, "memory_extract_entities", json!({ "id": id }));
+        entities += response["entities_found"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("entity extraction returned {response}"));
+    }
+    assert!(entities > 0, "{}: no entity was linked", corpus.name);
+
+    let mut results = Vec::new();
+    let mut totals: BTreeMap<&'static str, f64> = BTreeMap::new();
+    let (mut reorderable, mut entity_boosted, mut foreign_competitors) = (0, 0, 0);
+    let mut vectors_used = false;
+    for query in &corpus.queries {
+        let workspace = Some(query.workspace.as_str());
+        let hits = def_search(&ctx, query, mode, workspace, true);
+        assert_rerank_applied(query, &hits);
+        let raw_hits = def_search(&ctx, query, mode, workspace, false);
+        let unfiltered = def_search(&ctx, query, mode, None, true);
+
+        let ranked = isolated_keys(&ids, &corpus, query, &hits);
+        let entity_ids: Vec<&str> = hits
+            .iter()
+            .zip(&ranked)
+            .filter(|(hit, _)| {
+                hit["rerank_info"]["components"]["entity_linked"]
+                    .as_f64()
+                    .is_some_and(|score| score > 0.0)
+            })
+            .map(|(_, key)| *key)
+            .collect();
+        vectors_used |= hits
+            .iter()
+            .any(|hit| hit["match_info"]["semantic_score"].is_number());
+        reorderable += usize::from(hits.len() >= 3);
+        entity_boosted += usize::from(!entity_ids.is_empty());
+        foreign_competitors += usize::from(
+            unfiltered
+                .iter()
+                .any(|hit| hit_workspace(hit) != query.workspace),
+        );
+
+        let metrics = BTreeMap::from([
+            ("mrr@10", reciprocal_rank_of(query, &ranked)),
+            ("ndcg@10", ndcg_at(query, &ranked, 10)),
+            ("ndcg@3", ndcg_at(query, &ranked, 3)),
+            ("recall@1", recall_at(query, &ranked, 1)),
+            ("recall@10", recall_at(query, &ranked, 10)),
+            ("recall@3", recall_at(query, &ranked, 3)),
+        ]);
+        for (&name, &value) in &metrics {
+            assert!(
+                (0.0..=1.0 + 1e-9).contains(&value),
+                "{}: {name} is {value}",
+                query.key
+            );
+            *totals.entry(name).or_insert(0.0) += value;
+        }
+        results.push(DefQuery {
+            query: &query.key,
+            strategy: hits
+                .first()
+                .and_then(|hit| hit["match_info"]["strategy"].as_str())
+                .map(str::to_owned),
+            raw_ids: isolated_keys(&ids, &corpus, query, &raw_hits),
+            ids: ranked,
+            entity_ids,
+            metrics,
+        });
+    }
+    assert_eq!(
+        vectors_used,
+        mode == Mode::HybridTfidf,
+        "{} [{}]: unexpected use of embeddings",
+        corpus.name,
+        mode.name()
+    );
+
+    let count = corpus.queries.len() as f64;
+    let line = DefLine {
+        schema: "engram.def-ranking.v1",
+        corpus: &corpus.name,
+        version: &corpus.version,
+        corpus_sha256: sha256_hex(corpus_json.as_bytes()),
+        mode: mode.name(),
+        memories: corpus.memories.len(),
+        queries: corpus.queries.len(),
+        reorderable,
+        entity_boosted,
+        foreign_competitors,
+        metrics: totals
+            .into_iter()
+            .map(|(name, total)| (name, total / count))
+            .collect(),
+        results,
+    };
+    serde_json::to_string(&line).expect("serialize metrics line")
+}
+
+/// Prints one `DEF_METRICS <json>` line per corpus and mode, to compare the
+/// ranking of two source revisions running this same file (`--nocapture`).
+///
+/// It measures and never gates quality: only an invalid measurement fails.
+#[test]
+fn def_ranking_quality() {
+    // libtest may leave `test <name> ... ` open on the current line
+    println!();
+    for corpus_json in [CORPUS_JSON, CANDIDATE_CORPUS_JSON] {
+        for mode in Mode::ALL {
+            let line = def_metrics_line(corpus_json, mode);
+            assert_eq!(
+                line,
+                def_metrics_line(corpus_json, mode),
+                "the evaluation is not deterministic"
+            );
+            println!("DEF_METRICS {line}");
+        }
     }
 }
 

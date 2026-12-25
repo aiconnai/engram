@@ -475,6 +475,395 @@ crate::engram_server_only! {
         }
     }
 
+    /// Backdates the expiry of one memory, so that the next cleanup removes it.
+    fn expire_memory(handler: &EngramHandler, id: i64) {
+        handler
+            .storage
+            .with_transaction(|conn| {
+                let sql = "UPDATE memories SET expires_at = '2000-01-01T00:00:00Z' WHERE id = ?1";
+                assert_eq!(conn.execute(sql, [id])?, 1);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// Runs the function that the `memory-cleanup` thread calls on every interval.
+    #[test]
+    fn cleanup_cycle_drops_expired_results_but_keeps_search_feedback() {
+        let embedder = create_embedder(&EmbeddingConfig::default()).unwrap();
+        let (progress_tx, _rx) = std::sync::mpsc::channel();
+        let handler = EngramHandler::new(
+            Storage::open_in_memory().unwrap(),
+            embedder,
+            progress_tx,
+            search_config_for(true),
+        );
+        let cache = &handler.search_cache;
+        let run_cycle = || {
+            run_memory_cleanup_cycle_logged(
+                &handler.storage,
+                Some(handler.hnsw_index.as_ref()),
+                cache,
+                handler.embedder.model_name(),
+            );
+        };
+        let call = |tool: &str, params: Value| {
+            let response = handler.handle_tool_call(tool, params, None, None);
+            assert!(response.get("error").is_none(), "{tool}: {response}");
+            response
+        };
+        let create = |params: Value| call("memory_create", params)["id"].as_i64().unwrap();
+        let search = |query: &str| -> Vec<i64> {
+            let params = json!({
+                "query": query,
+                "workspace": "default",
+                "strategy": "semantic",
+                "rerank": false
+            });
+            let hits = call("memory_search", params);
+            let hits = hits.as_array().expect("search results");
+            hits.iter()
+                .map(|hit| hit["memory"]["id"].as_i64().unwrap())
+                .collect()
+        };
+        // Whether the query is answered with the listing of a similar one.
+        let adopts = |query: &str| {
+            let before = cache.stats().semantic_hits;
+            search(query);
+            cache.stats().semantic_hits > before
+        };
+        let reject = |query: &str| {
+            let params = json!({"query": query, "workspace": "default", "positive": false});
+            call("search_cache_feedback", params);
+        };
+
+        let kept = create(json!({"content": "shared topic kept", "workspace": "default"}));
+        let expiring = create(json!({
+            "content": "shared topic expiring",
+            "workspace": "default",
+            "tier": "daily",
+            "ttl_seconds": 3600
+        }));
+
+        // The embedder ignores punctuation and the cache key does not, so these
+        // are distinct queries with the same embedding.
+        let (source, rejected) = ("shared topic", "shared-topic");
+        let (judged_later, bystander) = ("shared/topic", "shared, topic");
+        assert!(!adopts(source));
+        assert!(adopts(rejected));
+        reject(rejected);
+        assert!(!adopts(rejected), "rejected before any cleanup");
+        assert!(adopts(judged_later));
+
+        // Nothing has expired yet, so the cycle must leave everything alone.
+        let entries = cache.stats().entries;
+        run_cycle();
+        assert_eq!(cache.stats().entries, entries);
+        assert!(handler.hnsw_index.read().contains(&expiring));
+
+        expire_memory(&handler, expiring);
+        assert!(search(source).contains(&expiring), "still served from the cache");
+
+        run_cycle();
+
+        let expired_left = handler
+            .storage
+            .with_connection(engram::storage::queries::count_expired_memories)
+            .unwrap();
+        assert_eq!(expired_left, 0);
+        assert_eq!(cache.stats().entries, 0);
+        assert!(!handler.hnsw_index.read().contains(&expiring));
+        assert!(handler.hnsw_index.read().contains(&kept));
+        assert_eq!(search(source), [kept]);
+
+        // `clear` instead of `invalidate_all` would forget both of these.
+        assert!(!adopts(rejected), "the rejection must survive the cleanup");
+        reject(judged_later);
+        assert!(!adopts(judged_later), "late feedback must still find the adoption");
+        assert!(adopts(bystander), "other queries may adopt the new listing");
+    }
+
+    /// Limit for every wait on the cleanup thread. Only a failure takes this long.
+    const CLEANUP_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// A handler whose only cached listing still holds a memory that has expired.
+    struct ExpiredListing {
+        handler: EngramHandler,
+        kept: i64,
+        expired: i64,
+    }
+
+    impl ExpiredListing {
+        fn new(hnsw_enabled: bool) -> Self {
+            let (progress_tx, _) = std::sync::mpsc::channel();
+            let handler = EngramHandler::new(
+                Storage::open_in_memory().unwrap(),
+                create_embedder(&EmbeddingConfig::default()).unwrap(),
+                progress_tx,
+                search_config_for(hnsw_enabled),
+            );
+            let create = |params: Value| {
+                let memory = handler.handle_tool_call("memory_create", params, None, None);
+                memory["id"].as_i64().unwrap_or_else(|| panic!("memory_create: {memory}"))
+            };
+            let kept = create(json!({"content": "shared topic kept", "workspace": "default"}));
+            let expired = create(json!({
+                "content": "shared topic expiring",
+                "workspace": "default",
+                "tier": "daily",
+                "ttl_seconds": 3600
+            }));
+            // Fill the index even if HNSW is disabled, so that touching it shows.
+            handler
+                .storage
+                .with_connection(|conn| {
+                    engram::search::warmup_hnsw_for_model(
+                        conn,
+                        &mut handler.hnsw_index.write(),
+                        handler.embedder.model_name(),
+                    )
+                })
+                .unwrap();
+
+            let listing = Self { handler, kept, expired };
+            let found = listing.search();
+            assert!(found.contains(&kept) && found.contains(&expired), "{found:?}");
+            expire_memory(&listing.handler, expired);
+            listing.assert_untouched();
+            listing
+        }
+
+        /// Runs static DDL. Statements with values must bind them instead.
+        fn execute(&self, sql: &'static str) {
+            self.handler
+                .storage
+                .with_connection(|conn| Ok(conn.execute_batch(sql)?))
+                .unwrap();
+        }
+
+        fn search(&self) -> Vec<i64> {
+            let params = json!({
+                "query": "shared topic",
+                "workspace": "default",
+                "strategy": "semantic",
+                "rerank": false
+            });
+            let hits = self.handler.handle_tool_call("memory_search", params, None, None);
+            hits.as_array()
+                .unwrap_or_else(|| panic!("memory_search: {hits}"))
+                .iter()
+                .map(|hit| hit["memory"]["id"].as_i64().unwrap())
+                .collect()
+        }
+
+        fn expired_left(&self) -> i64 {
+            self.handler
+                .storage
+                .with_connection(engram::storage::queries::count_expired_memories)
+                .unwrap()
+        }
+
+        fn cached_listings(&self) -> usize {
+            self.handler.search_cache.stats().entries
+        }
+
+        fn is_indexed(&self, id: i64) -> bool {
+            self.handler.hnsw_index.read().contains(&id)
+        }
+
+        /// No cleanup has taken effect: not in the database, cache or index.
+        fn assert_untouched(&self) {
+            assert_eq!(self.expired_left(), 1);
+            assert_eq!(self.cached_listings(), 1);
+            assert!(self.is_indexed(self.expired));
+        }
+    }
+
+    /// The real `memory-cleanup` thread, with intervals that end on request.
+    struct SteppedCleanup {
+        supervisor: BackgroundSupervisor,
+        waiting: std::sync::mpsc::Receiver<std::time::Duration>,
+        end_interval: std::sync::mpsc::Sender<()>,
+    }
+
+    impl SteppedCleanup {
+        const INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+
+        /// Returns once the thread waits for its first interval.
+        fn start(handler: &EngramHandler) -> Self {
+            let (waiting_tx, waiting) = std::sync::mpsc::channel();
+            let (end_interval, interval_ended) = std::sync::mpsc::channel();
+            let mut supervisor = BackgroundSupervisor::new();
+            spawn_memory_cleanup(
+                &mut supervisor,
+                handler,
+                Self::INTERVAL,
+                move |token: &ShutdownToken, interval: std::time::Duration| {
+                    waiting_tx.send(interval).is_ok()
+                        && interval_ended.recv_timeout(CLEANUP_WAIT_LIMIT).is_ok()
+                        && !token.is_shutting_down()
+                },
+            );
+            let cleanup = Self { supervisor, waiting, end_interval };
+            cleanup.expect_waiting();
+            cleanup
+        }
+
+        fn expect_waiting(&self) {
+            let interval = self
+                .waiting
+                .recv_timeout(CLEANUP_WAIT_LIMIT)
+                .expect("the cleanup thread must wait for its next interval");
+            assert_eq!(interval, Self::INTERVAL);
+        }
+
+        /// Ends the interval. The thread waits again only after a whole cycle.
+        fn run_cycle(&self) {
+            self.end_interval.send(()).expect("the cleanup thread must be alive");
+            self.expect_waiting();
+        }
+
+        fn stop(self) {
+            let Self { mut supervisor, end_interval, .. } = self;
+            drop(end_interval);
+            assert!(!supervisor.shutdown_and_drain(CLEANUP_WAIT_LIMIT).has_live_local_writer);
+        }
+    }
+
+    #[test]
+    fn cleanup_thread_syncs_the_index_only_when_hnsw_is_enabled() {
+        for hnsw_enabled in [false, true] {
+            let listing = ExpiredListing::new(hnsw_enabled);
+            let cleanup = SteppedCleanup::start(&listing.handler);
+            listing.assert_untouched();
+
+            cleanup.run_cycle();
+
+            assert_eq!(listing.expired_left(), 0);
+            assert_eq!(listing.cached_listings(), 0, "hnsw_enabled={hnsw_enabled}");
+            assert_eq!(
+                listing.is_indexed(listing.expired),
+                !hnsw_enabled,
+                "the thread must sync the index iff hnsw_enabled ({hnsw_enabled})"
+            );
+            assert!(listing.is_indexed(listing.kept));
+            assert_eq!(listing.search(), [listing.kept]);
+            cleanup.stop();
+        }
+    }
+
+    #[test]
+    fn cleanup_thread_keeps_the_cache_when_a_cycle_fails_and_then_retries() {
+        let listing = ExpiredListing::new(true);
+        // Fails after the memory was marked as deleted, so that must roll back.
+        listing.execute(
+            "CREATE TRIGGER fail_cleanup BEFORE INSERT ON memory_events
+             WHEN NEW.event_type = 'deleted'
+             BEGIN SELECT RAISE(ABORT, 'injected cleanup failure'); END;",
+        );
+        let cleanup = SteppedCleanup::start(&listing.handler);
+
+        cleanup.run_cycle();
+        listing.assert_untouched();
+
+        listing.execute("DROP TRIGGER fail_cleanup");
+        cleanup.run_cycle();
+        assert_eq!(listing.expired_left(), 0);
+        assert_eq!(listing.cached_listings(), 0);
+        assert!(!listing.is_indexed(listing.expired));
+        cleanup.stop();
+    }
+
+    /// The real timer, as in `main`, wrapped only to report what the thread does:
+    /// the supervisor logs a worker's panic but does not return it.
+    #[test]
+    fn cleanup_thread_follows_the_real_interval_and_stops_on_shutdown() {
+        use std::sync::mpsc::{channel, Receiver, Sender};
+        use std::time::Duration;
+
+        #[derive(Debug, PartialEq)]
+        enum Event {
+            /// About to call `wait_interval`.
+            Waiting(Duration),
+            /// `wait_interval` returned `keep_running`.
+            Returned { keep_running: bool, shutting_down: bool },
+            Exited { panicked: bool },
+        }
+
+        /// Owned by the thread, so dropping it reports how the thread ended.
+        struct Reporter(Sender<Event>);
+
+        impl Reporter {
+            fn send(&self, event: Event) {
+                // The receiver is gone only if the test has already failed.
+                let _ = self.0.send(event);
+            }
+        }
+
+        impl Drop for Reporter {
+            fn drop(&mut self) {
+                self.send(Event::Exited { panicked: std::thread::panicking() });
+            }
+        }
+
+        let start = |listing: &ExpiredListing, interval: Duration| {
+            let (events_tx, events) = channel();
+            let reporter = Reporter(events_tx);
+            let mut supervisor = BackgroundSupervisor::new();
+            spawn_memory_cleanup(
+                &mut supervisor,
+                &listing.handler,
+                interval,
+                move |token: &ShutdownToken, interval: Duration| {
+                    reporter.send(Event::Waiting(interval));
+                    let keep_running = token.wait_interval(interval);
+                    let shutting_down = token.is_shutting_down();
+                    reporter.send(Event::Returned { keep_running, shutting_down });
+                    keep_running
+                },
+            );
+            (supervisor, events)
+        };
+        let next = |events: &Receiver<Event>| {
+            events
+                .recv_timeout(CLEANUP_WAIT_LIMIT)
+                .expect("the cleanup thread must report its next step in time")
+        };
+        // Once the thread is done its sender is gone, so collecting cannot block.
+        let stop = |mut supervisor: BackgroundSupervisor, events: Receiver<Event>| {
+            assert!(!supervisor.shutdown_and_drain(CLEANUP_WAIT_LIMIT).has_live_local_writer);
+            events.into_iter().collect::<Vec<_>>()
+        };
+
+        let interval = Duration::from_millis(1);
+        let listing = ExpiredListing::new(true);
+        let (supervisor, events) = start(&listing, interval);
+        assert_eq!(next(&events), Event::Waiting(interval));
+        let elapsed = Event::Returned { keep_running: true, shutting_down: false };
+        assert_eq!(next(&events), elapsed);
+        // The thread waits again only after a whole cycle.
+        assert_eq!(next(&events), Event::Waiting(interval));
+        assert_eq!(listing.expired_left(), 0);
+        assert_eq!(listing.cached_listings(), 0);
+        assert!(!listing.is_indexed(listing.expired));
+        assert_eq!(stop(supervisor, events).last(), Some(&Event::Exited { panicked: false }));
+
+        // Shutdown must neither wait for a long interval nor run a last cycle.
+        let interval = Duration::from_secs(3600);
+        let listing = ExpiredListing::new(true);
+        let (supervisor, events) = start(&listing, interval);
+        assert_eq!(next(&events), Event::Waiting(interval));
+        listing.assert_untouched();
+        assert_eq!(
+            stop(supervisor, events),
+            [
+                Event::Returned { keep_running: false, shutting_down: true },
+                Event::Exited { panicked: false },
+            ]
+        );
+        listing.assert_untouched();
+    }
+
     #[cfg(feature = "hooks")]
     #[test]
     fn test_anonymous_and_readonly_principals_do_not_drain_pending_injections_and_errors_skip_post_tool_use() {

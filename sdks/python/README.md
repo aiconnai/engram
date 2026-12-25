@@ -293,16 +293,19 @@ async with EngramClient(base_url="...", api_key="...", tenant="...") as client:
 |--------|-------------|
 | `stats()` | Get memory statistics |
 
-#### Federation
+#### Federation (deprecated)
+
+The server has no federation. These methods act on the connected server only, and each call emits a
+`DeprecationWarning`.
 
 | Method | Description |
 |--------|-------------|
-| `federation_add_peer(url, api_key, **kwargs)` | Register a remote Engram instance |
-| `federation_remove_peer(peer_id)` | Remove a federation peer |
-| `federation_list_peers()` | List all federation peers |
-| `federation_search(query, **kwargs)` | Search across federation peers |
-| `federation_share(memory_id, peer_id)` | Share a memory with a peer |
-| `federation_sync_status()` | Get federation sync status |
+| `federation_add_peer(url, api_key, **kwargs)` | Register a local agent (`agent_register`); `api_key` is never sent, and `url` only serves as the agent ID when `agent_id` and `name` are omitted |
+| `federation_remove_peer(peer_id)` | Deactivate a local agent (`agent_deregister`) |
+| `federation_list_peers()` | List local agents (`agent_list`) |
+| `federation_search(query, **kwargs)` | Substring search in a local scope, `global` by default (`scope_search`) |
+| `federation_share(memory_id, peer_id)` | Share a memory with another local agent (`memory_share`) |
+| `federation_sync_status()` | Get cloud sync status (`memory_sync_status`) |
 
 ### Key Parameters
 
@@ -350,3 +353,7 @@ pytest tests/
 ## License
 
 MIT
+
+## Search and scope limits
+
+The legacy `federation_search` method calls local `scope_search`. It returns matching IDs, newest first. Pass `limit` to cap the result count on servers supporting this option. Omit it to retrieve all matches. The federation helpers do not connect to remote peers.

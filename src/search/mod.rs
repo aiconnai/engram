@@ -43,6 +43,23 @@ pub use vector::*;
 
 use crate::types::SearchStrategy;
 
+/// Run several reads against one SQLite snapshot. An open transaction already
+/// provides it and stays under the caller's control. DEFERRED never takes the
+/// write lock, so searches do not contend with writers.
+fn with_read_snapshot<T>(
+    conn: &rusqlite::Connection,
+    read: impl FnOnce() -> crate::error::Result<T>,
+) -> crate::error::Result<T> {
+    if !conn.is_autocommit() {
+        return read();
+    }
+    let snapshot =
+        rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Deferred)?;
+    let output = read()?;
+    snapshot.commit()?;
+    Ok(output)
+}
+
 /// Analyze query to determine optimal search strategy (RML-898)
 pub fn select_search_strategy(query: &str) -> SearchStrategy {
     let query = query.trim();

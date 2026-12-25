@@ -117,6 +117,10 @@ async def test_memories_mixin_methods(mock_client):
 
     await mock_client.garden(workspace="ws", dry_run=True)
     mock_client._mcp_call.assert_awaited_with(
+        "memory_garden_preview", {"workspace": "ws"}
+    )
+    await mock_client.garden(workspace="ws", dry_run=False)
+    mock_client._mcp_call.assert_awaited_with(
         "memory_garden", {"workspace": "ws"}
     )
 
@@ -163,7 +167,8 @@ async def test_search_mixin_methods(mock_client):
         "memory_feedback", {"query": "query", "memory_id": 42, "signal": "relevant"}
     )
 
-    await mock_client.federation_search("global query")
+    with pytest.warns(DeprecationWarning, match="local substring search"):
+        await mock_client.federation_search("global query")
     mock_client._mcp_call.assert_awaited_with(
         "scope_search", {"query": "global query", "scope_path": "global"}
     )
