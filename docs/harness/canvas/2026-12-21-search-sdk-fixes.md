@@ -161,4 +161,6 @@ Verify result order and scores before comparing latency. Latency figures measure
 
 The allocation saving is exact and repeatable, but the latency effect of buffer reuse alone is uncertain. Two paired comparisons at `0e8d229d`, with 64 and 384 dimensions, did not meet the precision criteria for showing a gain above run-to-run noise. Do not attribute the full difference from `6ec3d717` to the buffer. Use the unchanged Criterion search suite with 10,000 memories on one machine. Report the host and latency separately from the GitHub measurement. The 10 ms target applies to the synthetic benchmark.
 
-If equivalence fails, restore the owned read and `decode_embedding_blob` in `rank_current_vectors`. The query can stay as it is. No storage migration is needed.
+If equivalence fails, revert the squash commit for PR #296. If the PR was merged without squashing, revert the entire PR. Rolling back to `844b2628` would restore the join and both regressions in J1 and J2. No storage migration is needed.
+
+Switching `rank_current_vectors` back to `decode_embedding_blob` still calls the new decoder. Even restoring the old decoder would leave the column lookups and both eligibility probes in place. A wrong count in either probe could change the choice between HNSW and exact search.

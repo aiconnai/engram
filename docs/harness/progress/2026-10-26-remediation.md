@@ -1032,6 +1032,25 @@ A revisão de H1–H4 demonstrou dois falsos positivos. O teste de concorrência
 
 ## vector-scan-equivalence
 
-O PR #294 foi integrado em `6ec3d717`. Na [CI da main](https://github.com/aiconnai/engram/actions/runs/51810240929/job/160173320615), a busca híbrida com 10 mil memórias registrou mediana de 10,205 ms. A revisão de `844b2628` no [PR #296](https://github.com/aiconnai/engram/pull/296) identificou mudanças na ordem dos empates após `ANALYZE` (J1) e varreduras repetidas com estatísticas desatualizadas (J2). Restaurar a subconsulta de ranking da base, impedir varreduras repetidas nas duas consultas de elegibilidade do HNSW e manter a leitura emprestada dos bytes, os índices de coluna e o buffer reutilizável. O [registro de riscos](../canvas/2026-12-21-search-sdk-fixes.md#vector-scan-equivalence) relaciona cada risco à mitigação e aos testes (J3). Em `0e8d229d`, reutilizar o buffer poupou 9.999 alocações em 10 mil vetores válidos. A contribuição isolada para a latência ficou inconclusiva.
+O PR #294 foi integrado em `6ec3d717`. Na [CI da main](https://github.com/aiconnai/engram/actions/runs/51810240929/job/160173320615), a busca híbrida com 10 mil memórias registrou mediana de 10,205 ms. A revisão de `844b2628` no [PR #296](https://github.com/aiconnai/engram/pull/296) identificou mudanças na ordem dos empates após `ANALYZE` (J1) e varreduras repetidas com estatísticas desatualizadas (J2). A correção em `0e8d229d` restaurou a subconsulta de ranking da base e passou a buscar os vetores por chave primária nas duas consultas de elegibilidade do HNSW. A leitura emprestada dos bytes, os índices de coluna e o buffer reutilizável foram mantidos. O [registro de riscos](../canvas/2026-12-21-search-sdk-fixes.md#vector-scan-equivalence) relaciona cada risco à mitigação e aos testes (J3). Nessa revisão, reutilizar o buffer poupou 9.999 alocações em 10 mil vetores válidos. A contribuição isolada para a latência ficou inconclusiva.
 
-A revisão de `0e8d229d` mostrou que `tags.exists` ainda podia levar a amostragem a varrer `memories` repetidamente. Testar a consulta com estatísticas antigas e atualizadas, verificando a contagem e o trabalho do SQLite (K1). Atualizar o título e a descrição do PR com a implementação e as medições de cada revisão (K2). Comparar também os bits da pontuação final nas páginas de empates (K3) e separar o custo dos filtros do custo de classificar os vetores (K4). O fluxo manual de CI roda o benchmark de busca em Linux. Commit e push dependem dos benchmarks e da CI completa.
+A revisão de `0e8d229d` mostrou que `tags.exists` ainda podia levar a amostragem a varrer `memories` repetidamente. As correções K1–K4 foram concluídas e publicadas no PR #296, em [`b0c06a0c`](https://github.com/aiconnai/engram/commit/b0c06a0c910896d2aac292c8e15dcaac690c0bd7).
+
+- **K1.** A amostragem passou a buscar as memórias por chave primária. No ensaio com estatísticas antigas e 1.024 IDs, os passos de varredura completa caíram de 5.121.861 em `0e8d229d` para zero, com a mesma contagem. Filtros por nome de tag ainda podem varrer as tabelas de tags quando as estatísticas estão defasadas.
+- **K2.** O título e a descrição do PR refletem a implementação e as medições de cada revisão.
+- **K3.** Os testes das páginas de empates comparam também os bits da pontuação final com uma referência independente.
+- **K4.** A análise de custo separa a seleção das memórias da classificação dos vetores.
+
+O benchmark sintético busca dez resultados em 10 mil memórias em RAM, com 64 dimensões. A tabela traz as medianas do Criterion no Linux da CI.
+
+| Revisão | Híbrida (ms) | Semântica (ms) |
+|---|---:|---:|
+| [`6ec3d717`, main](https://github.com/aiconnai/engram/actions/runs/51810240929/job/160173320615) | 10,205 | 8,360 |
+| [`0e8d229d`, antes de K1–K4](https://github.com/aiconnai/engram/actions/runs/51848699858/job/160296204149) | 5,720 | 4,349 |
+| [`b0c06a0c`, com K1–K4](https://github.com/aiconnai/engram/actions/runs/51855656868/job/160318563816) | 4,479 | 3,311 |
+
+Cada linha mede uma revisão no runner que a executou. As execuções não foram pareadas no mesmo host, e operações sem mudança de código também ficaram mais rápidas. A diferença entre as linhas não mede o ganho isolado do código. O benchmark não usa HNSW nem filtro de tags e, por isso, não exercita K1. A meta de 10 ms já era atendida em `0e8d229d`.
+
+Em `b0c06a0c`, os seis checks obrigatórios passaram. O GitHub registrou 27 verificações bem-sucedidas e 14 puladas pelas condições do fluxo. A CI local também passou, com 2.717 testes na configuração obrigatória e 2.855 com todos os recursos habilitados. A comparação com a base manteve ordem, conteúdo e pontuações em 336 casos.
+
+A revisão independente de `b0c06a0c` identificou dois ajustes de documentação. A [orientação de reversão](../canvas/2026-12-21-search-sdk-fixes.md#vector-scan-equivalence) agora cobre todo o PR (L1). Este registro e o [resumo de retomada](../progress.md) documentam as correções e as medições concluídas (L2). O PR permanece aberto. Merge, release e recibos humanos `H1` continuam pendentes.
