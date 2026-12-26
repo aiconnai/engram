@@ -212,3 +212,47 @@ Each benchmark constructs its own dataset to control for variance:
 3. Add function-level doc comments to each `bench_*` function
 4. Run it: `cargo bench --bench your_bench`
 5. Add the baseline results to this file
+
+## Paired search measurements on Linux
+
+Use two **trusted, prebuilt** Criterion executables on one idle runner with the
+pinned toolchain. Build each revision with `cargo bench --locked --bench search
+--no-run --message-format=json` and keep the reported executables in separate
+target directories. Preserve the build logs and the output of `rustc -Vv`.
+Use the same CPU flags, lockfile and benchmark sources. To measure an earlier
+revision with phase tracing, apply only the benchmark instrumentation to it.
+
+Set `A` and `B` to the absolute executable paths and `OUT` to a directory outside
+both checkouts. Each command needs a fresh destination. Start with the control.
+
+```bash
+python3 scripts/test_bench_paired_ab.py
+python3 scripts/bench-paired-ab.py --mode aa --bin-a "$A" --output-dir "$OUT/control"
+python3 scripts/bench-paired-ab.py --bin-a "$A" --bin-b "$B" --output-dir "$OUT/paired" --phases
+```
+
+- The default runs ten pairs in alternating AB and BA order. A/A requires
+  identical binary hashes and exits with status 1 if any pair differs by more
+  than 10% of its faster arm for either Criterion case. Investigate a failed
+  control before drawing conclusions. A/B requires distinct hashes. Optional
+  `--sha256-a`, `--sha256-b`, `--repo-a` and `--repo-b` check supplied hashes
+  and record commit and tree IDs from clean sources. The runner's compiler
+  version and source metadata alone cannot establish how a binary was built.
+- Each arm uses the normal synthetic 10K corpus, 64 dimensions, 50 samples,
+  3 seconds of warmup and 5 seconds of measurement. Shorter diagnostics can
+  set `--warm-up-time` and `--measurement-time` in seconds. Each directory
+  retains stdout, stderr, Criterion samples, estimates and Linux host counters.
+  Missing kernel counters remain unavailable. The CPU frequency, if visible,
+  is for CPU 0. Tick differences describe the host during the whole invocation.
+- Read `summary.json` for absolute medians and the median of pairwise
+  `100 × (B/A − 1)` changes. Negative means faster. The default target is
+  strictly below 10 ms. Each run records the 95% Criterion interval for its
+  median. An interval spanning the threshold is inconclusive. A successful
+  A/B run means the comparison completed, regardless of the measured latency.
+- `--phases` requires both binaries to support `ENGRAM_SEARCH_BENCH_PHASES`.
+  Each arm writes a new `phases.json` with query plans, SQLite virtual machine
+  step counts and 12 rotating blocks of 11 queries per case after warmup.
+  These are separate public API calls. Keyword top 10 requests 20 BM25 hits,
+  semantic top 20 uses a zero cutoff, and hybrid returns 10. Their durations
+  are not additive. Tracing runs once outside the timed sections. Without the
+  flag the harness also accepts uninstrumented binaries from older revisions.

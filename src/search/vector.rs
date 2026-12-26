@@ -41,6 +41,15 @@ impl VectorMetric {
             }
         }
     }
+    /// Bind the query once per scan. Keeping the norm with its slice prevents
+    /// callers from accidentally scoring with a different query's norm.
+    pub(super) fn scorer(self, query: &[f32]) -> impl Fn(&[f32]) -> f32 + '_ {
+        let norm = (self == Self::Cosine).then(|| l2_norm(query));
+        move |candidate| match norm {
+            Some(n) => cosine_kernel(query, candidate, Some(n)),
+            None => self.similarity(query, candidate),
+        }
+    }
 }
 
 /// Compute the dot product between two slices `a` and `b`.
@@ -106,6 +115,13 @@ pub fn l2_norm(v: &[f32]) -> f32 {
 /// or either vector has zero magnitude, returns `0.0`.
 #[inline]
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    cosine_kernel(a, b, None)
+}
+
+// Specialize the same loop for one-off comparisons and prepared queries.
+// l2_norm uses the same eight lanes, reduction order and scalar tail.
+#[inline(always)]
+fn cosine_kernel(a: &[f32], b: &[f32], query_norm: Option<f32>) -> f32 {
     let len = a.len();
     if len != b.len() || len == 0 {
         return 0.0;
@@ -154,14 +170,16 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
         dot6 += ca[6] * cb[6];
         dot7 += ca[7] * cb[7];
 
-        na0 += ca[0] * ca[0];
-        na1 += ca[1] * ca[1];
-        na2 += ca[2] * ca[2];
-        na3 += ca[3] * ca[3];
-        na4 += ca[4] * ca[4];
-        na5 += ca[5] * ca[5];
-        na6 += ca[6] * ca[6];
-        na7 += ca[7] * ca[7];
+        if query_norm.is_none() {
+            na0 += ca[0] * ca[0];
+            na1 += ca[1] * ca[1];
+            na2 += ca[2] * ca[2];
+            na3 += ca[3] * ca[3];
+            na4 += ca[4] * ca[4];
+            na5 += ca[5] * ca[5];
+            na6 += ca[6] * ca[6];
+            na7 += ca[7] * ca[7];
+        }
 
         nb0 += cb[0] * cb[0];
         nb1 += cb[1] * cb[1];
@@ -179,11 +197,14 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 
     for (x, y) in remainder_a.iter().zip(remainder_b.iter()) {
         dot += x * y;
-        norm_a_sq += x * x;
+        if query_norm.is_none() {
+            norm_a_sq += x * x;
+        }
         norm_b_sq += y * y;
     }
 
-    let denom = norm_a_sq.sqrt() * norm_b_sq.sqrt();
+    // Multiply before testing zero to preserve 0 * infinity and 0 * NaN.
+    let denom = query_norm.unwrap_or_else(|| norm_a_sq.sqrt()) * norm_b_sq.sqrt();
     if denom == 0.0 {
         return 0.0;
     }
@@ -285,6 +306,50 @@ pub fn l2_normalized(v: &[f32]) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_query_preserves_similarity_bits() {
+        for dim in [0, 1, 7, 8, 9, 15, 16, 64, 384] {
+            let mixed: Vec<_> = (0..dim)
+                .map(|i| ((i * 17 % 31) as f32 - 14.0) / 13.0)
+                .collect();
+            let mut vectors = vec![mixed, vec![1.0; dim + 1]];
+            for value in [
+                0.0,
+                -0.0,
+                f32::from_bits(1),
+                1e-20,
+                -0.75,
+                1e30,
+                f32::INFINITY,
+                f32::NAN,
+            ] {
+                vectors.push(vec![value; dim]);
+            }
+            for metric in [
+                VectorMetric::Cosine,
+                VectorMetric::Euclidean,
+                VectorMetric::DotProduct,
+            ] {
+                for query in &vectors {
+                    let score = metric.scorer(query);
+                    for row in &vectors {
+                        let actual = score(row);
+                        let expected = metric.similarity(query, row);
+                        if expected.is_nan() {
+                            assert!(actual.is_nan());
+                        } else {
+                            assert_eq!(
+                                actual.to_bits(),
+                                expected.to_bits(),
+                                "{metric:?}, dim {dim}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_dot_product_basic() {

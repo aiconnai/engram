@@ -22,6 +22,9 @@
 //! | `search_scale/hybrid_memories/10000`       | < 10 ms  |
 //! | `search_scale/semantic_only_memories/10000`| < 10 ms  |
 
+#[path = "search/diagnostics.rs"]
+mod diagnostics;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1342,6 +1345,18 @@ fn bench_search_at_scale(c: &mut Criterion) {
                 })
             },
         );
+
+        if size == 10_000 {
+            if let Some(output) = env::var_os("ENGRAM_SEARCH_BENCH_PHASES") {
+                diagnostics::record(
+                    Path::new(&output),
+                    &storage,
+                    query,
+                    &query_embedding,
+                    &config,
+                );
+            }
+        }
     }
 
     group.finish();

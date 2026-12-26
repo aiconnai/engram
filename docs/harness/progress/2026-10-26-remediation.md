@@ -1054,3 +1054,13 @@ Cada linha mede uma revisão no runner que a executou. As execuções não foram
 Em `b0c06a0c`, os seis checks obrigatórios passaram. O GitHub registrou 27 verificações bem-sucedidas e 14 puladas pelas condições do fluxo. A CI local também passou, com 2.717 testes na configuração obrigatória e 2.855 com todos os recursos habilitados. A comparação com a base manteve ordem, conteúdo e pontuações em 336 casos.
 
 A revisão independente de `b0c06a0c` identificou dois ajustes de documentação. A [orientação de reversão](../canvas/2026-12-21-search-sdk-fixes.md#vector-scan-equivalence) agora cobre todo o PR (L1). Este registro e o [resumo de retomada](../progress.md) documentam as correções e as medições concluídas (L2). O PR permanece aberto. Merge, release e recibos humanos `H1` continuam pendentes.
+
+<a id="hybrid-search-10k"></a>
+
+## Busca híbrida com 10 mil memórias — 2026-12-26
+
+- A base é o squash de #296 (`a0213dac`). O [procedimento de medição](../../../benches/README.md#paired-search-measurements-on-linux) registra amostras por execução, intervalos, controle A/A, comparação pareada e medições por estratégia. Os tempos absolutos dependem do runner.
+- O BM25 preserva os filtros e o desempate implícito da consulta original. A leitura de conteúdo e tags compartilha o mesmo snapshot da classificação e o mesmo código usado pelos vetores. A varredura reutiliza a norma da consulta de cosseno com a ordem de soma anterior.
+- A comparação externa contra a base cobriu 1.296 combinações e 14.228 resultados com IDs ordenados, bits dos scores, campos de conteúdo, workspace, tags, metadados e explicações iguais. Os testes no repositório comparam também a projeção completa do BM25 e a classificação híbrida quando ambos os lados contribuem.
+- A hidratação posterior à fusão foi ensaiada em uma cópia separada apenas para varreduras exatas sem boost. O código entregue preserva os dois caminhos de classificação e o boost atual.
+- O pedido autoriza commit, push e abertura de PR após validação local. O merge depende de decisão posterior. Uma reversão do commit restaura a implementação anterior sem migração de dados.
