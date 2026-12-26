@@ -6,9 +6,9 @@
 | Active sprint | `Remediação pós-levantamento 2026-10-26` |
 | Active task | `remediation-2026-10-26` |
 | Active plan | `docs/harness/progress/2026-10-26-remediation.md` |
-| Last review | `2026-12-25 — Claude Code Sonnet, revisão retrospectiva da #293 (e7c2a50f..c365c07c): docs/harness/reviews/2026-12-25-remediation-2026-10-26-post.md. REVIEW_VERDICT PASS com ressalva LOW na retomada; não cobre esta reconciliação nem substitui H1.` |
+| Last review | `2026-12-26 — Subagente independente read-only (research, a0213dac..3dfaf277): docs/harness/reviews/2026-12-26-remediation-2026-10-26-post.md. REVIEW_VERDICT PASS (0 issues); parecer de agente, não substitui H1.` |
 | Last sensors | `docs/harness/.sensors-last (verified by sensors.sh verify-current)` |
-| Last commit | `a0213dac116c4b7fec5691c93bf8788e44aece28` |
+| Last commit | `3dfaf277b1668ccaced219d7bf8379ae3fc556ac` |
 | Last live-state check | `Pós-merge #296 (a0213dac): reconciliação da PR #295 com main; executar sensors.sh full, verify-current e check-live-state.sh --progress docs/harness/progress.md no HEAD final.` |
 
 > Resumo vivo, **≤150 linhas** (task H6). Orçamentos, medição e regras de retenção:
