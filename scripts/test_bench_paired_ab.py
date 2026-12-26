@@ -63,6 +63,9 @@ class PairedTests(unittest.TestCase):
     def test_balance_raw_files_and_absolute_vs_paired(self):
         self.assertEqual(self.execute("--bin-b", self.b), 0)
         report = self.summary()
+        self.assertIsNone(report["control_failed"])
+        self.assertEqual(report["control_status"], "not_run")
+        self.assertEqual(report["results"]["hybrid_memories"]["control_status"], "not_run")
         self.assertEqual([p["order"] for p in report["runs"]], ["ab", "ba"])
         hybrid = report["results"]["hybrid_memories"]
         self.assertEqual(hybrid["paired_ms"], 1)
@@ -75,11 +78,13 @@ class PairedTests(unittest.TestCase):
 
     def test_aa(self):
         self.assertEqual(self.execute("--mode", "aa"), 0)
-        self.assertFalse(self.summary()["control_failed"])
+        self.assertIs(self.summary()["control_failed"], False)
+        self.assertEqual(self.summary()["control_status"], "passed")
 
     def test_same_executable_with_drift_fails_control(self):
         self.assertEqual(self.execute("--mode", "aa", "--bin-a", self.b), 1)
-        self.assertTrue(self.summary()["control_failed"])
+        self.assertIs(self.summary()["control_failed"], True)
+        self.assertEqual(self.summary()["control_status"], "failed")
 
     def test_identity_balance_and_directory_are_checked_before_execution(self):
         for args in [("--bin-b", self.a), ("--mode", "aa", "--bin-b", self.b),
@@ -113,6 +118,42 @@ class PairedTests(unittest.TestCase):
         self.assertLess(hybrid["b_ms"], 10)
         self.assertEqual(hybrid["b_below_threshold"], 0)
         self.assertEqual(hybrid["b_inconclusive"], 2)
+
+    def test_inconsistent_confidence_interval(self):
+        self.execute("--mode", "aa")
+        home = self.output / "01-a/criterion"
+        case = paired.CASES[0]
+        path = home / "search_scale" / case / "10000/new/estimates.json"
+        data = json.loads(path.read_text())
+        for low, high in [(7, 8), (10, 11)]:
+            data["median"]["confidence_interval"].update(lower_bound=low * 1e6,
+                                                         upper_bound=high * 1e6)
+            path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "median inconsistent with 95% interval"):
+                paired.criterion(home, case, 10)
+
+    def test_only_a_requested_phase_drifts(self):
+        self.a.write_text(self.a.read_text() + """
+if "ENGRAM_SEARCH_BENCH_PHASES" in os.environ:
+    cases = {"hybrid": 5, "semantic": 5, "keyword": 12 if Path.cwd().name.endswith("b") else 9}
+    report = dict(dimensions=64, iterations=11,
+                  statements=[dict(phase=k, vm_steps=42, plan=["SCAN m"]) for k in ("bm25", "vector")],
+                  samples=[dict(case=k, ms=v, block=i) for k, v in cases.items() for i in range(1, 13)])
+    Path(os.environ["ENGRAM_SEARCH_BENCH_PHASES"]).write_text(json.dumps(report))
+""")
+        self.assertEqual(self.execute("--mode", "aa", "--phases"), 1)
+        report = self.summary()
+        self.assertIs(report["control_failed"], True)
+        self.assertEqual(report["control_status"], "failed")
+        self.assertAlmostEqual(report["results"]["keyword"]["max_pair_spread_pct"], 100 / 3)
+        for case, result in report["results"].items():
+            self.assertEqual(result["control_status"], "failed" if case == "keyword" else "passed")
+        self.assertEqual(self.execute("--mode", "aa", "--output-dir", self.root / "no-phases"), 0)
+
+    def test_control_boundary(self):
+        self.assertEqual(paired.control_status("aa", 10), "passed")
+        self.assertEqual(paired.control_status("aa", 10.01), "failed")
+        self.assertEqual(paired.control_status("ab", 0), "not_run")
 
     def test_phase_report(self):
         report = dict(dimensions=64, iterations=11,

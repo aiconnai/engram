@@ -10,8 +10,9 @@ use crate::types::{Memory, MemoryId};
 /// Memories hydrated per SQL statement (well below SQLite's variable limit).
 pub(super) const HYDRATION_CHUNK: usize = 500;
 
-/// Keep all 20 columns in sync with `memory_from_row`. Omitted fields
-/// such as workspace and tier would silently take their defaults (#10).
+/// Preserve the 20 columns previously selected by both search paths, including
+/// workspace and tier (#10). As before, `memory_from_row` supplies defaults for
+/// omitted hash, event, procedure, media and stability fields.
 const MEMORY_COLUMNS: &str = "m.id, m.content, m.memory_type, m.importance, m.access_count,
                 m.created_at, m.updated_at, m.last_accessed_at, m.owner_id,
                 m.visibility, m.version, m.has_embedding, m.metadata,

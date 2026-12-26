@@ -499,3 +499,5 @@ Reduzir o custo do cenário híbrido com 10 mil memórias preservando a consulta
 ## Busca híbrida com 10 mil memórias (2026-12-26)
 
 Comparar com `a0213dac` em pares no mesmo host, controlar a variação com o mesmo binário e distinguir a mudança relativa da meta de mediana inferior a 10 ms. Manter a ordem e as pontuações de cada página ao calcular a norma uma vez por consulta e carregar o conteúdo dos finalistas BM25 no mesmo snapshot. A hidratação após a fusão fica restrita ao experimento externo.
+
+O [Review Canvas](canvas/2026-12-26-hybrid-search-10k.md) cobre os riscos e a reversão do PR #297. Medir diferenças relativas em blocos intercalados com controle A/A de no máximo 10% por par e estratégia. Distinguir um A/B sem controle de um A/A aprovado. Exercitar o corte entre candidatos empatados antes da fusão e repetir após `ANALYZE`.

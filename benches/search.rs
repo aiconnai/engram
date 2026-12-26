@@ -22,6 +22,8 @@
 //! | `search_scale/hybrid_memories/10000`       | < 10 ms  |
 //! | `search_scale/semantic_only_memories/10000`| < 10 ms  |
 
+#[path = "search/blocks.rs"]
+mod blocks;
 #[path = "search/diagnostics.rs"]
 mod diagnostics;
 
@@ -31,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::time::{Duration, Instant};
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use criterion::{black_box, criterion_group, BenchmarkId, Criterion, Throughput};
 use engram::embedding::{cosine_similarity, Embedder, TfIdfEmbedder};
 use engram::search::{bm25_search, hybrid_search, FuzzyEngine, SearchConfig};
 use engram::storage::queries::*;
@@ -1382,4 +1384,13 @@ criterion_group!(
     bench_search_index_v2_report,
 );
 
-criterion_main!(benches);
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if env::var("ENGRAM_SEARCH_BENCH_BLOCKS").as_deref() == Ok("1") {
+        return blocks::run();
+    }
+
+    // Keep the regular criterion_main! entry point behavior for every other run.
+    benches();
+    Criterion::default().configure_from_args().final_summary();
+    Ok(())
+}

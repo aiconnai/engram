@@ -1059,8 +1059,43 @@ A revisão independente de `b0c06a0c` identificou dois ajustes de documentação
 
 ## Busca híbrida com 10 mil memórias — 2026-12-26
 
-- A base é o squash de #296 (`a0213dac`). O [procedimento de medição](../../../benches/README.md#paired-search-measurements-on-linux) registra amostras por execução, intervalos, controle A/A, comparação pareada e medições por estratégia. Os tempos absolutos dependem do runner.
-- O BM25 preserva os filtros e o desempate implícito da consulta original. A leitura de conteúdo e tags compartilha o mesmo snapshot da classificação e o mesmo código usado pelos vetores. A varredura reutiliza a norma da consulta de cosseno com a ordem de soma anterior.
-- A comparação externa contra a base cobriu 1.296 combinações e 14.228 resultados com IDs ordenados, bits dos scores, campos de conteúdo, workspace, tags, metadados e explicações iguais. Os testes no repositório comparam também a projeção completa do BM25 e a classificação híbrida quando ambos os lados contribuem.
-- A hidratação posterior à fusão foi ensaiada em uma cópia separada apenas para varreduras exatas sem boost. O código entregue preserva os dois caminhos de classificação e o boost atual.
-- O pedido autoriza commit, push e abertura de PR após validação local. O merge depende de decisão posterior. Uma reversão do commit restaura a implementação anterior sem migração de dados.
+O [PR #297](https://github.com/aiconnai/engram/pull/297) parte de `a0213dac`, squash do #296.
+O BM25 preserva filtros e ordem, carrega os finalistas e as tags no mesmo snapshot e
+compartilha a projeção anterior com a busca vetorial. A varredura calcula a norma da
+consulta uma vez. Ver [Review Canvas e reversão](../canvas/2026-12-26-hybrid-search-10k.md).
+
+### Evidência da revisão inicial em `0fbd0e55`
+
+- A comparação externa contra a base cobriu 1.296 combinações e 14.228 resultados. Coincidiram os IDs ordenados, os bits das pontuações, os campos selecionados de conteúdo, workspace, tags, metadados e explicações. O teste BM25 compara separadamente a memória serializada.
+- No macOS ARM64, o Criterion completou 78 casos em sete suítes. Com 10 mil memórias, a mediana híbrida foi 6,503 ms (intervalo de 95% de 6,381 a 6,652 ms) e a semântica foi 4,757 ms.
+- O controle entre processos Criterion separados falhou nas sete séries iniciais de quatro pares. Em 19 de 28 pares, a dispersão passou de 10% em pelo menos um caso. O máximo híbrido foi 69,34% no Linux ARM64 e 40,07% no Mac. Na reprodução independente no Mac, uma série passou e outra falhou. O agendamento influenciou a latência no Mac. A causa física na VM Linux segue incerta.
+
+Um experimento externo em Linux ARM64 intercalou blocos em processos persistentes na
+mesma CPU lógica. A série longa usou dez pares de 31 blocos, com uma busca de
+aquecimento e 11 cronometradas em cada bloco. As medianas de cada lado e as
+variações calculadas dentro dos pares são estatísticas distintas.
+
+| Busca híbrida top 10 | Mediana A | Mediana B | Variação pareada | B mais rápido |
+|---|---:|---:|---:|---:|
+| Controle do candidato contra si mesmo | 6,364 ms | 6,369 ms | +0,32% | 4/10 |
+| Base → P0–P2 | 6,516 ms | 6,229 ms | −2,53% | 10/10 |
+| P0–P2 → protótipo externo P3 | 6,468 ms | 6,023 ms | −5,13% | 9/10 |
+
+A dispersão máxima A/A foi 4,30% na híbrida e 6,59% entre as três estratégias.
+Uma das duas séries curtas de nove blocos falhou (13,58% no pior caso) e serve
+apenas para diagnóstico. Os dez pares da série longa compartilham processos.
+P3 foi ensaiado apenas na busca exata sem boost. O ganho inclui a mudança de
+snapshot e de fusão junto com a hidratação posterior. P3 permanece fora do PR.
+
+O [job da main após #296](https://github.com/aiconnai/engram/actions/runs/51970218236/job/160683168327)
+mediu 11,293 ms. O [job inicial do PR](https://github.com/aiconnai/engram/actions/runs/52000232098/job/160778500876)
+mediu apenas extração de entidades. A meta de mediana abaixo de 10 ms continua
+pendente em Linux x86-64.
+
+### Correções após a revisão
+
+O [protocolo versionado](../../../benches/README.md#interleaved-fixed-work-blocks)
+compara dois binários e intercala um controle. A tabela acima pertence ao ensaio
+externo anterior, que incluía também P3. Os testes offline dos medidores passam a
+integrar a CI. O teste de paginação cobre janelas que cortam empates dentro do corpus.
+O merge depende de decisão posterior.

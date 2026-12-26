@@ -15,6 +15,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ("hybrid_memories", "semantic_only_memories")
+PHASES = ("keyword", "hybrid", "semantic")
+CONTROL_MAX_SPREAD_PCT = 10.0
 FILTER = "^search_scale/(" + "|".join(CASES) + ")/10000$"
 
 
@@ -108,10 +110,16 @@ def criterion(home, case, threshold):
     if not math.isclose(point, median(times), rel_tol=1e-8):
         raise ValueError(f"median inconsistent with raw samples for {case_id}")
     ci = estimate["confidence_interval"]
-    low, high = [positive(ci[key]) / 1e6 for key in ("lower_bound", "upper_bound")]
-    if low > high or ci["confidence_level"] != 0.95:
+    low_ns, high_ns = [positive(ci[key]) for key in ("lower_bound", "upper_bound")]
+    if low_ns > high_ns or ci["confidence_level"] != 0.95:
         raise ValueError(f"invalid 95% interval for {case_id}")
-    return dict(ms=point / 1e6, ci95_ms=[low, high], target=verdict(low, high, threshold),
+    if not low_ns <= point <= high_ns:
+        raise ValueError(
+            f"median inconsistent with 95% interval for {case_id}: "
+            f"{point / 1e6} ms outside [{low_ns / 1e6}, {high_ns / 1e6}] ms"
+        )
+    ms, low, high = point / 1e6, low_ns / 1e6, high_ns / 1e6
+    return dict(ms=ms, ci95_ms=[low, high], target=verdict(low, high, threshold),
                 sampling=sample["sampling_mode"])
 
 
@@ -137,7 +145,7 @@ def run_arm(directory, binary, settings):
         measured = {s["phase"] for s in phases["statements"] if positive(s["vm_steps"]) and s["plan"]}
         if not {"bm25", "vector"} <= measured:
             raise ValueError("missing SQL trace or step counters")
-        for case in ("keyword", "hybrid", "semantic"):
+        for case in PHASES:
             samples = [s for s in phases["samples"] if s["case"] == case]
             values = [positive(s["ms"]) for s in samples]
             if sorted(s["block"] for s in samples) != list(range(1, 13)):
@@ -161,6 +169,13 @@ def compare(pairs, case):
                       b_at_or_above=verdicts.count("at_or_above"),
                       b_inconclusive=verdicts.count("inconclusive"))
     return result
+
+
+def control_status(mode, spread):
+    """A/B deltas are measurements, not a same-binary stability check."""
+    if mode != "aa":
+        return "not_run"
+    return "passed" if spread <= CONTROL_MAX_SPREAD_PCT else "failed"
 
 
 def write(path, data):
@@ -201,13 +216,17 @@ def run(args):
             write(directory / "run.json", pair[label])
             print(directory.name, pair[label]["hybrid_memories"]["ms"], flush=True)
         pairs.append(pair)
-    cases = CASES + (("keyword", "hybrid", "semantic") if args.phases else ())
+    cases = CASES + (PHASES if args.phases else ())
     results = {case: compare(pairs, case) for case in cases}
-    stable = all(results[key]["max_pair_spread_pct"] <= 10 for key in CASES)
-    passed = args.mode != "aa" or stable
-    write(output / "summary.json", dict(meta=meta, runs=pairs, results=results, control_failed=not passed))
+    for result in results.values():
+        result["control_status"] = control_status(args.mode, result["max_pair_spread_pct"])
+    worst = max(result["max_pair_spread_pct"] for result in results.values())
+    status = control_status(args.mode, worst)
+    failed = None if status == "not_run" else status == "failed"
+    write(output / "summary.json", dict(meta=meta, runs=pairs, results=results,
+                                        control_status=status, control_failed=failed))
     print(json.dumps(results, allow_nan=False, indent=2))
-    return 0 if passed else 1
+    return 1 if failed else 0
 
 
 def parse_args(argv):

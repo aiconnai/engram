@@ -152,6 +152,20 @@ fn ties_follow_the_scalar_scan_before_and_after_analyze() {
 
 /// Both lists contribute, but lexical ties and distinct vector scores visit
 /// the same IDs in different orders. Compare each page at its own RRF window.
+fn lexical_ties(conn: &Connection) -> Vec<(MemoryId, f32)> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.id, bm25(memories_fts) FROM memories_fts fts
+             JOIN memories m ON fts.rowid = m.id WHERE memories_fts MATCH 'needle'
+             ORDER BY bm25(memories_fts)",
+        )
+        .unwrap();
+    stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
 #[test]
 fn both_ranks_keep_their_scores_across_pages() {
     let storage = Storage::open_in_memory().unwrap();
@@ -169,18 +183,7 @@ fn both_ranks_keep_their_scores_across_pages() {
         if analyze {
             conn.execute_batch("ANALYZE").unwrap();
         }
-        let mut stmt = conn
-            .prepare(
-                "SELECT m.id, bm25(memories_fts) FROM memories_fts fts
-             JOIN memories m ON fts.rowid = m.id WHERE memories_fts MATCH 'needle'
-             ORDER BY bm25(memories_fts)",
-            )
-            .unwrap();
-        let lexical: Vec<(i64, f32)> = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
+        let lexical = lexical_ties(&conn);
         assert_eq!(lexical.len(), 3);
         let mut expected = Vec::new();
         for (i, (id, raw)) in lexical.into_iter().enumerate() {
@@ -227,5 +230,142 @@ fn both_ranks_keep_their_scores_across_pages() {
                 .collect();
             assert_eq!(actual, expected[offset as usize..(offset + limit) as usize]);
         }
+    }
+}
+
+/// Pagination with both BM25 and cosine ties must respect the real
+/// `2 * (limit + offset)` per-side RRF fusion window before and after `ANALYZE`.
+#[test]
+fn rrf_fusion_window_truncates_tied_candidates_across_pages() {
+    const QUERY_VECTOR: [f32; 2] = [1.0, 0.0];
+    const PAGES: [(i64, i64); 6] = [(1, 0), (2, 0), (3, 0), (2, 1), (3, 2), (4, 2)];
+
+    let storage = Storage::open_in_memory().unwrap();
+    let conn = storage.connection();
+    // 5 lexical-only (1..=5), 1 semantic-only (6), and 16 dual-tied (7..=22):
+    // 21 lexical-tied, 17 semantic-tied, 16 tied on both sides, 22 total —
+    // all strictly larger than the widest fusion window (2 * (4 + 2) = 12).
+    conn.execute_batch(
+        "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 22)
+         INSERT INTO memories (id, content, has_embedding)
+         SELECT i,
+             CASE WHEN i = 6 THEN 'other' ELSE 'needle' END,
+             CASE WHEN i <= 5 THEN 0 ELSE 1 END
+         FROM s;
+         INSERT INTO embeddings (memory_id, embedding, model, dimensions)
+         SELECT id, x'0000803F00000000', 'm', 2
+         FROM memories
+         WHERE has_embedding = 1;",
+    )
+    .unwrap();
+
+    let mut before = Vec::new();
+    for analyzed in [false, true] {
+        if analyzed {
+            conn.execute_batch("ANALYZE").unwrap();
+        }
+        let lexical = lexical_ties(&conn);
+        let raw = lexical[0].1;
+        assert_eq!(lexical.len(), 21);
+        assert!(lexical.iter().all(|&(_, v)| v.to_bits() == raw.to_bits()));
+        let keyword = 0.5 + 0.5 * (raw.abs() / (1.0 + raw.abs()));
+        // Every eligible vector equals the query. Keep the scalar scan's tie order.
+        let semantic: Vec<MemoryId> = conn
+            .prepare(
+                "SELECT m.id FROM memories m WHERE m.valid_to IS NULL
+                AND m.has_embedding = 1 AND (m.expires_at IS NULL OR m.expires_at > ?1)
+                AND m.memory_type != 'transcript_chunk'
+                AND (m.lifecycle_state IS NULL OR m.lifecycle_state != 'archived')",
+            )
+            .unwrap()
+            .query_map(["2026-01-01T00:00:00+00:00"], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(semantic.len(), 17);
+
+        // Rank against complete lists, applying the cutoff to each contribution
+        // independently. An ID outside one window can still appear via the other.
+        let page = |window: usize, offset: usize, limit: usize| {
+            let mut ranked = Vec::new();
+            for id in 1..=22 {
+                let kw = lexical.iter().take(window).position(|&(key, _)| key == id);
+                let sem = semantic.iter().take(window).position(|&key| key == id);
+                if kw.is_none() && sem.is_none() {
+                    continue;
+                }
+                let score = kw.map_or(0.0_f32, |i| 0.4 / (61.0 + i as f32))
+                    + sem.map_or(0.0_f32, |i| 0.6 / (61.0 + i as f32));
+                ranked.push((
+                    id,
+                    score.to_bits(),
+                    kw.map(|_| keyword.to_bits()),
+                    sem.map(|_| 1.0_f32.to_bits()),
+                ));
+            }
+            ranked.sort_by_key(|&(id, score, _, _)| (std::cmp::Reverse(score), id));
+            ranked[offset..offset + limit].to_vec()
+        };
+
+        let mut affected = false;
+        let mut pages = Vec::new();
+        for (limit, offset) in PAGES {
+            let options = SearchOptions {
+                strategy: Some(SearchStrategy::Hybrid),
+                limit: Some(limit),
+                offset: Some(offset),
+                explain: true,
+                ..Default::default()
+            };
+            let hits = hybrid_search_for_model(
+                &conn,
+                "needle",
+                Some(&QUERY_VECTOR),
+                &options,
+                &SearchConfig::default(),
+                None,
+                Some("m"),
+            )
+            .unwrap();
+            let (limit, offset) = (limit as usize, offset as usize);
+            let window = 2 * (limit + offset);
+            assert!(window < lexical.len() && window < semantic.len());
+            let expected = page(window, offset, limit);
+            let unbounded = page(usize::MAX, offset, limit);
+            affected |= expected
+                .iter()
+                .any(|hit| !unbounded.iter().any(|other| other.0 == hit.0));
+            let actual: Vec<_> = hits
+                .iter()
+                .map(|hit| {
+                    let info = &hit.match_info;
+                    if info.keyword_score.is_some() {
+                        assert_eq!(info.matched_terms, ["needle"]);
+                    } else {
+                        assert!(info.matched_terms.is_empty());
+                    }
+                    (
+                        hit.memory.id,
+                        hit.score.to_bits(),
+                        info.keyword_score.map(f32::to_bits),
+                        info.semantic_score.map(f32::to_bits),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                actual, expected,
+                "analyzed={analyzed}, window={window}, offset={offset}"
+            );
+            pages.push(actual);
+        }
+        if analyzed {
+            assert_eq!(before, pages);
+        } else {
+            before = pages;
+        }
+        assert!(
+            affected,
+            "a missing per-side cutoff must change a visible page"
+        );
     }
 }
