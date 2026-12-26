@@ -6,10 +6,10 @@
 | Active sprint | `Remediação pós-levantamento 2026-10-26` |
 | Active task | `remediation-2026-10-26` |
 | Active plan | `docs/harness/progress/2026-10-26-remediation.md` |
-| Last review | `2026-12-19 — post-review independente pré-tag v0.24.1 (CHANGELOG + channel-matrix + readiness + SPEC; subagente read-only, REVIEW_VERDICT PASS): docs/harness/reviews/2026-12-19-remediation-2026-10-26-v3-post.md (cobre e97b6551..62fd5192 na branch chore/prepare-v0241-notes-and-matrix). Parecer técnico independente, NÃO substitui receipts humanos H1 pendentes.` |
+| Last review | `2026-12-26 — Subagente independente read-only (research, a0213dac..3dfaf277): docs/harness/reviews/2026-12-26-remediation-2026-10-26-post.md. REVIEW_VERDICT PASS (0 issues); parecer de agente, não substitui H1.` |
 | Last sensors | `docs/harness/.sensors-last (verified by sensors.sh verify-current)` |
-| Last commit | `e7c2a50f72f185243d3607931af5dd4d987dff56` |
-| Last live-state check | `Pós-merge #292 (e7c2a50f): referência atualizada após falha estrita com 62fd5192. Validar no candidato com sensors.sh full, verify-current e check-live-state.sh --progress docs/harness/progress.md. Recibos humanos H1 pendentes.` |
+| Last commit | `3dfaf277b1668ccaced219d7bf8379ae3fc556ac` |
+| Last live-state check | `Pós-merge #296 (a0213dac): reconciliação da PR #295 com main; executar sensors.sh full, verify-current e check-live-state.sh --progress docs/harness/progress.md no HEAD final.` |
 
 > Resumo vivo, **≤150 linhas** (task H6). Orçamentos, medição e regras de retenção:
 > [`context-budget.md`](./context-budget.md). O texto anterior deste arquivo foi movido
@@ -23,10 +23,10 @@
   pipeline, claims públicos). [SPEC](./SPEC.md); [plano](./plans/2026-10-26-remediation-plan.md);
   log ativo [`progress/2026-10-26-remediation.md`](./progress/2026-10-26-remediation.md).
 - **Handoff (2026-10-27), ler antes de agir**: [`progress/2026-10-27-remediation-handoff.md`](./progress/2026-10-27-remediation-handoff.md).
-- **Busca vetorial (2026-12-26)** — K1–K4 foram publicados no [PR #296](https://github.com/aiconnai/engram/pull/296) em [`b0c06a0c`](https://github.com/aiconnai/engram/commit/b0c06a0c910896d2aac292c8e15dcaac690c0bd7). No [job Linux](https://github.com/aiconnai/engram/actions/runs/51855656868/job/160318563816), a busca com 10 mil memórias teve medianas de 4,479 ms na híbrida e 3,311 ms na semântica. Esses tempos valem para aquele runner e não medem o ganho isolado das correções. Os seis checks obrigatórios passaram nesse commit. O [log](./progress/2026-10-26-remediation.md#vector-scan-equivalence) registra as validações e os ajustes L1–L2. Merge, release e recibos humanos `H1` continuam pendentes.
-- **Autorização anterior** (owner, chat, 2026-12-19): sobre `main` `e97b6551` (`#291`), abrir PR pré-tag `v0.24.1` movendo `#290`/`#291` para `## [0.24.1] - 2026-12-19` em `CHANGELOG.md` e atualizando `observed_utc` em `channel-matrix.toml` (mantendo `engram-types` em `0.24.0`), validar e **parar antes do merge**.
-- **Limites**: merge do PR em `main` exige todos os checks obrigatórios verdes no `HEAD` exato (nunca `--admin`); sem push de novas tags, criação de GitHub Release ou publicação externa em `crates.io`, `PyPI`, `npm` e `Homebrew` sem aprovação humana separada; receipts humanos `H1` permanecem pendentes (nunca fabricados); sem remoção de branches/worktrees, dados reais ou inferência paga. [Negativo do harness](./WHAT_WE_DONT_DO.md); [Gates](./GATES.md); [SPEC](./SPEC.md).
-- **Última evidência**: PR `#291` (`e97b6551`) + dry-runs `v0.24.1` (`50526643444`/`50526645972`) + [`Pré-tag v0.24.1`](./progress/2026-10-26-remediation.md#pre-tag-v0241-release-hygiene-2026-12-19) (`62fd519`, [post-review v3 PASS](./reviews/2026-12-19-remediation-2026-10-26-v3-post.md)).
+- **Estado**: pré-tag `v0.24.1` (`#292`, `e7c2a50f`), refresh do estado vivo (`#293`, `c87ebf2b`), correções de busca/SDKs (`#294`, `6ec3d717`) e equivalência/reúso de buffer vetorial (`#296`, `a0213dac`) já estão em `main`. Esta branch (`#295`) reconcilia o handoff pós-`#293` sobre `a0213dac`.
+- **Busca vetorial (`#296`, `a0213dac`)**: K1–K4 chegaram em `main` via `b0c06a0c`→`a0213dac`; no [job Linux de `b0c06a0c`](https://github.com/aiconnai/engram/actions/runs/51855656868/job/160318563816) (10 mil memórias), medianas de 4,479 ms (híbrida) e 3,311 ms (semântica) valem para aquele runner e não medem ganho isolado. Log: [`#vector-scan-equivalence`](./progress/2026-10-26-remediation.md#vector-scan-equivalence).
+- **Limites**: reconciliação documental em PR `#295`, **parando antes do merge**. Merge em `main` exige todos os checks obrigatórios verdes no `HEAD` exato (nunca `--admin`); sem tag, GitHub Release, publicação em registries (`crates.io`, `PyPI`, `npm`, `Homebrew`), remoção de branches/worktrees, dados reais ou inferência paga do produto. Recibos humanos `H1` seguem pendentes (nunca fabricados) e pareceres de outro SHA não autorizam merge. [Escopo negativo](./WHAT_WE_DONT_DO.md) · [Gates](./GATES.md) · [SPEC](./SPEC.md).
+- **Última evidência**: [reconciliação pós-`#296`](./progress/2026-10-26-remediation.md#post-296-handoff-reconciliation-2026-12-26); histórico [pós-`#293`](./progress/2026-10-26-remediation.md#pós-merge-293--retomada-e-validação-de-2026-12-25) (`c87ebf2b`, dry-runs `v0.24.1` [Core](https://github.com/aiconnai/engram/actions/runs/51782576857)/[SDKs](https://github.com/aiconnai/engram/actions/runs/51782581095) e [parecer retrospectivo `#293`](./reviews/2026-12-25-remediation-2026-10-26-post.md)) e [`#296`](./progress/2026-10-26-remediation.md#vector-scan-equivalence).
 - **Como retomar**: `bash docs/harness/bin/bootstrap.sh` → leitura obrigatória na ordem de
   `AGENTS.md`/`CLAUDE.md` (inalterada) → este arquivo → active plan →
   `bash docs/harness/bin/doctor.sh`. Seção histórica inteira, sem cortar parágrafo:
@@ -99,8 +99,8 @@ intervalo nem receipt: ver a [nota de proveniência](./reviews/2026-10-14-engram
 
 ## Próximos passos (owner)
 
-- Decisões pendentes: tabela no [plano](./plans/2026-10-26-remediation-plan.md#decisões-pendentes-do-owner). Pilha #244–#262 mesclada no `main` em 2026-10-27; nada foi tagueado, publicado em registries nem removido.
-- `v0.24.0` Core + `v0.7.0` SDKs seguem **preparados** (`CHANGELOG.md`, `channel-matrix.toml`) sem tag nem release; `O2` untrack executado para os 73 `.raw` (histórico Git ainda os contém).
+- Decisões pendentes: tabela no [plano](./plans/2026-10-26-remediation-plan.md#decisões-pendentes-do-owner). A pilha #244–#262 foi integrada em 2026-10-27 sem publicação naquela etapa.
+- A [release de Core v0.24.0](https://github.com/aiconnai/engram/releases/tag/v0.24.0) já existe. O [candidato](../releases/v0.24.1-readiness.md) é Core `v0.24.1` com SDKs Python e TypeScript `0.7.0`: `e7c2a50f` corresponde 1:1 a `## [0.24.1] - 2026-12-19` no `CHANGELOG.md`, enquanto `a0213dac` (`main`) também inclui `#294` e `#296` em `## [Unreleased]`. Decidir o alvo da tag, reconfirmar canais e obter autorização separada antes de publicar. `O2`: os 73 `.raw` saíram do índice, não do histórico.
 - Resumo pós-merge e decisões de 2026-10-14: [registro de revisão](./reviews/2026-10-05-comprehensive-improvement/README.md#owner-decisions--post-merge-waves-56-resolution-2026-10-14), [sumário Waves 5–6](./reviews/2026-10-05-comprehensive-improvement/wave5-6-summary.md).
 
 ## Enforcement do live state
