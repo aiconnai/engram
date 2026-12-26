@@ -149,3 +149,83 @@ fn ties_follow_the_scalar_scan_before_and_after_analyze() {
         }
     }
 }
+
+/// Both lists contribute, but lexical ties and distinct vector scores visit
+/// the same IDs in different orders. Compare each page at its own RRF window.
+#[test]
+fn both_ranks_keep_their_scores_across_pages() {
+    let storage = Storage::open_in_memory().unwrap();
+    let conn = storage.connection();
+    conn.execute_batch(
+        "INSERT INTO memories (id, content, has_embedding) VALUES
+          (1, 'needle', 1), (2, 'needle', 1), (3, 'needle', 1);
+         INSERT INTO embeddings (memory_id, embedding, model, dimensions) VALUES
+          (1, x'000000000000803F', 'm', 2),
+          (2, x'0000803F0000803F', 'm', 2),
+          (3, x'0000803F00000000', 'm', 2);",
+    )
+    .unwrap();
+    for analyze in [false, true] {
+        if analyze {
+            conn.execute_batch("ANALYZE").unwrap();
+        }
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.id, bm25(memories_fts) FROM memories_fts fts
+             JOIN memories m ON fts.rowid = m.id WHERE memories_fts MATCH 'needle'
+             ORDER BY bm25(memories_fts)",
+            )
+            .unwrap();
+        let lexical: Vec<(i64, f32)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(lexical.len(), 3);
+        let mut expected = Vec::new();
+        for (i, (id, raw)) in lexical.into_iter().enumerate() {
+            let score = 0.4_f32 / (61.0 + i as f32) + 0.6_f32 / (64.0 - id as f32);
+            let keyword = 0.5 + 0.5 * (raw.abs() / (1.0 + raw.abs()));
+            let vector = [0.0, 1.0 / 2.0_f32.sqrt(), 1.0][id as usize - 1];
+            expected.push((
+                id,
+                score.to_bits(),
+                Some(keyword.to_bits()),
+                Some(vector.to_bits()),
+            ));
+        }
+        expected.sort_by_key(|&(id, score, _, _)| (std::cmp::Reverse(score), id));
+        for (limit, offset) in [(3, 0), (2, 0), (1, 1), (1, 2)] {
+            let options = SearchOptions {
+                strategy: Some(SearchStrategy::Hybrid),
+                limit: Some(limit),
+                offset: Some(offset),
+                explain: true,
+                ..Default::default()
+            };
+            let hits = hybrid_search_for_model(
+                &conn,
+                "needle",
+                Some(&[1.0, 0.0]),
+                &options,
+                &SearchConfig::default(),
+                None,
+                Some("m"),
+            )
+            .unwrap();
+            let actual: Vec<_> = hits
+                .iter()
+                .map(|hit| {
+                    assert_eq!(hit.match_info.matched_terms, ["needle"]);
+                    (
+                        hit.memory.id,
+                        hit.score.to_bits(),
+                        hit.match_info.keyword_score.map(f32::to_bits),
+                        hit.match_info.semantic_score.map(f32::to_bits),
+                    )
+                })
+                .collect();
+            assert_eq!(actual, expected[offset as usize..(offset + limit) as usize]);
+        }
+    }
+}

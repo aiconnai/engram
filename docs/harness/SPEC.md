@@ -495,3 +495,7 @@ Exigir participação de cada thread na fase posterior à invalidação e confir
 ## Varredura vetorial (2026-12-25)
 
 Reduzir o custo do cenário híbrido com 10 mil memórias preservando a consulta de ranking de `6ec3d717`, os filtros, as pontuações e a ordem de desempate sob as mesmas estatísticas do SQLite. Verificar a ordem e a pontuação final de cada página antes e depois de `ANALYZE`. Limitar o trabalho da varredura e das duas consultas de elegibilidade do HNSW quando as estatísticas estiverem defasadas, inclusive na amostragem com o filtro `tags.exists`. Medir o efeito da reutilização do buffer mantendo a consulta e a leitura dos bytes constantes. O [plano de verificação](./canvas/2026-12-21-search-sdk-fixes.md#vector-scan-equivalence) distingue a meta de 10 ms das medições de cada máquina.
+
+## Busca híbrida com 10 mil memórias (2026-12-26)
+
+Comparar com `a0213dac` em pares no mesmo host, controlar a variação com o mesmo binário e distinguir a mudança relativa da meta de mediana inferior a 10 ms. Manter a ordem e as pontuações de cada página ao calcular a norma uma vez por consulta e carregar o conteúdo dos finalistas BM25 no mesmo snapshot. A hidratação após a fusão fica restrita ao experimento externo.

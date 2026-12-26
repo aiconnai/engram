@@ -2,21 +2,15 @@
 //!
 //! Uses SQLite FTS5 with BM25 ranking for high-quality keyword search.
 
-use std::collections::HashMap;
-
+use super::hydration::load_memories_with_tags;
 use super::with_read_snapshot;
 use chrono::Utc;
-use rusqlite::{params_from_iter, Connection};
+use rusqlite::Connection;
 
-use crate::error::Result;
+use crate::error::{EngramError, Result};
 use crate::storage::filter::{parse_filter, SqlBuilder};
-use crate::storage::queries::memory_from_row;
 use crate::text_util::{ceil_char_boundary, floor_char_boundary};
 use crate::types::{MatchInfo, Memory, MemoryId, MemoryScope, SearchStrategy};
-
-/// Memories whose tags are loaded per SQL statement (well below SQLite's
-/// variable limit).
-const TAG_BATCH: usize = 500;
 
 /// BM25 search result with score
 #[derive(Debug)]
@@ -174,21 +168,11 @@ pub fn bm25_search_complete_with_options(
     let escaped_query = escape_fts5_query(query);
     let now = Utc::now().to_rfc3339();
 
-    // Note: snippet() is not available with external content FTS5 tables
-    // We generate highlights manually from the content instead
-    // NOTE: Columns must match what memory_from_row() reads. Missing columns
-    // here trigger silent defaults (e.g. workspace -> "default", tier ->
-    // "permanent", lifecycle_state -> Active) instead of panicking, which
-    // historically masked wrong values in BM25 results (issue #10).
+    // Keep the original join and tie order. Sorting wide payloads for every
+    // FTS match is unnecessary: only rows surviving LIMIT need hydration.
     let mut sql = String::from(
         r#"
-        SELECT
-            m.id, m.content, m.memory_type, m.importance, m.access_count,
-            m.created_at, m.updated_at, m.last_accessed_at, m.owner_id,
-            m.visibility, m.version, m.has_embedding, m.metadata,
-            m.scope_type, m.scope_id, m.expires_at,
-            m.workspace, m.tier, m.lifecycle_state, m.summary_of_id,
-            bm25(memories_fts) as score
+        SELECT m.id, bm25(memories_fts) as score
         FROM memories_fts fts
         JOIN memories m ON fts.rowid = m.id
         WHERE memories_fts MATCH ? AND m.valid_to IS NULL
@@ -322,44 +306,30 @@ pub fn bm25_search_complete_with_options(
     Ok(results)
 }
 
-/// Run the ranked query, then attach tags with one statement per [`TAG_BATCH`]
-/// rows. Keeps the row order; no rows means no tag statement.
+/// Both phases run in the caller's read snapshot. A batch lookup may
+/// return rows in any order, so reconstruct the original BM25 order.
 fn load_scored_memories(
     conn: &Connection,
     sql: &str,
     params: &[&dyn rusqlite::ToSql],
 ) -> Result<Vec<(Memory, f32)>> {
     let mut stmt = conn.prepare(sql)?;
-    let mut scored = stmt
+    let ranked = stmt
         .query_map(params, |row| {
-            let memory = memory_from_row(row)?;
-            let score: f32 = row.get("score")?;
-            Ok((memory, score))
+            Ok((row.get::<_, MemoryId>(0)?, row.get::<_, f32>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    for batch in scored.chunks_mut(TAG_BATCH) {
-        // `load_tags` has no ORDER BY: it walks the (memory_id, tag_id) primary
-        // key, so its tags come out by tag ID. State that order explicitly here.
-        let placeholders = vec!["?"; batch.len()].join(", ");
-        let mut tag_stmt = conn.prepare(&format!(
-            "SELECT mt.memory_id, t.name FROM memory_tags mt
-             JOIN tags t ON t.id = mt.tag_id
-             WHERE mt.memory_id IN ({placeholders})
-             ORDER BY mt.memory_id, mt.tag_id"
-        ))?;
-        let ids = batch.iter().map(|(memory, _)| memory.id);
-        let mut tag_rows = tag_stmt.query(params_from_iter(ids))?;
-        let mut tags: HashMap<MemoryId, Vec<String>> = HashMap::with_capacity(batch.len());
-        while let Some(row) = tag_rows.next()? {
-            tags.entry(row.get(0)?).or_default().push(row.get(1)?);
-        }
-        for (memory, _) in batch {
-            memory.tags = tags.remove(&memory.id).unwrap_or_default();
-        }
-    }
-
-    Ok(scored)
+    let ids: Vec<_> = ranked.iter().map(|&(id, _)| id).collect();
+    let mut memories = load_memories_with_tags(conn, &ids)?;
+    ranked
+        .into_iter()
+        .map(|(id, score)| {
+            let memory = memories.remove(&id).ok_or_else(|| {
+                EngramError::Search(format!("BM25 finalist {id} missing from the read snapshot"))
+            })?;
+            Ok((memory, score))
+        })
+        .collect()
 }
 
 /// Phrase search using FTS5 phrase queries
@@ -846,7 +816,8 @@ mod tests {
         use rusqlite::trace::{TraceEvent, TraceEventCodes};
 
         use super::super::*;
-        use crate::storage::queries::load_tags;
+        use crate::search::hydration::HYDRATION_CHUNK;
+        use crate::storage::queries::{load_tags, memory_from_row};
         use crate::storage::Storage;
         use crate::types::{StorageConfig, StorageMode};
 
@@ -918,7 +889,7 @@ mod tests {
             let storage = Storage::open_in_memory().unwrap();
             storage
                 .with_transaction(|conn| {
-                    for i in 0..=TAG_BATCH {
+                    for i in 0..=HYDRATION_CHUNK {
                         // Neighbouring rows differ, so a misassigned tag shows up.
                         let own = format!("own-{}", i % 7);
                         insert_tagged(conn, "needle in a haystack", &["bulk", &own]);
@@ -927,7 +898,7 @@ mod tests {
                 })
                 .unwrap();
 
-            for (limit, batches) in [(20, 1), (TAG_BATCH, 1), (TAG_BATCH + 1, 2)] {
+            for (limit, batches) in [(20, 1), (HYDRATION_CHUNK, 1), (HYDRATION_CHUNK + 1, 2)] {
                 let (hits, statements) = traced(&storage, |conn| {
                     bm25_search(conn, "needle", limit as i64, false).unwrap()
                 });
@@ -937,8 +908,88 @@ mod tests {
                     batches,
                     "limit {limit}"
                 );
+                assert_eq!(
+                    count_containing(&statements, "FROM memories m WHERE m.id IN"),
+                    batches
+                );
+                assert_eq!(count_containing(&statements, "SELECT m.id, bm25("), 1);
                 assert!(hits.iter().all(|hit| hit.memory.tags.len() == 2));
                 assert_tags_match_load_tags(&storage.connection(), &hits);
+            }
+        }
+
+        #[test]
+        fn tied_finalists_match_wide_projection_before_and_after_analyze() {
+            let storage = Storage::open_in_memory().unwrap();
+            let conn = storage.connection();
+            for i in 0..=HYDRATION_CHUNK {
+                let id = insert_tagged(&conn, "needle in a haystack", &["second", "first"]);
+                conn.execute(
+                    "UPDATE memories SET workspace = ?1, metadata = ?2 WHERE id = ?3",
+                    params![
+                        if i % 3 == 0 { "other" } else { "team" },
+                        format!(r#"{{"n":{i}}}"#),
+                        id
+                    ],
+                )
+                .unwrap();
+            }
+            for analyze in [false, true] {
+                if analyze {
+                    conn.execute_batch("ANALYZE").unwrap();
+                }
+                for limit in [
+                    -1,
+                    0,
+                    1,
+                    20,
+                    HYDRATION_CHUNK as i64,
+                    HYDRATION_CHUNK as i64 + 1,
+                ] {
+                    for workspace in [None, Some("team")] {
+                        let actual = bm25_search_complete_with_options(
+                            &conn, "needle", limit, true, None, None, false, false, workspace,
+                            None, None, None, None, None,
+                        )
+                        .unwrap();
+                        // Frozen pre-split projection, including its implicit tie order.
+                        let mut sql = String::from("SELECT m.id,m.content,m.memory_type,m.importance,m.access_count,
+                            m.created_at,m.updated_at,m.last_accessed_at,m.owner_id,m.visibility,
+                            m.version,m.has_embedding,m.metadata,m.scope_type,m.scope_id,m.expires_at,
+                            m.workspace,m.tier,m.lifecycle_state,m.summary_of_id,bm25(memories_fts) AS score
+                            FROM memories_fts fts JOIN memories m ON fts.rowid=m.id
+                            WHERE memories_fts MATCH 'needle' AND m.valid_to IS NULL
+                            AND (m.expires_at IS NULL OR m.expires_at > ?1)
+                            AND m.memory_type != 'transcript_chunk' AND (m.lifecycle_state IS NULL OR m.lifecycle_state != 'archived')");
+                        if workspace.is_some() {
+                            sql.push_str(" AND m.workspace = 'team'");
+                        }
+                        sql.push_str(" ORDER BY bm25(memories_fts) LIMIT ?2");
+                        let mut stmt = conn.prepare(&sql).unwrap();
+                        let mut rows = stmt.query(params![Utc::now().to_rfc3339(), limit]).unwrap();
+                        for hit in actual {
+                            let row = rows.next().unwrap().unwrap();
+                            let mut memory = memory_from_row(row).unwrap();
+                            memory.tags = load_tags(&conn, memory.id).unwrap();
+                            let raw: f32 = row.get("score").unwrap();
+                            let expected = 0.5 + 0.5 * (raw.abs() / (1.0 + raw.abs()));
+                            assert_eq!(hit.score.to_bits(), expected.to_bits());
+                            assert_eq!(
+                                serde_json::to_value(&hit.memory).unwrap(),
+                                serde_json::to_value(&memory).unwrap()
+                            );
+                            assert_eq!(
+                                hit.matched_terms,
+                                extract_matched_terms("needle", &memory.content)
+                            );
+                            assert_eq!(
+                                hit.highlights,
+                                generate_highlights("needle", &memory.content)
+                            );
+                        }
+                        assert!(rows.next().unwrap().is_none());
+                    }
+                }
             }
         }
 
@@ -1032,7 +1083,7 @@ mod tests {
         }
 
         #[test]
-        fn tags_come_from_the_snapshot_that_ranked_the_rows() {
+        fn payload_and_tags_come_from_the_snapshot_that_ranked_the_rows() {
             let dir = tempfile::tempdir().unwrap();
             let config = StorageConfig {
                 db_path: dir.path().join("bm25.db").to_string_lossy().to_string(),
@@ -1049,7 +1100,7 @@ mod tests {
                 .with_transaction(|conn| Ok(insert_tagged(conn, "needle", &["before"])))
                 .unwrap();
 
-            // Commit from a second connection right before the tags are read.
+            // Commit from a second connection between ranking and loading any payload.
             let committed = Arc::new(AtomicBool::new(false));
             let flag = Arc::clone(&committed);
             let mut conn = reader.connection();
@@ -1059,10 +1110,12 @@ mod tests {
                     let TraceEvent::Stmt(_, sql) = event else {
                         return;
                     };
-                    if !sql.contains("memory_tags") || flag.load(Ordering::SeqCst) {
+                    if !sql.contains("FROM memories m WHERE m.id IN") || flag.load(Ordering::SeqCst)
+                    {
                         return;
                     }
                     let result = writer.with_transaction(|conn| {
+                        conn.execute("UPDATE memories SET content = 'edited' WHERE id = ?1", [id])?;
                         conn.execute("DELETE FROM memory_tags WHERE memory_id = ?1", [id])?;
                         Ok(())
                     });
@@ -1076,12 +1129,13 @@ mod tests {
 
             assert!(
                 committed.load(Ordering::SeqCst),
-                "the other connection must commit between the rows and the tags"
+                "the other connection must commit between ranking and hydration"
             );
+            assert_eq!(during[0].memory.content, "needle");
             assert_eq!(during[0].memory.tags, ["before"]);
             assert!(conn.is_autocommit(), "the read snapshot must be closed");
 
-            let after = bm25_search(&conn, "needle", 5, false).unwrap();
+            let after = bm25_search(&conn, "edited", 5, false).unwrap();
             assert!(after[0].memory.tags.is_empty());
         }
 

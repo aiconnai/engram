@@ -18,6 +18,7 @@ mod fuzzy;
 pub mod hnsw;
 pub mod hnsw_sync;
 mod hybrid;
+mod hydration;
 mod metadata;
 pub mod mmr;
 mod rerank;
