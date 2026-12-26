@@ -39,6 +39,10 @@ export class SearchResource extends BaseResource {
 
   /**
    * Search memories using hybrid search (BM25 + vector + fuzzy).
+   *
+   * Resolves to the raw MCP envelope. `JSON.parse(envelope.content[0].text)`
+   * yields {@link SearchPayload}: a `SearchResult[]`, or a `SearchResponse`
+   * object when `explain` is true.
    */
   async search(query: string, options?: SearchOptions): Promise<unknown> {
     const params: Record<string, unknown> = {
@@ -55,6 +59,19 @@ export class SearchResource extends BaseResource {
     if (options?.includeArchived !== undefined)
       params.include_archived = options.includeArchived;
     if (options?.global !== undefined) params.global = options.global;
+    if (options?.minScore !== undefined) params.min_score = options.minScore;
+    if (options?.includeTranscripts !== undefined)
+      params.include_transcripts = options.includeTranscripts;
+    if (options?.strategy !== undefined) params.strategy = options.strategy;
+    if (options?.explain !== undefined) params.explain = options.explain;
+    if (options?.skipCache !== undefined) params.skip_cache = options.skipCache;
+    if (options?.rerank !== undefined) params.rerank = options.rerank;
+    if (options?.rerankStrategy !== undefined)
+      params.rerank_strategy = options.rerankStrategy;
+    if (options?.policyRerank !== undefined)
+      params.policy_rerank = options.policyRerank;
+    if (options?.policyExplain !== undefined)
+      params.policy_explain = options.policyExplain;
     return this.caller.mcpCall("memory_search", params);
   }
 

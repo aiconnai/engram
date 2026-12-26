@@ -43,6 +43,23 @@ pub use vector::*;
 
 use crate::types::SearchStrategy;
 
+/// Run several reads against one SQLite snapshot. An open transaction already
+/// provides it and stays under the caller's control. DEFERRED never takes the
+/// write lock, so searches do not contend with writers.
+fn with_read_snapshot<T>(
+    conn: &rusqlite::Connection,
+    read: impl FnOnce() -> crate::error::Result<T>,
+) -> crate::error::Result<T> {
+    if !conn.is_autocommit() {
+        return read();
+    }
+    let snapshot =
+        rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Deferred)?;
+    let output = read()?;
+    snapshot.commit()?;
+    Ok(output)
+}
+
 /// Analyze query to determine optimal search strategy (RML-898)
 pub fn select_search_strategy(query: &str) -> SearchStrategy {
     let query = query.trim();
@@ -186,15 +203,29 @@ fn vector_metric_str(metric: VectorMetric) -> &'static str {
 }
 
 pub(crate) fn decode_embedding_blob(bytes: &[u8], expected_dim: usize) -> Option<Vec<f32>> {
+    let mut vector = Vec::new();
+    decode_embedding_into(bytes, expected_dim, &mut vector)?;
+    Some(vector)
+}
+
+/// [`decode_embedding_blob`] into a buffer that a scan reuses across rows.
+///
+/// The buffer is cleared first, so a rejected blob never exposes earlier data.
+fn decode_embedding_into<'a>(
+    bytes: &[u8],
+    expected_dim: usize,
+    buffer: &'a mut Vec<f32>,
+) -> Option<&'a [f32]> {
+    buffer.clear();
     if bytes.len() != expected_dim.checked_mul(4)? {
         return None;
     }
-    let mut vector = Vec::with_capacity(expected_dim);
-    for chunk in bytes.chunks_exact(4) {
-        let arr: [u8; 4] = chunk.try_into().ok()?;
-        vector.push(f32::from_le_bytes(arr));
-    }
-    (vector.len() == expected_dim).then_some(vector)
+    buffer.extend(
+        bytes
+            .chunks_exact(4)
+            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])),
+    );
+    Some(buffer.as_slice())
 }
 
 fn replay_hnsw_internal(
@@ -536,6 +567,27 @@ mod tests {
             ..SearchConfig::default()
         };
         assert!(opted_in.hnsw_enabled, "HNSW stays available via config");
+    }
+
+    #[test]
+    fn reused_decode_buffer_never_exposes_the_previous_vector() {
+        let bytes_of =
+            |vector: &[f32]| -> Vec<u8> { vector.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let mut buffer = Vec::new();
+        for vector in [[1.5_f32, -2.0], [-0.0, f32::MIN_POSITIVE]] {
+            let bytes = bytes_of(&vector);
+            let decoded = decode_embedding_into(&bytes, 2, &mut buffer).unwrap();
+            assert_eq!(bytes_of(decoded), bytes);
+
+            // Empty, truncated, one component short and one too many.
+            for length in [0, 7, 4, 12] {
+                let rejected = vec![1_u8; length];
+                assert!(decode_embedding_into(&rejected, 2, &mut buffer).is_none());
+                assert!(buffer.is_empty(), "length {length}");
+            }
+        }
+        assert!(decode_embedding_into(&[], usize::MAX, &mut buffer).is_none());
+        assert!(decode_embedding_into(&[], 0, &mut buffer).is_some_and(|v| v.is_empty()));
     }
 
     #[test]

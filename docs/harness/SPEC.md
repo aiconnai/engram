@@ -473,3 +473,25 @@ Após o merge da PR `#290` (`2cda17b1`) em `main` e dry-runs verdes de `v0.24.1`
 Após o merge da PR `#291` (`e97b6551`) em `main` e dry-runs verdes de `v0.24.1` (`50526643444`, `50526645972`), o owner autorizou (`1`, chat, `2026-12-19`) abrir PR rápida pré-tag sobre `origin/main` (`e97b6551`), validando e parando antes do merge:
 - **Escopo autorizado**: mover as entregas de `#290` e `#291` de `## [Unreleased]` para `## [0.24.1] - 2026-12-19` em `CHANGELOG.md` (incluindo entrada em `Version History`), atualizar `observed_utc` em `docs/releases/channel-matrix.toml` via `bump-version.py --refresh-matrix` (após re-observação read-only dos canais), reconciliar `docs/releases/v0.24.1-readiness.md` e manter `crates/engram-types/Cargo.toml` em `0.24.0`.
 - **Fora de escopo / pendências preservadas**: código Rust, manifests, lockfiles, SDKs, workflows, `docs/harness/bin/*`, merge em `main`, assinatura/push da tag `v0.24.1`, criação de GitHub Release, publicação externa em `crates.io`/PyPI/npm/Homebrew e receipts humanos `H1` permanecem **excluídos/pendentes** (nunca fabricados).
+
+## Busca e SDKs (2026-12-21)
+
+O owner solicitou correções no ranking, paginação, cache, seleção vetorial e contratos MCP e SDK, incluindo a simulação de manutenção. O [canvas de busca](./canvas/2026-12-21-search-sdk-fixes.md) registra os limites de paginação e o custo da busca filtrada. Commit, push da branch e abertura de PR dependem de revisão independente Sonnet 5.6 medium e CI verde. Merge, tag e release ficam fora do escopo.
+
+A paginação até 200 resultados deve manter a ordem para a mesma consulta, filtros e limite enquanto a listagem estiver no cache. Somente a primeira página pode adotar a ordem de uma consulta semelhante. Validar também deslocamentos que não sejam múltiplos do limite.
+
+Na revisão de b87f0ffe, limitar o volume de resultados em cache e preservar a validade original de listagens adotadas. Um feedback negativo deve descartar a adoção. Considerar a seletividade na escolha de HNSW, reconhecer nomes após ponto inicial e preservar a proximidade entre dois scores positivos. Registrar e testar a correção de travessia no DuckDB.
+
+Após feedback negativo, uma listagem rejeitada não deve voltar por similaridade alta durante sua validade. O ranking deve distinguir .NET de net nas duas direções e reconhecer nomes em .github/workflows e .env. Comparar a normalização atual com min-max nos dois conjuntos rotulados de recuperação, mantendo as demais condições fixas.
+
+Uma escrita entre a adoção e o feedback negativo deve preservar a associação com a consulta. A limpeza automática de memórias deve invalidar resultados e preservar rejeições até a expiração original, dentro dos limites do histórico. Testar nomes e aliases compostos com .NET e manter a normalização de scores.
+
+Ao atingir a capacidade do histórico de adoções ou rejeições, incluir o registro recebido na escolha do primeiro a expirar. Testar a preservação do feedback no ciclo periódico do servidor e forçar a invalidação entre adoção e feedback no teste concorrente.
+
+Em cada histórico cheio, descartar primeiro o registro mais antigo entre os que expiram juntos, sem renovar a validade original. Verificar o agendamento da limpeza, o caminho sem HNSW e a preservação do cache em caso de erro. Testar a disputa pela mesma consulta após invalidação e limitar as tentativas nos testes concorrentes.
+
+Exigir participação de cada thread na fase posterior à invalidação e confirmar que a espera da limpeza termina normalmente no encerramento. Vincular o ID da memória como parâmetro nas duas preparações de expiração.
+
+## Varredura vetorial (2026-12-25)
+
+Reduzir o custo do cenário híbrido com 10 mil memórias preservando a consulta de ranking de `6ec3d717`, os filtros, as pontuações e a ordem de desempate sob as mesmas estatísticas do SQLite. Verificar a ordem e a pontuação final de cada página antes e depois de `ANALYZE`. Limitar o trabalho da varredura e das duas consultas de elegibilidade do HNSW quando as estatísticas estiverem defasadas, inclusive na amostragem com o filtro `tags.exists`. Medir o efeito da reutilização do buffer mantendo a consulta e a leitura dos bytes constantes. O [plano de verificação](./canvas/2026-12-21-search-sdk-fixes.md#vector-scan-equivalence) distingue a meta de 10 ms das medições de cada máquina.

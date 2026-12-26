@@ -1018,3 +1018,55 @@ A #292 (`e7c2a50f`) integrou a preparação pré-tag; a #293 (`c365c07c` → `c8
 
 - **Base validada:** `c87ebf2b`. Sensores completos, `verify-current`, live-state estrito e `make ci` passaram localmente. O clone começou limpo. Na verificação estrita, `worktree_status=dirty` correspondia apenas a `docs/harness/.sensors-last` e `docs/harness/.sensors-log` gerados pelo próprio gate. HEAD e digest de fontes permaneceram estáveis. Dry-runs Core `51782576857` e SDKs `51782581095` passaram nesse mesmo commit, sem publicação.
 - **Mandato desta rodada** (Ronaldo, chat, 2026-12-25): validar a main, corrigir a documentação local, rodar os gates, pedir revisão independente ao Claude Code Sonnet em modo somente leitura, preparar o H1 e repetir os dry-runs da v0.24.1. Não estender esta autorização a rodadas futuras. O H1 requer atestação pessoal. Sem push, merge, tag ou publicação. Não transferir evidência da base para o candidato.
+
+## search-sdk-fixes
+
+Em 2026-12-21, sobre `e7c2a50f`, o owner solicitou revisão independente Sonnet 5.6 medium e CI antes de commit, push e PR. O [canvas](../canvas/2026-12-21-search-sdk-fixes.md) cobre ranking, paginação, cache, varredura vetorial, contratos dos SDKs e simulação de garden. O primeiro parecer estático aprovou a árvore `551392df` com observações. A revisão motivou registro no changelog, compatibilidade de limite nulo e eliminação de leituras de conteúdo e tags descartadas durante a ampliação de candidatos HNSW. Revalidar a árvore final antes de publicar. Sem merge ou release.
+
+Em 2026-12-22 o responsável pediu correções no PR #294 após a revisão comercial, com benchmarks e CI completa antes de commit e push na mesma branch. A revisão abrange também as advertências do SDK Python e os limites inválidos de scope_search. Sem merge ou release.
+
+O parecer sobre b87f0ffe apontou sete itens. O responsável solicitou a correção de todos no PR #294 e nova execução dos benchmarks e da CI completa. O canvas registra o motivo da exceção local do DuckDB e os cenários de regressão.
+
+O parecer sobre 3f4f3b58 motivou a correção da readopção após feedback negativo (D) e de nomes pontuados (E). Para F, o responsável solicitou uma comparação quantitativa de qualidade e nova execução dos benchmarks e da CI completa antes de commit e push no PR #294. Sem merge ou release.
+
+Na revisão de be0805ad, uma escrita antes do feedback (D1) e a limpeza automática após o feedback (D2) permitiram reutilizar resultados rejeitados. O responsável solicitou corrigir ambos, ampliar os testes de nomes compostos em E e manter F. Commit e push no PR #294 dependem dos benchmarks e da CI completa.
+
+A revisão de 2a8a1513 pediu cobertura do ciclo periódico do servidor (G1), retenção por validade restante nos dois históricos (G2) e uma invalidação garantida no teste concorrente (G3). Validar benchmarks e CI completa antes de commit e push no PR #294.
+
+A revisão de a16943ec motivou os testes do agendamento e das falhas de limpeza (H1), o desempate por ordem de registro (H2), a disputa pela mesma chave após invalidação (H3) e o limite de tentativas (H4). O responsável pediu benchmarks e CI completa antes do commit e push no PR #294.
+
+A revisão de H1–H4 demonstrou dois falsos positivos. O teste de concorrência podia esgotar as tentativas antes da invalidação e o teste de encerramento aceitava uma thread em pânico. O responsável pediu corrigir ambos e parametrizar o SQL de preparação. Validar H1–H4 e I1–I3 juntos antes de commit e push no PR #294.
+
+## vector-scan-equivalence
+
+O PR #294 foi integrado em `6ec3d717`. Na [CI da main](https://github.com/aiconnai/engram/actions/runs/51810240929/job/160173320615), a busca híbrida com 10 mil memórias registrou mediana de 10,205 ms. A revisão de `844b2628` no [PR #296](https://github.com/aiconnai/engram/pull/296) identificou mudanças na ordem dos empates após `ANALYZE` (J1) e varreduras repetidas com estatísticas desatualizadas (J2). A correção em `0e8d229d` restaurou a subconsulta de ranking da base e passou a buscar os vetores por chave primária nas duas consultas de elegibilidade do HNSW. A leitura emprestada dos bytes, os índices de coluna e o buffer reutilizável foram mantidos. O [registro de riscos](../canvas/2026-12-21-search-sdk-fixes.md#vector-scan-equivalence) relaciona cada risco à mitigação e aos testes (J3). Nessa revisão, reutilizar o buffer poupou 9.999 alocações em 10 mil vetores válidos. A contribuição isolada para a latência ficou inconclusiva.
+
+A revisão de `0e8d229d` mostrou que `tags.exists` ainda podia levar a amostragem a varrer `memories` repetidamente. As correções K1–K4 foram concluídas e publicadas no PR #296, em [`b0c06a0c`](https://github.com/aiconnai/engram/commit/b0c06a0c910896d2aac292c8e15dcaac690c0bd7).
+
+- **K1.** A amostragem passou a buscar as memórias por chave primária. No ensaio com estatísticas antigas e 1.024 IDs, os passos de varredura completa caíram de 5.121.861 em `0e8d229d` para zero, com a mesma contagem. Filtros por nome de tag ainda podem varrer as tabelas de tags quando as estatísticas estão defasadas.
+- **K2.** O título e a descrição do PR refletem a implementação e as medições de cada revisão.
+- **K3.** Os testes das páginas de empates comparam também os bits da pontuação final com uma referência independente.
+- **K4.** A análise de custo separa a seleção das memórias da classificação dos vetores.
+
+O benchmark sintético busca dez resultados em 10 mil memórias em RAM, com 64 dimensões. A tabela traz as medianas do Criterion no Linux da CI.
+
+| Revisão | Híbrida (ms) | Semântica (ms) |
+|---|---:|---:|
+| [`6ec3d717`, main](https://github.com/aiconnai/engram/actions/runs/51810240929/job/160173320615) | 10,205 | 8,360 |
+| [`0e8d229d`, antes de K1–K4](https://github.com/aiconnai/engram/actions/runs/51848699858/job/160296204149) | 5,720 | 4,349 |
+| [`b0c06a0c`, com K1–K4](https://github.com/aiconnai/engram/actions/runs/51855656868/job/160318563816) | 4,479 | 3,311 |
+
+Cada linha mede uma revisão no runner que a executou. As execuções não foram pareadas no mesmo host, e operações sem mudança de código também ficaram mais rápidas. A diferença entre as linhas não mede o ganho isolado do código. O benchmark não usa HNSW nem filtro de tags e, por isso, não exercita K1. A meta de 10 ms já era atendida em `0e8d229d`.
+
+Em `b0c06a0c`, os seis checks obrigatórios passaram. O GitHub registrou 27 verificações bem-sucedidas e 14 puladas pelas condições do fluxo. A CI local também passou, com 2.717 testes na configuração obrigatória e 2.855 com todos os recursos habilitados. A comparação com a base manteve ordem, conteúdo e pontuações em 336 casos.
+
+A revisão independente de `b0c06a0c` identificou dois ajustes de documentação. A [orientação de reversão](../canvas/2026-12-21-search-sdk-fixes.md#vector-scan-equivalence) agora cobre todo o PR (L1). Este registro e o [resumo de retomada](../progress.md) documentam as correções e as medições concluídas (L2). O PR permanece aberto. Merge, release e recibos humanos `H1` continuam pendentes.
+
+## post-296-handoff-reconciliation-2026-12-26
+
+Após `#293` (`c87ebf2b`), foram integrados em `main` os PRs `#294` (`6ec3d717`, busca/ranking/paginação/SDKs) e `#296` (`a0213dac`, equivalência e reúso de buffer vetorial; a seção anterior preserva o snapshot de quando `#296` ainda estava em revisão em `b0c06a0c`).
+
+- **Reconciliação da PR `#295`:** branch `codex/engram-post293-handoff` (`d3bb8bb6`) reconciliada por merge normal (sem rebase nem force-push) sobre `origin/main` `a0213dac116c4b7fec5691c93bf8788e44aece28`, preservando o [parecer retrospectivo `#293`](../reviews/2026-12-25-remediation-2026-10-26-post.md) e todo o histórico de `#292`, `#293`, `#294` e `#296`. Somente documentação de harness foi ajustada; nenhum código Rust, manifesto, SDK, workflow ou `CHANGELOG.md` foi alterado pela reconciliação.
+- **Estado de release (`v0.24.0` vs `v0.24.1`):** a release publicada continua sendo Core `v0.24.0` (`f4be2c40`). O commit `e7c2a50f` (`#292`) corresponde 1:1 a `## [0.24.1] - 2026-12-19` no `CHANGELOG.md`, enquanto `a0213dac` (`main`) também inclui `#294` e `#296` em `## [Unreleased]`. A tag/release `v0.24.1` e o alvo exato (`e7c2a50f` vs `a0213dac`) aguardam decisão separada do owner.
+- **Limites mantidos:** parar antes do merge da PR `#295`; sem tag, GitHub Release, publicação em registries ou remoção de branches/worktrees. Recibos humanos `H1` seguem pendentes e nunca são fabricados.
+

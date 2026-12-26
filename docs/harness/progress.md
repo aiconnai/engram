@@ -6,10 +6,10 @@
 | Active sprint | `Remediação pós-levantamento 2026-10-26` |
 | Active task | `remediation-2026-10-26` |
 | Active plan | `docs/harness/progress/2026-10-26-remediation.md` |
-| Last review | `2026-12-25 — Claude Code Sonnet, revisão retrospectiva da #293 (e7c2a50f..c365c07c): docs/harness/reviews/2026-12-25-remediation-2026-10-26-post.md. REVIEW_VERDICT PASS com ressalva LOW na retomada; não cobre este ajuste nem substitui H1.` |
+| Last review | `2026-12-25 — Claude Code Sonnet, revisão retrospectiva da #293 (e7c2a50f..c365c07c): docs/harness/reviews/2026-12-25-remediation-2026-10-26-post.md. REVIEW_VERDICT PASS com ressalva LOW na retomada; não cobre esta reconciliação nem substitui H1.` |
 | Last sensors | `docs/harness/.sensors-last (verified by sensors.sh verify-current)` |
-| Last commit | `c87ebf2b01da2c38bfd9e424835c16387bb6a890` |
-| Last live-state check | `Pós-merge #293 (c87ebf2b): sensors.sh full, verify-current e check-live-state.sh --progress docs/harness/progress.md passaram nessa base. Revalidar em cada novo SHA.` |
+| Last commit | `a0213dac116c4b7fec5691c93bf8788e44aece28` |
+| Last live-state check | `Pós-merge #296 (a0213dac): reconciliação da PR #295 com main; executar sensors.sh full, verify-current e check-live-state.sh --progress docs/harness/progress.md no HEAD final.` |
 
 > Resumo vivo, **≤150 linhas** (task H6). Orçamentos, medição e regras de retenção:
 > [`context-budget.md`](./context-budget.md). O texto anterior deste arquivo foi movido
@@ -23,9 +23,10 @@
   pipeline, claims públicos). [SPEC](./SPEC.md); [plano](./plans/2026-10-26-remediation-plan.md);
   log ativo [`progress/2026-10-26-remediation.md`](./progress/2026-10-26-remediation.md).
 - **Handoff (2026-10-27), ler antes de agir**: [`progress/2026-10-27-remediation-handoff.md`](./progress/2026-10-27-remediation-handoff.md).
-- **Estado**: a preparação [pré-tag](./progress/2026-10-26-remediation.md#pre-tag-v0241-release-hygiene-2026-12-19) já foi integrada (#292, `e7c2a50f`), seguida da correção do estado vivo (#293, `c87ebf2b`). A autorização de 2026-12-19 para abrir a PR é histórica.
-- **Limites**: nesta rodada (Ronaldo, chat, 2026-12-25), somente validação, documentação local, revisão independente, preparo do H1 e dry-runs. Sem push, merge, tag, release, publicação em registries ou atualização do Homebrew. H1 pendente do operador; não reutilizar pareceres ou recibos de outro SHA. Sem remoção de branches/worktrees, dados reais ou inferência paga do produto. [Escopo negativo](./WHAT_WE_DONT_DO.md) · [Gates](./GATES.md) · [SPEC](./SPEC.md).
-- **Última evidência**: em `c87ebf2b`, `make ci` e sensores completos passaram. Apenas os registros gerados pelos sensores ficaram modificados (ver [registro pós-merge](./progress/2026-10-26-remediation.md#pós-merge-293--retomada-e-validação-de-2026-12-25)). Dry-runs `v0.24.1`: [Core](https://github.com/aiconnai/engram/actions/runs/51782576857) e [SDKs](https://github.com/aiconnai/engram/actions/runs/51782581095) passaram sem publicação. Não validam commits posteriores.
+- **Estado**: pré-tag `v0.24.1` (`#292`, `e7c2a50f`), refresh do estado vivo (`#293`, `c87ebf2b`), correções de busca/SDKs (`#294`, `6ec3d717`) e equivalência/reúso de buffer vetorial (`#296`, `a0213dac`) já estão em `main`. Esta branch (`#295`) reconcilia o handoff pós-`#293` sobre `a0213dac`.
+- **Busca vetorial (`#296`, `a0213dac`)**: K1–K4 chegaram em `main` via `b0c06a0c`→`a0213dac`; no [job Linux de `b0c06a0c`](https://github.com/aiconnai/engram/actions/runs/51855656868/job/160318563816) (10 mil memórias), medianas de 4,479 ms (híbrida) e 3,311 ms (semântica) valem para aquele runner e não medem ganho isolado. Log: [`#vector-scan-equivalence`](./progress/2026-10-26-remediation.md#vector-scan-equivalence).
+- **Limites**: reconciliação documental em PR `#295`, **parando antes do merge**. Merge em `main` exige todos os checks obrigatórios verdes no `HEAD` exato (nunca `--admin`); sem tag, GitHub Release, publicação em registries (`crates.io`, `PyPI`, `npm`, `Homebrew`), remoção de branches/worktrees, dados reais ou inferência paga do produto. Recibos humanos `H1` seguem pendentes (nunca fabricados) e pareceres de outro SHA não autorizam merge. [Escopo negativo](./WHAT_WE_DONT_DO.md) · [Gates](./GATES.md) · [SPEC](./SPEC.md).
+- **Última evidência**: [reconciliação pós-`#296`](./progress/2026-10-26-remediation.md#post-296-handoff-reconciliation-2026-12-26); histórico [pós-`#293`](./progress/2026-10-26-remediation.md#pós-merge-293--retomada-e-validação-de-2026-12-25) (`c87ebf2b`, dry-runs `v0.24.1` [Core](https://github.com/aiconnai/engram/actions/runs/51782576857)/[SDKs](https://github.com/aiconnai/engram/actions/runs/51782581095) e [parecer retrospectivo `#293`](./reviews/2026-12-25-remediation-2026-10-26-post.md)) e [`#296`](./progress/2026-10-26-remediation.md#vector-scan-equivalence).
 - **Como retomar**: `bash docs/harness/bin/bootstrap.sh` → leitura obrigatória na ordem de
   `AGENTS.md`/`CLAUDE.md` (inalterada) → este arquivo → active plan →
   `bash docs/harness/bin/doctor.sh`. Seção histórica inteira, sem cortar parágrafo:
@@ -99,7 +100,7 @@ intervalo nem receipt: ver a [nota de proveniência](./reviews/2026-10-14-engram
 ## Próximos passos (owner)
 
 - Decisões pendentes: tabela no [plano](./plans/2026-10-26-remediation-plan.md#decisões-pendentes-do-owner). A pilha #244–#262 foi integrada em 2026-10-27 sem publicação naquela etapa.
-- A [release de Core v0.24.0](https://github.com/aiconnai/engram/releases/tag/v0.24.0) já existe. O [candidato](../releases/v0.24.1-readiness.md) é Core `v0.24.1` com SDKs Python e TypeScript `0.7.0`. Reconfirmar canais e obter autorização separada antes de publicar. `O2`: os 73 `.raw` saíram do índice, não do histórico.
+- A [release de Core v0.24.0](https://github.com/aiconnai/engram/releases/tag/v0.24.0) já existe. O [candidato](../releases/v0.24.1-readiness.md) é Core `v0.24.1` com SDKs Python e TypeScript `0.7.0`: `e7c2a50f` corresponde 1:1 a `## [0.24.1] - 2026-12-19` no `CHANGELOG.md`, enquanto `a0213dac` (`main`) também inclui `#294` e `#296` em `## [Unreleased]`. Decidir o alvo da tag, reconfirmar canais e obter autorização separada antes de publicar. `O2`: os 73 `.raw` saíram do índice, não do histórico.
 - Resumo pós-merge e decisões de 2026-10-14: [registro de revisão](./reviews/2026-10-05-comprehensive-improvement/README.md#owner-decisions--post-merge-waves-56-resolution-2026-10-14), [sumário Waves 5–6](./reviews/2026-10-05-comprehensive-improvement/wave5-6-summary.md).
 
 ## Enforcement do live state

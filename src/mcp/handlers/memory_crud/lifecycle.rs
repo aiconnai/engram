@@ -164,7 +164,7 @@ pub fn cleanup_expired(ctx: &HandlerContext, params: Value) -> Value {
         .with_transaction(cleanup_expired_memories)
         .map(|deleted| {
             if deleted > 0 {
-                ctx.search_cache.clear();
+                ctx.search_cache.invalidate_all();
                 if ctx.search_config.hnsw_enabled {
                     crate::search::hnsw_sync::sync_hnsw_logged(&ctx.storage, &ctx.hnsw_index);
                 }

@@ -6,8 +6,10 @@ use crate::intelligence::memory_policy::{
     blend_retrieval_priority, extract_features, score_policy, PolicyFeatureInput,
 };
 use crate::mcp::error::ToolError;
-use crate::search::{RerankConfig, RerankStrategy, Reranker};
-use crate::storage::queries::get_policy_record;
+use crate::search::{
+    CacheFilterParams, RerankConfig, RerankStrategy, Reranker, SearchConfig, SearchResultCache,
+};
+use crate::storage::queries::get_policy_records;
 use crate::types::*;
 
 use super::HandlerContext;
@@ -176,9 +178,222 @@ fn enforce_search_options_workspace(
     Ok(())
 }
 
-pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
-    use crate::search::result_cache::CacheFilterParams;
+/// Page size when the caller gives no `limit`.
+const DEFAULT_SEARCH_LIMIT: i64 = 20;
 
+/// Candidates `memory_search` retrieves for every page, however small, unless
+/// [`page_depth`] can prove that fewer give the same order. Covers the
+/// reranker's 100-candidate head and the pages behind it.
+const RETRIEVAL_WINDOW: i64 = 200;
+
+/// Ceiling on the retrieval depth: hybrid search multiplies it (2x for fusion,
+/// 3x for ANN candidates), so a saturated `i64::MAX` would overflow there.
+const MAX_RETRIEVAL_DEPTH: i64 = i64::MAX / 16;
+
+/// How many candidates to retrieve before reranking and slicing a page.
+///
+/// Fusion ranks and the reranked head both depend on this depth, so deriving it
+/// from the page would reorder results between pages. Guarantee: for unchanged
+/// data and options, every page with `offset + limit <= RETRIEVAL_WINDOW` is a
+/// slice of one single ordering, hence disjoint and without gaps. Past the
+/// window the depth grows with the page again: nothing is truncated, but
+/// hybrid, ANN or policy ordering may shift between pages, so an item can
+/// repeat or be missed there.
+///
+/// The semantic cache may answer a first page with the ordering of a similar
+/// query. Later pages then follow that same ordering ([`CacheSlot`]), with two
+/// exceptions, both avoided by sending `skip_cache: true` on every page:
+/// - the cached ordering is gone before the next page is requested (TTL, entry
+///   or byte capacity, a cache clear, negative feedback, or a write, even one
+///   that changes no result);
+/// - the pages do not share one `limit`.
+///
+/// A page computed while the query embedding fails is keyword-only, so it does
+/// not belong to the ordering of the healthy pages, with or without the cache.
+fn retrieval_depth(limit: i64, offset: i64) -> i64 {
+    if limit <= 0 {
+        return 0;
+    }
+    limit
+        .saturating_add(offset.max(0))
+        .clamp(RETRIEVAL_WINDOW, MAX_RETRIEVAL_DEPTH)
+}
+
+/// Candidates to retrieve for one page: [`retrieval_depth`], or just
+/// `offset + limit` when a deeper search provably starts with the same results.
+///
+/// `strategy` is the one that really runs, i.e. keyword when the query
+/// embedding failed. `needs_window` is set when a later step depends on the
+/// whole window (reranking, policy blending, caching the ordering).
+fn page_depth(
+    conn: &rusqlite::Connection,
+    (limit, offset): (i64, i64),
+    strategy: SearchStrategy,
+    needs_window: bool,
+    config: &SearchConfig,
+) -> crate::error::Result<i64> {
+    let window = retrieval_depth(limit, offset);
+    let same_order_at_any_depth = !needs_window
+        && match strategy {
+            // Fusion ranks depend on how deep both lists go.
+            SearchStrategy::Hybrid => false,
+            // The exact scan ranks every row, boost included, before it
+            // truncates. ANN recall depends on the depth.
+            SearchStrategy::SemanticOnly => !config.hnsw_enabled,
+            // The project boost can lift a hit from beyond the fetched rows.
+            SearchStrategy::KeywordOnly => {
+                config.project_context_path.is_none() || !has_project_context(conn)?
+            }
+        };
+    Ok(if same_order_at_any_depth {
+        window.min(limit.saturating_add(offset))
+    } else {
+        window
+    })
+}
+
+/// Whether any memory carries the tag that makes it eligible for the project
+/// boost. Ignores the project path and the filters, so it can only err towards
+/// the full window.
+fn has_project_context(conn: &rusqlite::Connection) -> crate::error::Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM tags t JOIN memory_tags mt ON mt.tag_id = t.id
+             WHERE t.name = 'project-context'
+         )",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+/// A client-supplied count: negative means none, oversized saturates.
+fn as_len(value: i64) -> usize {
+    usize::try_from(value.max(0)).unwrap_or(usize::MAX)
+}
+
+/// Keep only the requested page of an already ordered result list.
+fn retain_page<T>(items: &mut Vec<T>, limit: i64, offset: i64) {
+    items.drain(..as_len(offset).min(items.len()));
+    items.truncate(as_len(limit));
+}
+
+/// Where one request reads and writes the result cache.
+///
+/// Similar queries may share results, but they rank them differently, so one
+/// query must not combine its own pages with pages of another. Strategies that
+/// embed the query therefore cache a *listing*, the whole ordered window, and
+/// slice every page with the same `limit` out of it. Only a first page may adopt
+/// the listing of a similar query. The adopted listing is then stored under the
+/// adopting query, where its later pages find it until the original would have
+/// expired or the adopting query gets negative feedback.
+///
+/// Keyword searches and pages past the window are cached as exact single pages.
+struct CacheSlot {
+    /// Key this request fills: its listing or its single page.
+    key: CacheFilterParams,
+    /// Whether `key` addresses a listing.
+    is_listing: bool,
+    limit: i64,
+    offset: i64,
+}
+
+impl CacheSlot {
+    /// `filters` must carry the page's own `limit` and `offset`.
+    fn new(
+        filters: CacheFilterParams,
+        strategy: SearchStrategy,
+        (limit, offset): (i64, i64),
+    ) -> Self {
+        let is_listing = strategy != SearchStrategy::KeywordOnly
+            && limit > 0
+            && limit.saturating_add(offset) <= RETRIEVAL_WINDOW;
+        let mut key = filters;
+        if is_listing {
+            key.offset = None;
+        }
+        Self {
+            key,
+            is_listing,
+            limit,
+            offset,
+        }
+    }
+
+    fn get_exact(&self, cache: &SearchResultCache, query: &str) -> Option<Vec<SearchResult>> {
+        let start = if self.is_listing {
+            as_len(self.offset)
+        } else {
+            0
+        };
+        cache.get_exact_page(query, &self.key, start, as_len(self.limit))
+    }
+
+    fn get_semantic(
+        &self,
+        cache: &SearchResultCache,
+        query: &str,
+        embedding: &[f32],
+    ) -> Option<Vec<SearchResult>> {
+        // Never substitute a different query's page at a positive offset,
+        // including offsets that are not exact multiples of the page size.
+        if self.offset > 0 || !self.is_listing {
+            return None;
+        }
+        cache.adopt_semantic(query, embedding, &self.key, as_len(self.limit))
+    }
+
+    /// Store freshly ranked `rows`, given from rank 1.
+    fn put(
+        &self,
+        cache: &SearchResultCache,
+        query: &str,
+        embedding: Option<Vec<f32>>,
+        rows: impl Iterator<Item = SearchResult>,
+    ) {
+        let rows = if self.is_listing {
+            rows.collect()
+        } else {
+            rows.skip(as_len(self.offset))
+                .take(as_len(self.limit))
+                .collect()
+        };
+        cache.put(query, embedding, self.key.clone(), rows);
+    }
+}
+
+/// Embed `query` when `strategy` needs a vector. The flag is `true` when it was
+/// needed but the provider failed, i.e. the search degrades to keyword-only.
+fn embed_query(
+    embedder: &dyn crate::embedding::Embedder,
+    query: &str,
+    strategy: SearchStrategy,
+) -> (Option<Vec<f32>>, bool) {
+    if strategy == SearchStrategy::KeywordOnly {
+        return (None, false);
+    }
+    match embedder.embed(query) {
+        Ok(embedding) => (Some(embedding), false),
+        Err(e) => {
+            tracing::warn!(
+                error = %crate::observability::redact::redacted(&e),
+                "Query embedding failed; search degraded to keyword-only and not cached"
+            );
+            (None, true)
+        }
+    }
+}
+
+/// Add the additive `degraded` field to an `explain` response, only when set.
+fn mark_degraded(response: &mut Value, degraded: bool) {
+    if degraded {
+        response["degraded"] = json!({
+            "reason": "query_embedding_failed",
+            "fallback_strategy": SearchStrategy::KeywordOnly
+        });
+    }
+}
+
+pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
     if let Err(err) = validate_non_negative_int(&params, "limit") {
         return err;
     }
@@ -227,11 +442,17 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
         _ => RerankStrategy::Heuristic,
     };
 
-    let effective_rerank_strategy = if rerank_enabled && rerank_strategy != RerankStrategy::None {
-        Some(format!("{:?}", rerank_strategy))
-    } else {
-        None
-    };
+    let reranks = rerank_enabled && rerank_strategy != RerankStrategy::None;
+    let effective_rerank_strategy = reranks.then(|| format!("{:?}", rerank_strategy));
+
+    // Resolve the strategy exactly as hybrid search does, so keyword queries
+    // never reach the provider.
+    let strategy = options
+        .strategy
+        .unwrap_or_else(|| crate::search::select_search_strategy(query));
+    let requested_limit = options.limit.unwrap_or(DEFAULT_SEARCH_LIMIT);
+    let requested_offset = options.offset.unwrap_or(0);
+    let page = (requested_limit, requested_offset);
 
     let cache_filters = CacheFilterParams {
         workspace: options.workspace.clone(),
@@ -243,9 +464,14 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
         global,
         rerank_strategy: effective_rerank_strategy,
         policy_rerank,
-        limit: options.limit,
+        // An explicit default is the same request as an omitted one.
+        limit: options.limit.filter(|limit| *limit != DEFAULT_SEARCH_LIMIT),
         min_score_bits: options.min_score.map(f32::to_bits),
-        strategy: options.strategy.map(|s| format!("{s:?}")),
+        // The cache folds case, but `AND` selects keyword search and `and` does
+        // not: a resolved keyword search gets its own key.
+        strategy: Some(strategy)
+            .filter(|s| options.strategy.is_some() || *s == SearchStrategy::KeywordOnly)
+            .map(|s| format!("{s:?}")),
         scope: options
             .scope
             .as_ref()
@@ -253,8 +479,9 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
         workspaces: options.workspaces.clone(),
         scope_path: options.scope_path.clone(),
         filter: options.filter.as_ref().map(|f| f.to_string()),
-        offset: options.offset,
+        offset: options.offset.filter(|offset| *offset != 0),
     };
+    let cache_slot = CacheSlot::new(cache_filters, strategy, page);
 
     let skip_cache = params
         .get("skip_cache")
@@ -271,8 +498,8 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
             .with_connection(|conn| {
                 ctx.search_cache.observe_peer_commits(conn)?;
                 Ok(match embedding {
-                    None => ctx.search_cache.get_exact(query, &cache_filters),
-                    Some(emb) => ctx.search_cache.get_semantic(emb, &cache_filters),
+                    None => cache_slot.get_exact(&ctx.search_cache, query),
+                    Some(emb) => cache_slot.get_semantic(&ctx.search_cache, query, emb),
                 })
             })
             .ok()
@@ -286,9 +513,11 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
         }
     }
 
-    // Generate query embedding for similarity matching and hybrid search
-    let query_embedding = ctx.embedder.embed(query).ok();
+    let (query_embedding, degraded) = embed_query(&*ctx.embedder, query, strategy);
     let embedding_ref = query_embedding.as_deref();
+    // A degraded result must not outlive the outage: the exact-match tier would
+    // serve it without retrying the provider.
+    let store_in_cache = !skip_cache && !degraded;
 
     // Tier 2 Fast Path: Semantic similarity matching above adaptive threshold
     if !skip_cache {
@@ -306,14 +535,24 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
         }
     }
 
-    let requested_limit = options.limit.unwrap_or(20).max(0) as usize;
-    let requested_offset = options.offset.unwrap_or(0).max(0) as usize;
+    // Without an embedding every strategy runs as keyword search.
+    let effective_strategy = match embedding_ref {
+        Some(_) => strategy,
+        None => SearchStrategy::KeywordOnly,
+    };
+    let needs_window = reranks || policy_rerank || (store_in_cache && cache_slot.is_listing);
     let mut retrieval_options = options.clone();
-    retrieval_options.limit = Some(requested_limit.saturating_add(requested_offset) as i64);
     retrieval_options.offset = None;
 
     ctx.storage
         .with_connection(|conn| {
+            retrieval_options.limit = Some(page_depth(
+                conn,
+                page,
+                effective_strategy,
+                needs_window,
+                &search_config,
+            )?);
             let mut results = crate::search::hybrid_search_for_model(
                 conn,
                 query,
@@ -323,44 +562,50 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
                 Some(&*ctx.hnsw_index.read()), Some(ctx.embedder.model_name()),
             )?;
 
-            let compute_policy_info =
-                |memory: &Memory, base_score: f32| -> crate::error::Result<PolicyRerankInfo> {
-                    let stored_policy = get_policy_record(conn, memory.id)?;
-                    let (policy_score, source) = if let Some(policy) = stored_policy.as_ref() {
-                        (
-                            crate::intelligence::memory_policy::PolicyScore {
-                                salience_score: policy.salience_score,
-                                retention_score: policy.retention_score,
-                                retrieval_priority: policy.retrieval_priority,
-                                policy_version: policy.policy_version.clone(),
-                                policy_reason: policy.policy_reason.clone(),
-                            },
-                            "stored",
-                        )
-                    } else {
-                        let features = extract_features(PolicyFeatureInput {
-                            memory,
-                            existing_policy: None,
-                            event: None,
-                            hybrid_search_score: Some(base_score),
-                            session_relevance: None,
-                        });
-                        (score_policy(&features), "heuristic-v1")
-                    };
-                    let blended_score =
-                        blend_retrieval_priority(base_score, policy_score.retrieval_priority);
-                    Ok(PolicyRerankInfo {
-                        score: policy_score.retrieval_priority,
-                        blended_score,
-                        reason: policy_score.policy_reason,
-                        version: policy_score.policy_version,
-                        source,
-                    })
+            // Every retrieved candidate needs its policy, not just the returned
+            // page, so load them in batches instead of one lookup per candidate.
+            let stored_policies = if policy_rerank {
+                let ids: Vec<MemoryId> = results.iter().map(|r| r.memory.id).collect();
+                get_policy_records(conn, &ids)?
+            } else {
+                HashMap::new()
+            };
+            let compute_policy_info = |memory: &Memory, base_score: f32| -> PolicyRerankInfo {
+                let (policy_score, source) = if let Some(policy) = stored_policies.get(&memory.id) {
+                    (
+                        crate::intelligence::memory_policy::PolicyScore {
+                            salience_score: policy.salience_score,
+                            retention_score: policy.retention_score,
+                            retrieval_priority: policy.retrieval_priority,
+                            policy_version: policy.policy_version.clone(),
+                            policy_reason: policy.policy_reason.clone(),
+                        },
+                        "stored",
+                    )
+                } else {
+                    let features = extract_features(PolicyFeatureInput {
+                        memory,
+                        existing_policy: None,
+                        event: None,
+                        hybrid_search_score: Some(base_score),
+                        session_relevance: None,
+                    });
+                    (score_policy(&features), "heuristic-v1")
                 };
+                let blended_score =
+                    blend_retrieval_priority(base_score, policy_score.retrieval_priority);
+                PolicyRerankInfo {
+                    score: policy_score.retrieval_priority,
+                    blended_score,
+                    reason: policy_score.policy_reason,
+                    version: policy_score.policy_version,
+                    source,
+                }
+            };
 
             let mut policy_info_by_memory_id = HashMap::new();
 
-            if rerank_enabled && rerank_strategy != RerankStrategy::None {
+            if reranks {
                 let config = RerankConfig {
                     enabled: true,
                     strategy: rerank_strategy,
@@ -372,7 +617,7 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
                 if policy_rerank {
                     for item in &mut reranked {
                         let info =
-                            compute_policy_info(&item.result.memory, item.rerank_info.final_score)?;
+                            compute_policy_info(&item.result.memory, item.rerank_info.final_score);
                         item.rerank_info.final_score = info.blended_score;
                         item.result.score = info.blended_score;
                         policy_info_by_memory_id.insert(item.result.memory.id, info);
@@ -385,31 +630,19 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
                     });
                 }
 
-                if requested_offset > 0 {
-                    let skip = requested_offset.min(reranked.len());
-                    reranked.drain(..skip);
+                if store_in_cache {
+                    let ranked = reranked.iter().map(|r| SearchResult {
+                        memory: r.result.memory.clone(),
+                        score: r.rerank_info.final_score,
+                        match_info: r.result.match_info.clone(),
+                    });
+                    cache_slot.put(&ctx.search_cache, query, query_embedding.clone(), ranked);
                 }
-                reranked.truncate(requested_limit);
 
-                if !skip_cache {
-                    let cacheable_results: Vec<SearchResult> = reranked
-                        .iter()
-                        .map(|r| SearchResult {
-                            memory: r.result.memory.clone(),
-                            score: r.rerank_info.final_score,
-                            match_info: r.result.match_info.clone(),
-                        })
-                        .collect();
-                    ctx.search_cache.put(
-                        query,
-                        query_embedding.clone(),
-                        cache_filters.clone(),
-                        cacheable_results,
-                    );
-                }
+                retain_page(&mut reranked, requested_limit, requested_offset);
 
                 if options.explain {
-                    Ok(json!({
+                    let mut response = json!({
                         "results": reranked.iter().map(|r| {
                             let mut obj = json!({
                                 "memory": r.result.memory,
@@ -429,7 +662,9 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
                         }).collect::<Vec<_>>(),
                         "reranked": true,
                         "strategy": format!("{:?}", rerank_strategy)
-                    }))
+                    });
+                    mark_degraded(&mut response, degraded);
+                    Ok(response)
                 } else {
                     Ok(json!(reranked
                         .iter()
@@ -454,7 +689,7 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
             } else {
                 if policy_rerank {
                     for result in &mut results {
-                        let info = compute_policy_info(&result.memory, result.score)?;
+                        let info = compute_policy_info(&result.memory, result.score);
                         result.score = info.blended_score;
                         policy_info_by_memory_id.insert(result.memory.id, info);
                     }
@@ -465,20 +700,12 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
                     });
                 }
 
-                if requested_offset > 0 {
-                    let skip = requested_offset.min(results.len());
-                    results.drain(..skip);
+                if store_in_cache {
+                    let ranked = results.iter().cloned();
+                    cache_slot.put(&ctx.search_cache, query, query_embedding.clone(), ranked);
                 }
-                results.truncate(requested_limit);
 
-                if !skip_cache {
-                    ctx.search_cache.put(
-                        query,
-                        query_embedding.clone(),
-                        cache_filters.clone(),
-                        results.clone(),
-                    );
-                }
+                retain_page(&mut results, requested_limit, requested_offset);
 
                 let formatted: Vec<Value> = results
                     .iter()
@@ -501,11 +728,13 @@ pub fn memory_search(ctx: &HandlerContext, params: Value) -> Value {
                     .collect();
 
                 if options.explain {
-                    Ok(json!({
+                    let mut response = json!({
                         "results": formatted,
                         "reranked": false,
                         "strategy": "None"
-                    }))
+                    });
+                    mark_degraded(&mut response, degraded);
+                    Ok(response)
                 } else {
                     Ok(json!(formatted))
                 }
@@ -704,8 +933,6 @@ pub fn find_semantic_duplicates(ctx: &HandlerContext, params: Value) -> Value {
 }
 
 pub fn search_cache_feedback(ctx: &HandlerContext, params: Value) -> Value {
-    use crate::search::CacheFilterParams;
-
     let query = match params.get("query").and_then(|v| v.as_str()) {
         Some(q) => q,
         None => return ToolError::missing_argument("query").into_value(),
@@ -1324,4 +1551,232 @@ pub fn memory_expand(ctx: &HandlerContext, params: Value) -> Value {
             }))
         })
         .unwrap_or_else(|e| ToolError::from(e).into_value())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::mcp::redaction_tests::{ctx_with, LeakyProvider};
+    use crate::observability::test_capture::{assert_logs_exclude, captured, install};
+
+    #[test]
+    fn retrieval_depth_is_page_independent_inside_the_window_and_never_overflows() {
+        for (limit, offset) in [(1, 0), (20, 0), (20, 120), (150, 50), (1, 199)] {
+            assert_eq!(retrieval_depth(limit, offset), RETRIEVAL_WINDOW);
+        }
+        assert_eq!(retrieval_depth(20, 200), 220);
+        assert_eq!(retrieval_depth(0, 50), 0);
+        for (limit, offset) in [(i64::MAX, 0), (1, i64::MAX), (i64::MAX, i64::MAX)] {
+            let depth = retrieval_depth(limit, offset);
+            assert_eq!(depth, MAX_RETRIEVAL_DEPTH);
+            assert!(depth.checked_mul(6).is_some(), "fusion (2x) and ANN (3x)");
+        }
+    }
+
+    /// Create one memory per content, in order, and return the IDs.
+    fn seed(ctx: &HandlerContext, contents: &[&str], tags: &[&str]) -> Vec<MemoryId> {
+        ctx.storage
+            .with_transaction(|conn| {
+                contents
+                    .iter()
+                    .map(|content| {
+                        let input = CreateMemoryInput {
+                            content: content.to_string(),
+                            tags: tags.iter().map(|tag| tag.to_string()).collect(),
+                            ..Default::default()
+                        };
+                        crate::storage::queries::create_memory(conn, &input).map(|memory| memory.id)
+                    })
+                    .collect()
+            })
+            .expect("seed memories")
+    }
+
+    #[test]
+    fn page_depth_shrinks_only_where_the_order_cannot_change() {
+        use SearchStrategy::{Hybrid, KeywordOnly, SemanticOnly};
+
+        let ctx = ctx_with(Arc::new(LeakyProvider { body: "unused" }));
+        let config = |hnsw_enabled| SearchConfig {
+            hnsw_enabled,
+            project_context_path: Some("/repo".to_string()),
+            ..Default::default()
+        };
+        let depth = |page, strategy, needs_window, config: &SearchConfig| {
+            ctx.storage
+                .with_connection(|conn| page_depth(conn, page, strategy, needs_window, config))
+                .expect("page depth")
+        };
+        let page = (20, 40);
+
+        for hnsw in [false, true] {
+            let config = config(hnsw);
+            assert_eq!(depth(page, KeywordOnly, false, &config), 60);
+            assert_eq!(depth(page, Hybrid, false, &config), RETRIEVAL_WINDOW);
+            let semantic = if hnsw { RETRIEVAL_WINDOW } else { 60 };
+            assert_eq!(depth(page, SemanticOnly, false, &config), semantic);
+            for strategy in [KeywordOnly, SemanticOnly, Hybrid] {
+                assert_eq!(depth(page, strategy, true, &config), RETRIEVAL_WINDOW);
+                for needs_window in [false, true] {
+                    assert_eq!(depth((0, 40), strategy, needs_window, &config), 0);
+                    assert_eq!(depth((20, 200), strategy, needs_window, &config), 220);
+                    assert_eq!(
+                        depth((1, i64::MAX), strategy, needs_window, &config),
+                        MAX_RETRIEVAL_DEPTH
+                    );
+                }
+            }
+        }
+
+        // A project-context memory may be boosted from any BM25 rank. The exact
+        // vector scan boosts before it truncates, so it stays shallow.
+        seed(&ctx, &["project notes"], &["project-context"]);
+        let exact = config(false);
+        assert_eq!(depth(page, KeywordOnly, false, &exact), RETRIEVAL_WINDOW);
+        assert_eq!(depth(page, SemanticOnly, false, &exact), 60);
+        let no_project = SearchConfig::default();
+        assert_eq!(depth(page, KeywordOnly, false, &no_project), 60);
+    }
+
+    #[test]
+    fn cache_slot_shares_one_listing_between_the_pages_of_a_query() {
+        let slot = |strategy, limit, offset: i64| {
+            let filters = CacheFilterParams {
+                limit: Some(limit),
+                offset: Some(offset).filter(|offset| *offset != 0),
+                ..Default::default()
+            };
+            CacheSlot::new(filters, strategy, (limit, offset))
+        };
+
+        let first = slot(SearchStrategy::Hybrid, 10, 0);
+        for offset in [0, 10, 190] {
+            let page = slot(SearchStrategy::Hybrid, 10, offset);
+            assert!(page.is_listing, "offset {offset}");
+            assert_eq!(page.key, first.key, "offset {offset}");
+        }
+
+        let unaligned = slot(SearchStrategy::Hybrid, 10, 5);
+        assert!(unaligned.is_listing);
+        assert_eq!(unaligned.key, first.key);
+
+        for (strategy, limit, offset) in [
+            (SearchStrategy::KeywordOnly, 10, 10),
+            (SearchStrategy::Hybrid, 10, 200),
+            (SearchStrategy::Hybrid, 201, 0),
+            (SearchStrategy::Hybrid, 0, 0),
+            (SearchStrategy::Hybrid, i64::MAX, i64::MAX),
+        ] {
+            let page = slot(strategy, limit, offset);
+            assert!(!page.is_listing, "{strategy:?} {limit}+{offset}");
+        }
+    }
+
+    #[test]
+    fn policy_rerank_loads_stored_policies_with_one_statement() {
+        use crate::storage::queries::{upsert_policy_record, PolicyRecordInput};
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::sync::Mutex;
+
+        let ctx = ctx_with(Arc::new(LeakyProvider { body: "unused" }));
+        let contents: Vec<String> = (0..30).map(|i| format!("policybatch entry {i}")).collect();
+        let contents: Vec<&str> = contents.iter().map(String::as_str).collect();
+        let ids = seed(&ctx, &contents, &[]);
+        let stored_id = ids[7];
+        ctx.storage
+            .with_transaction(|conn| {
+                conn.execute("DELETE FROM memory_policy", [])?;
+                upsert_policy_record(
+                    conn,
+                    PolicyRecordInput {
+                        memory_id: stored_id,
+                        salience_score: 1.0,
+                        retention_score: 1.0,
+                        retrieval_priority: 1.0,
+                        policy_version: "test-version".to_string(),
+                        policy_reason: "test reason".to_string(),
+                    },
+                )
+            })
+            .expect("store one policy");
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        for rerank in [true, false] {
+            let sink = Arc::clone(&log);
+            ctx.storage
+                .connection()
+                .trace_v2(
+                    TraceEventCodes::SQLITE_TRACE_STMT,
+                    Some(move |event: TraceEvent<'_>| {
+                        if let TraceEvent::Stmt(_, sql) = event {
+                            sink.lock().unwrap().push(sql.to_string());
+                        }
+                    }),
+                )
+                .expect("start trace");
+            let found = memory_search(
+                &ctx,
+                json!({
+                    "query": "policybatch", "strategy": "keyword", "limit": 30,
+                    "rerank": rerank, "policy_rerank": true, "policy_explain": true,
+                }),
+            );
+            ctx.storage
+                .connection()
+                .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+                .expect("stop trace");
+
+            let statements = std::mem::take(&mut *log.lock().unwrap());
+            let lookups = statements
+                .iter()
+                .filter(|sql| sql.contains("FROM memory_policy"))
+                .count();
+            assert_eq!(lookups, 1, "rerank={rerank}");
+
+            let rows = found.as_array().expect("results array");
+            assert_eq!(rows.len(), ids.len(), "rerank={rerank}");
+            for row in rows {
+                let is_stored = row["memory"]["id"] == stored_id;
+                let source = if is_stored { "stored" } else { "heuristic-v1" };
+                assert_eq!(row["policy"]["source"], source, "{row}");
+                if is_stored {
+                    assert_eq!(row["policy"]["score"], 1.0);
+                    assert_eq!(row["policy"]["version"], "test-version");
+                    assert_eq!(row["policy"]["reason"], "test reason");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn retain_page_handles_the_end_and_extreme_values() {
+        let page = |limit, offset| {
+            let mut items: Vec<i32> = (0..5).collect();
+            retain_page(&mut items, limit, offset);
+            items
+        };
+        assert_eq!(page(2, 0), [0, 1]);
+        assert_eq!(page(2, 4), [4]);
+        assert!(page(2, 5).is_empty());
+        assert!(page(0, 0).is_empty());
+        assert_eq!(page(i64::MAX, 3), [3, 4]);
+        assert!(page(i64::MAX, i64::MAX).is_empty());
+    }
+
+    #[test]
+    fn degraded_search_is_logged_without_the_query_or_the_provider_body() {
+        install();
+        const QUERY: &str = "degraded query sentinel-7c1e words";
+        const BODY: &str = "provider-body-sentinel-degraded-7c1e";
+        let ctx = ctx_with(Arc::new(LeakyProvider { body: BODY }));
+
+        let searched = memory_search(&ctx, json!({"query": QUERY}));
+
+        assert_eq!(searched, json!([]), "the array shape is unchanged");
+        assert_eq!(ctx.search_cache.stats().entries, 0);
+        assert!(captured().contains("Query embedding failed"));
+        assert_logs_exclude(&["sentinel-7c1e", BODY]);
+    }
 }

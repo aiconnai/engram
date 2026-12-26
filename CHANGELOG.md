@@ -12,6 +12,28 @@ package registries, and dated external sources.
 
 ## [Unreleased]
 
+### Changed
+
+- Vector search reads stored embeddings without copying them first and reuses one decoding buffer across rows. After the first vector, this saves two allocations per vector in exact scans and when scoring HNSW candidates. When SQLite statistics are stale, HNSW eligibility checks no longer rescan stored vectors for each memory, and the sample check no longer rescans memories for each sampled ID with the `tags.exists` filter. Other filters can still cause scans, depending on the available indexes and the plan SQLite chooses.
+- Search normalizes original scores within the reranking window and rewards entity links only when a name or alias matches the query. Recalibrate absolute score thresholds. The retrieval filter `min_score` runs before reranking, so the returned score can be lower.
+- Heuristic and multi-signal reranking reorder at most the first 100 hits and preserve the tail. Pages ending within the first 200 results share a candidate window. Deeper pages can shift as the window expands. For hybrid and semantic searches with the same filters and page size, only offset zero can adopt a similar query’s cached ordering. Later pages use the exact query while that listing remains cached.
+- Python and TypeScript expose additional search options. Legacy federation helpers operate locally. Scope search honors explicit non-negative limits, rejects invalid limits and treats null or omission as unbounded.
+- The six Python `federation_*` methods (`federation_add_peer`, `federation_remove_peer`, `federation_list_peers`, `federation_search`, `federation_share`, `federation_sync_status`) emit `DeprecationWarning` on each call. Code or tests run with `-W error` now fail there. Each message names the local MCP tool behind the method. The Python SDK has no public replacement methods, so filter the warning if you still need the call.
+- On a cache miss, `memory_search` retrieves a window of at least 200 candidates even for small pages, and hybrid fusion requests twice that window from each of keyword and vector search. Tags and policies load in batches. Selective filters can route directly to exact vector search. Latency depends on filter selectivity and corpus size.
+- Heuristic reranking divides non-negative retrieval scores by the best positive score in the window, preserving the relative gap between close matches. If any score is negative, the minimum becomes the zero point. One or two hits keep their order. Recheck absolute thresholds after upgrading.
+- Entity matching recognizes unspaced CJK text and names inside dotted paths such as `.github/workflows` and `.env`. Names and aliases distinguish `.NET` from `net` even in phrases such as `.NET Core` and `net core`. A dot inside a compound such as `ASP.NET` remains a word separator.
+- The search cache defaults to 64 MiB of estimated entry data and 1,000 entries, whichever limit is reached first. Oversized entries are skipped. Adopted semantic listings keep the source expiration time. Negative feedback discards all adopted variants of the same query in the specified workspace and blocks semantic reuse for those filters across page sizes until the source expires. Feedback still applies after writes or eviction remove a listing. Automatic cleanup preserves feedback. The cache tracks up to 1,024 adoptions and 1,024 rejections separately from the listing budget. Each full history keeps the records whose source listings expire last, including when feedback arrives late. When expiration times tie, the oldest registration is evicted first. An explicit full cache clear resets both.
+- HNSW uses a bounded selectivity estimate to avoid graph searches unlikely to yield enough filtered candidates.
+- DuckDB graph connections disable `common_subplan` to keep recursive traversal over attached SQLite tables working with DuckDB 1.5.6.
+- Entity matching during reranking distinguishes `C++`, `C#` and `.NET` from the ordinary words `C` and `net`.
+- Keyword search loads tags for its hits in batches instead of one query per hit.
+
+### Fixed
+
+- Failed query embeddings fall back to uncached keyword results. With `explain`, the response includes the degradation reason.
+- Vector search loads content and tags for finalists in one snapshot and checks incomplete filtered HNSW results against exact search when candidates remain unexamined. With HNSW enabled, filters that leave few eligible memories go directly to exact search instead of through discarded HNSW rounds. Other filtered searches that fall back can still be slower than exact search alone. Before direct routing, a synthetic debug run with five eligible hits among 4,109 two-dimensional vectors had a median vector search time of 31.0 ms with HNSW plus fallback versus 0.13 ms for exact search alone. See the [test conditions](docs/harness/canvas/2026-12-21-search-sdk-fixes.md#selective-hnsw-fallback).
+- Python `garden(dry_run=True)` and TypeScript `garden({ dryRun: true })` return the preview report instead of applying changes. Its shape differs from the maintenance result.
+
 ## [0.24.1] - 2026-12-19
 
 Patch release over `v0.24.0` (`f4be2c401789917c0bb1d27469ac0d992d8d712d`) covering security advisories, `StorageLock` and runtime lifecycle hardening, watcher/sync/deduplication/decay/maintenance reliability, and `chrono`/`duckdb` feature hygiene. External registry publication (`crates.io`, PyPI, npm, Homebrew) remains a separate per-channel release-owner decision.

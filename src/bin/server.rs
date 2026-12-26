@@ -970,6 +970,68 @@ fn search_config_for(hnsw_enabled: bool) -> SearchConfig {
     }
 }
 
+/// One cycle of the `memory-cleanup` thread: delete expired memories and, once
+/// that committed, refresh what was derived from them. `hnsw` is `None` when the
+/// vector index is disabled. Failures are logged; the next cycle tries again.
+fn run_memory_cleanup_cycle_logged(
+    storage: &Storage,
+    hnsw: Option<&parking_lot::RwLock<engram::search::HnswIndex<i64>>>,
+    cache: &engram::search::SearchResultCache,
+    model: &str,
+) {
+    match storage.with_transaction(engram::storage::queries::cleanup_expired_memories) {
+        Ok(deleted) => {
+            if deleted > 0 {
+                tracing::info!("Cleaned up {} expired memories", deleted);
+                // Not `clear`: an expiry does not withdraw search feedback.
+                cache.invalidate_all();
+                if let Some(index) = hnsw {
+                    engram::search::hnsw_sync::sync_hnsw_for_model_logged(storage, index, model);
+                }
+            }
+        }
+        Err(e) => {
+            tracing::error!(
+                error = %engram::observability::redact::redacted(&e),
+                "Error cleaning up expired memories"
+            );
+        }
+    }
+}
+
+/// Start the `memory-cleanup` thread: one cycle each time `wait` returns `true`,
+/// until it returns `false`. The server passes [`ShutdownToken::wait_interval`];
+/// tests pass a `wait` they control to step through the cycles.
+fn spawn_memory_cleanup(
+    supervisor: &mut BackgroundSupervisor,
+    handler: &EngramHandler,
+    interval: std::time::Duration,
+    mut wait: impl FnMut(&ShutdownToken, std::time::Duration) -> bool + Send + 'static,
+) {
+    let cleanup_storage = handler.storage.clone();
+    let cleanup_cache = handler.search_cache.clone();
+    let cleanup_hnsw = handler.hnsw_index.clone();
+    let cleanup_hnsw_enabled = handler.search_config.hnsw_enabled;
+    let cleanup_model = handler.embedder.model_name().to_string();
+
+    supervisor.spawn("memory-cleanup", true, move |token| {
+        tracing::info!(
+            "Memory cleanup thread started (interval: {}s)",
+            interval.as_secs()
+        );
+
+        while wait(&token, interval) {
+            run_memory_cleanup_cycle_logged(
+                &cleanup_storage,
+                cleanup_hnsw_enabled.then_some(cleanup_hnsw.as_ref()),
+                &cleanup_cache,
+                &cleanup_model,
+            );
+        }
+        tracing::info!("Memory cleanup thread stopped");
+    });
+}
+
 fn main() -> Result<()> {
     // Initialize logging to stderr (stdout is for MCP protocol)
     tracing_subscriber::registry()
@@ -1131,46 +1193,12 @@ fn main() -> Result<()> {
 
     // Start background cleanup thread if enabled
     if args.cleanup_interval_seconds > 0 {
-        let cleanup_storage = storage.clone();
-        let cleanup_cache = handler.search_cache.clone();
-        let cleanup_hnsw = handler.hnsw_index.clone();
-        let cleanup_hnsw_enabled = handler.search_config.hnsw_enabled;
-        let cleanup_model = handler.embedder.model_name().to_string();
-        let interval = std::time::Duration::from_secs(args.cleanup_interval_seconds);
-
-        supervisor.spawn("memory-cleanup", true, move |token| {
-            tracing::info!(
-                "Memory cleanup thread started (interval: {}s)",
-                interval.as_secs()
-            );
-
-            while token.wait_interval(interval) {
-                match cleanup_storage.with_transaction(|conn| {
-                    engram::storage::queries::cleanup_expired_memories(conn)
-                }) {
-                    Ok(deleted) => {
-                        if deleted > 0 {
-                            tracing::info!("Cleaned up {} expired memories", deleted);
-                            cleanup_cache.clear();
-                            if cleanup_hnsw_enabled {
-                                engram::search::hnsw_sync::sync_hnsw_for_model_logged(
-                                    &cleanup_storage,
-                                    &cleanup_hnsw,
-                                    &cleanup_model,
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            error = %engram::observability::redact::redacted(&e),
-                            "Error cleaning up expired memories"
-                        );
-                    }
-                }
-            }
-            tracing::info!("Memory cleanup thread stopped");
-        });
+        spawn_memory_cleanup(
+            &mut supervisor,
+            &handler,
+            std::time::Duration::from_secs(args.cleanup_interval_seconds),
+            ShutdownToken::wait_interval,
+        );
     }
 
     // Start background embedding drain thread if enabled. This drains the

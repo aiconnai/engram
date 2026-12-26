@@ -1,3 +1,4 @@
+import { warnUnsupported } from "../warnings.js";
 import { BaseResource } from "./base.js";
 import type {
   AgentStartOptions,
@@ -61,11 +62,12 @@ export class AdminResource extends BaseResource {
   }
 
   /**
-   * Trigger the memory gardener maintenance pipeline.
+   * Run garden maintenance or return a preview report when dryRun is true.
    */
   async garden(options?: GardenOptions): Promise<unknown> {
     const params: Record<string, unknown> = {};
     if (options?.workspace !== undefined) params.workspace = options.workspace;
+    if (options?.dryRun) return this.caller.mcpCall("memory_garden_preview", params);
     return this.caller.mcpCall("memory_garden", params);
   }
 
@@ -149,47 +151,65 @@ export class AdminResource extends BaseResource {
   }
 
   /**
-   * Add a federation peer node.
+   * Registers an agent in the local agent registry (`agent_register`), using
+   * `url` only as its `agent_id`. No connection to a peer is made and the API
+   * key is never used or sent. The server has no `federation_*` tools.
+   *
+   * @deprecated There is no federation support; this only registers an agent.
    */
   async federationAddPeer(
     url: string,
-    _apiKey: string,
+    apiKey: string,
     options?: FederationAddPeerOptions
   ): Promise<unknown> {
+    if (apiKey) {
+      warnUnsupported(
+        "federationAddPeer: apiKey",
+        "No peer connection or authentication happens."
+      );
+    }
     const params: Record<string, unknown> = { agent_id: url };
     if (options?.name !== undefined) params.display_name = options.name;
     return this.caller.mcpCall("agent_register", params);
   }
 
   /**
-   * Remove a federation peer node.
+   * Deactivates an agent in the local registry (`agent_deregister`).
+   *
+   * @deprecated There is no federation support; this only deregisters an agent.
    */
   async federationRemovePeer(peerId: string): Promise<unknown> {
     return this.caller.mcpCall("agent_deregister", { agent_id: peerId });
   }
 
   /**
-   * List all registered federation peers.
+   * Lists agents in the local registry (`agent_list`), not network peers.
+   *
+   * @deprecated There is no federation support; this only lists agents.
    */
   async federationListPeers(): Promise<unknown> {
     return this.caller.mcpCall("agent_list", {});
   }
 
   /**
-   * Search across federated peers.
+   * Substring search over memories in the local `global` scope (`scope_search`).
+   * It does **not** search peers, and returns matching memory IDs.
+   *
+   * @deprecated There is no federation support; this is a local scope search.
    */
   async federationSearch(
     query: string,
-    _options?: FederationSearchOptions
+    options?: FederationSearchOptions
   ): Promise<unknown> {
-    return this.caller.mcpCall("scope_search", {
-      query,
-      scope_path: "global",
-    });
+    const params: Record<string, unknown> = { query, scope_path: "global" };
+    if (options?.limit !== undefined) params.limit = options.limit;
+    return this.caller.mcpCall("scope_search", params);
   }
 
   /**
-   * Share a memory with a federation peer.
+   * Shares a memory with another registered agent (`memory_share`), locally.
+   *
+   * @deprecated There is no federation support; this shares between local agents.
    */
   async federationShare(memoryId: number, peerId: string): Promise<unknown> {
     return this.caller.mcpCall("memory_share", {
@@ -200,7 +220,9 @@ export class AdminResource extends BaseResource {
   }
 
   /**
-   * Check federation sync status.
+   * Returns the server's own sync status (`memory_sync_status`), not peer status.
+   *
+   * @deprecated There is no federation support; this reports local sync status.
    */
   async federationSyncStatus(): Promise<unknown> {
     return this.caller.mcpCall("memory_sync_status", {});
