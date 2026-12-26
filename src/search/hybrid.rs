@@ -540,63 +540,116 @@ fn build_vector_scan(
 ///
 /// Rows without a valid vector for this model and dimension do not count: they
 /// can never be results, and after a model change they would hide a selective
-/// search. EXISTS checks that without returning or decoding any vector.
+/// search. The probe checks that without returning or decoding any vector.
 fn count_eligible(
     conn: &Connection,
     query: QueryVector<'_>,
     options: &SearchOptions,
     cap: usize,
 ) -> Result<usize> {
-    let VectorScan { sql, mut params } = build_filtered_select("1", None, query, options)?;
-    let sql = format!(
-        "SELECT COUNT(*) FROM ({sql} AND EXISTS (SELECT 1 {CURRENT_VECTOR_SOURCE}) LIMIT ?)"
-    );
-    params.push(Box::new(i64::try_from(cap).unwrap_or(i64::MAX)));
-    let probe = VectorScan { sql, params };
-    let bound = probe.param_refs();
-    let count: i64 = conn.query_row(&probe.sql, bound.as_slice(), |row| row.get(0))?;
-    Ok(limit_as_count(count))
+    run_count(conn, &build_eligible_probe(query, options, cap)?)
 }
 
 /// Count the members of `sample` the exact scan would score.
-///
-/// The correlated `m.id` makes every member one primary-key lookup. With an
-/// `IN` list the planner may walk a whole workspace index instead.
 fn count_eligible_in_sample(
     conn: &Connection,
     sample: &[MemoryId],
     query: QueryVector<'_>,
     options: &SearchOptions,
 ) -> Result<usize> {
-    let VectorScan { sql, mut params } = build_filtered_select("1", None, query, options)?;
-    // The sample must bind last: a bare `?` is numbered after all earlier ones.
-    let sql = format!(
-        "SELECT COALESCE(SUM(EXISTS (
-             {sql} AND m.id = sample.value AND EXISTS (SELECT 1 {CURRENT_VECTOR_SOURCE})
-         )), 0) FROM json_each(?) AS sample"
-    );
-    params.push(Box::new(serde_json::to_string(sample)?));
-    let probe = VectorScan { sql, params };
+    run_count(conn, &build_sample_probe(sample, query, options)?)
+}
+
+/// Run a probe that returns a single count.
+fn run_count(conn: &Connection, probe: &VectorScan) -> Result<usize> {
     let bound = probe.param_refs();
     let count: i64 = conn.query_row(&probe.sql, bound.as_slice(), |row| row.get(0))?;
     Ok(limit_as_count(count))
 }
 
-/// Select `select` from the memories that pass every search filter. The one
-/// source of eligibility for scan and probe. It binds ?1 (model) and ?2
-/// (dimension) for [`CURRENT_VECTOR_SOURCE`], which the caller must include.
+/// Build the query of [`count_eligible`].
+///
+/// Use a scalar subquery for the vector check. SQLite can turn EXISTS in
+/// a WHERE clause into a join, and with statistics older than the vectors it
+/// then reads all of `embeddings` for every memory. A scalar subquery stays
+/// separate and finds its one vector by primary key. It selects the constant 1,
+/// so it is NULL exactly when no valid vector exists.
+fn build_eligible_probe(
+    query: QueryVector<'_>,
+    options: &SearchOptions,
+    cap: usize,
+) -> Result<VectorScan> {
+    let VectorScan { sql, mut params } = build_filtered_select("1", None, query, options)?;
+    let sql = format!(
+        "SELECT COUNT(*) FROM (
+             {sql} AND (SELECT 1 {CURRENT_VECTOR_SOURCE}) IS NOT NULL LIMIT ?
+         )"
+    );
+    params.push(Box::new(i64::try_from(cap).unwrap_or(i64::MAX)));
+    Ok(VectorScan { sql, params })
+}
+
+/// Build the query of [`count_eligible_in_sample`].
+///
+/// The correlated `m.id` allows one primary-key lookup per member. With an `IN`
+/// list the planner may walk a whole workspace index instead.
+///
+/// The key must stay the only WHERE term. SQLite can turn an EXISTS found there,
+/// such as the filter on tag presence, into a join, and with statistics older
+/// than the memories it then scans all of `memories` for every member. The
+/// filters are therefore tested in the CASE, which yields NULL for a member that
+/// is missing, filtered out or without a valid vector. COUNT skips those.
+fn build_sample_probe(
+    sample: &[MemoryId],
+    query: QueryVector<'_>,
+    options: &SearchOptions,
+) -> Result<VectorScan> {
+    let Filters { sql, mut params } = build_filters(None, query, options)?;
+    // The sample must bind last: a bare `?` is numbered after all earlier ones.
+    let sql = format!(
+        "SELECT COUNT((
+             SELECT CASE WHEN {sql} THEN (SELECT 1 {CURRENT_VECTOR_SOURCE}) END
+             FROM memories m WHERE m.id = sample.value
+         )) FROM json_each(?) AS sample"
+    );
+    params.push(Box::new(serde_json::to_string(sample)?));
+    Ok(VectorScan { sql, params })
+}
+
+/// Select `select` from the memories that pass [`build_filters`].
 fn build_filtered_select(
     select: &str,
     candidate_ids: Option<&[MemoryId]>,
     query: QueryVector<'_>,
     options: &SearchOptions,
 ) -> Result<VectorScan> {
-    let now = Utc::now().to_rfc3339();
-    let mut sql = format!(
+    let Filters { sql, params } = build_filters(candidate_ids, query, options)?;
+    let sql = format!(
         "SELECT {select}
          FROM memories m
-         WHERE m.valid_to IS NULL AND m.has_embedding = 1
-           AND (m.expires_at IS NULL OR m.expires_at > ?3)"
+         WHERE {sql}"
+    );
+    Ok(VectorScan { sql, params })
+}
+
+/// A condition on `m`, not a whole statement, with the values it binds.
+struct Filters {
+    sql: String,
+    params: Vec<Box<dyn rusqlite::ToSql>>,
+}
+
+/// Build the condition that a memory `m` passes every search filter. The one
+/// source of eligibility for scan and probes. It binds ?1 (model) and ?2
+/// (dimension) for [`CURRENT_VECTOR_SOURCE`], which the caller must include.
+fn build_filters(
+    candidate_ids: Option<&[MemoryId]>,
+    query: QueryVector<'_>,
+    options: &SearchOptions,
+) -> Result<Filters> {
+    let now = Utc::now().to_rfc3339();
+    let mut sql = String::from(
+        "m.valid_to IS NULL AND m.has_embedding = 1
+           AND (m.expires_at IS NULL OR m.expires_at > ?3)",
     );
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![
         Box::new(query.model.map(str::to_owned)),
@@ -693,7 +746,7 @@ fn build_filtered_select(
         params.push(Box::new(format!("{}/", escaped) + "%"));
     }
 
-    Ok(VectorScan { sql, params })
+    Ok(Filters { sql, params })
 }
 
 /// A scored vector waiting for hydration. Orders best first: higher score,
@@ -740,6 +793,8 @@ fn rank_current_vectors(
     config: &SearchConfig,
 ) -> Result<Vec<RankedVector>> {
     let mut stmt = conn.prepare(&scan.sql)?;
+    let vector_column = stmt.column_index("current_vector")?;
+    let id_column = stmt.column_index("id")?;
     let mut rows = stmt.query(scan.param_refs().as_slice())?;
 
     // Graph callbacks can lag the SQLite commit. Use HNSW for candidate IDs
@@ -748,14 +803,25 @@ fn rank_current_vectors(
     // `limit` comes from the client.
     let mut best: BinaryHeap<RankedVector> = BinaryHeap::new();
     let mut sequence = 0;
+    let mut buffer = Vec::new();
     while let Some(row) = rows.next()? {
-        let Some(bytes) = row.get::<_, Option<Vec<u8>>>("current_vector")? else {
+        let bytes = match row.get_ref(vector_column)? {
+            rusqlite::types::ValueRef::Blob(bytes) => bytes,
+            rusqlite::types::ValueRef::Null => continue,
+            other => {
+                return Err(rusqlite::Error::InvalidColumnType(
+                    vector_column,
+                    "current_vector".to_owned(),
+                    other.data_type(),
+                )
+                .into());
+            }
+        };
+        let Some(vector) = super::decode_embedding_into(bytes, query.values.len(), &mut buffer)
+        else {
             continue;
         };
-        let Some(vector) = super::decode_embedding_blob(&bytes, query.values.len()) else {
-            continue;
-        };
-        let similarity = metric.similarity(query.values, &vector);
+        let similarity = metric.similarity(query.values, vector);
         if similarity.is_finite() && similarity >= min_score {
             let boosted = match config.project_context_path.as_deref() {
                 Some(project_path) => row
@@ -769,7 +835,7 @@ fn rank_current_vectors(
                 None => false,
             };
             let hit = RankedVector {
-                id: row.get("id")?,
+                id: row.get(id_column)?,
                 score: if boosted {
                     boosted_score(similarity, config)
                 } else {
@@ -1011,6 +1077,8 @@ fn rrf_hybrid_search_with_hnsw(
     Ok(results)
 }
 
+#[cfg(test)]
+mod sparse_plan;
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1487,32 +1555,135 @@ mod tests {
             .unwrap();
         }
 
+        /// The scan query of 6ec3d717. The correlated subquery and the filters are
+        /// spelled out on purpose: built by production code, they would follow any
+        /// mistake made there. Only the filter DSL is shared.
+        fn original_scan(
+            ids: Option<&[MemoryId]>,
+            query: QueryVector<'_>,
+            options: &SearchOptions,
+        ) -> Result<(String, Vec<Box<dyn rusqlite::ToSql>>)> {
+            let list = |count: usize| vec!["?"; count].join(", ");
+            let mut sql = String::from(
+                "SELECT m.id, m.content, m.memory_type, m.importance, m.access_count,
+                        m.created_at, m.updated_at, m.last_accessed_at, m.owner_id,
+                        m.visibility, m.version, m.has_embedding, m.metadata,
+                        m.scope_type, m.scope_id, m.expires_at,
+                        m.workspace, m.tier, m.lifecycle_state, m.summary_of_id,
+                        (SELECT e.embedding FROM embeddings e WHERE e.memory_id=m.id
+                         AND (?1 IS NULL OR e.model = ?1)
+                         AND e.dimensions = ?2 AND length(e.embedding)=4*e.dimensions
+                        ) AS current_vector
+                 FROM memories m
+                 WHERE m.valid_to IS NULL AND m.has_embedding = 1
+                   AND (m.expires_at IS NULL OR m.expires_at > ?3)",
+            );
+            let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![
+                Box::new(query.model.map(str::to_owned)),
+                Box::new(query.values.len() as i64),
+                Box::new(Utc::now().to_rfc3339()),
+            ];
+            if let Some(ids) = ids {
+                sql.push_str(&format!(" AND m.id IN ({})", list(ids.len())));
+                for &id in ids {
+                    params.push(Box::new(id));
+                }
+            }
+            if !options.include_transcripts {
+                sql.push_str(" AND m.memory_type != 'transcript_chunk'");
+            }
+            if !options.include_archived {
+                sql.push_str(" AND (m.lifecycle_state IS NULL OR m.lifecycle_state != 'archived')");
+            }
+            if let Some(filter) = &options.filter {
+                let mut builder = SqlBuilder::new();
+                let filter_sql = builder.build_filter(&parse_filter(filter)?)?;
+                sql.push_str(&format!(" AND {filter_sql}"));
+                params.extend(builder.take_params());
+            } else {
+                if let Some(tags) = options.tags.as_ref().filter(|tags| !tags.is_empty()) {
+                    sql.push_str(&format!(
+                        " AND m.id IN (
+                            SELECT mt.memory_id FROM memory_tags mt
+                            JOIN tags t ON mt.tag_id = t.id
+                            WHERE t.name IN ({}))",
+                        list(tags.len())
+                    ));
+                    for tag in tags {
+                        params.push(Box::new(tag.clone()));
+                    }
+                }
+                if let Some(memory_type) = &options.memory_type {
+                    sql.push_str(" AND m.memory_type = ?");
+                    params.push(Box::new(memory_type.as_str().to_string()));
+                }
+            }
+            if let Some(scope) = &options.scope {
+                sql.push_str(" AND m.scope_type = ?");
+                params.push(Box::new(scope.scope_type().to_string()));
+                if let Some(scope_id) = scope.scope_id() {
+                    sql.push_str(" AND m.scope_id = ?");
+                    params.push(Box::new(scope_id.to_string()));
+                } else {
+                    sql.push_str(" AND m.scope_id IS NULL");
+                }
+            }
+            if !options.global {
+                if let Some(workspace) = &options.workspace {
+                    sql.push_str(" AND m.workspace = ?");
+                    params.push(Box::new(workspace.clone()));
+                } else if let Some(names) = options.workspaces.as_ref().filter(|n| !n.is_empty()) {
+                    sql.push_str(&format!(" AND m.workspace IN ({})", list(names.len())));
+                    for name in names {
+                        params.push(Box::new(name.clone()));
+                    }
+                }
+            }
+            if let Some(tier) = &options.tier {
+                sql.push_str(&format!(" AND m.tier = '{}'", tier.as_str()));
+            }
+            if let Some(path) = &options.scope_path {
+                let escaped = path.replace('%', "\\%").replace('_', "\\_");
+                sql.push_str(" AND (m.scope_path = ? OR m.scope_path LIKE ? ESCAPE '\\')");
+                params.push(Box::new(path.clone()));
+                params.push(Box::new(format!("{escaped}/%")));
+            }
+            Ok((sql, params))
+        }
+
         /// The previous algorithm: hydrate every row with `load_tags`, stable
-        /// sort the whole set, truncate last.
+        /// sort the whole set, truncate last. It reads and decodes each vector
+        /// into its own allocations, without the production decoders.
         fn naive_scan(
             conn: &Connection,
             ids: Option<&[MemoryId]>,
-            query: QueryVector<'_>,
+            (query, metric): (QueryVector<'_>, VectorMetric),
             limit: i64,
             min_score: f32,
             options: &SearchOptions,
             config: &SearchConfig,
-        ) -> Vec<SearchResult> {
-            let scan = build_vector_scan(MEMORY_COLUMNS, ids, query, options).unwrap();
-            let mut stmt = conn.prepare(&scan.sql).unwrap();
-            let mut rows = stmt.query(scan.param_refs().as_slice()).unwrap();
+        ) -> Result<Vec<SearchResult>> {
+            let (sql, params) = original_scan(ids, query, options)?;
+            let bound: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(bound.as_slice())?;
             let mut scored = Vec::new();
-            while let Some(row) = rows.next().unwrap() {
-                let bytes: Option<Vec<u8>> = row.get("current_vector").unwrap();
-                let Some(vector) = bytes.and_then(|bytes| {
-                    crate::search::decode_embedding_blob(&bytes, query.values.len())
-                }) else {
+            while let Some(row) = rows.next()? {
+                // NULL means no valid vector; a non-BLOB value is a typed error.
+                let Some(bytes) = row.get::<_, Option<Vec<u8>>>("current_vector")? else {
                     continue;
                 };
-                let similarity = VectorMetric::Cosine.similarity(query.values, &vector);
+                if bytes.len() != 4 * query.values.len() {
+                    continue;
+                }
+                let vector: Vec<f32> = bytes
+                    .chunks_exact(4)
+                    .map(|b| f32::from_bits(u32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+                    .collect();
+                let similarity = metric.similarity(query.values, &vector);
                 if similarity.is_finite() && similarity >= min_score {
-                    let mut memory = memory_from_row(row).unwrap();
-                    memory.tags = load_tags(conn, memory.id).unwrap();
+                    let mut memory = memory_from_row(row)?;
+                    memory.tags = load_tags(conn, memory.id)?;
                     let score = apply_project_context_boost(&memory, similarity, config);
                     scored.push(SearchResult {
                         memory,
@@ -1529,7 +1700,45 @@ mod tests {
             }
             scored.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(Ordering::Equal));
             scored.truncate(limit as usize);
-            scored
+            Ok(scored)
+        }
+
+        /// The production scan, with the arguments of [`naive_scan`].
+        fn production_scan(
+            conn: &Connection,
+            ids: Option<&[MemoryId]>,
+            query: (QueryVector<'_>, VectorMetric),
+            limit: i64,
+            min_score: f32,
+            options: &SearchOptions,
+            config: &SearchConfig,
+        ) -> Result<Vec<SearchResult>> {
+            let candidates = ids.map(|ids| {
+                ids.iter()
+                    .map(|&id| HnswCandidate {
+                        id,
+                        distance: 0.0,
+                        similarity: 0.0,
+                    })
+                    .collect()
+            });
+            score_current_vectors(conn, candidates, query, limit, min_score, options, config)
+        }
+
+        /// IDs in order with the exact bits of both scores.
+        fn score_bits(hits: &[SearchResult]) -> Vec<(MemoryId, u32, Option<u32>)> {
+            hits.iter()
+                .map(|hit| {
+                    let semantic = hit.match_info.semantic_score.map(f32::to_bits);
+                    (hit.memory.id, hit.score.to_bits(), semantic)
+                })
+                .collect()
+        }
+
+        /// JSON covers content, tags and metadata, but 0.0 equals -0.0 in it.
+        fn assert_same(actual: &[SearchResult], expected: &[SearchResult], context: &str) {
+            assert_eq!(score_bits(actual), score_bits(expected), "{context}");
+            assert_eq!(as_json(actual), as_json(expected), "{context}");
         }
 
         fn filter_cases() -> Vec<(&'static str, SearchOptions)> {
@@ -1580,6 +1789,14 @@ mod tests {
                     },
                 ),
                 (
+                    // Most of these memories have several tags: none may repeat.
+                    "tagged",
+                    SearchOptions {
+                        filter: Some(json!({"tags": {"exists": true}})),
+                        ..base()
+                    },
+                ),
+                (
                     "tier",
                     SearchOptions {
                         tier: Some(MemoryTier::Daily),
@@ -1610,6 +1827,36 @@ mod tests {
                         ..base()
                     },
                 ),
+                (
+                    "tags, type, workspace and tier",
+                    SearchOptions {
+                        tags: Some(vec!["alpha".to_string()]),
+                        memory_type: Some(MemoryType::Note),
+                        workspace: Some("alpha".to_string()),
+                        tier: Some(MemoryTier::Permanent),
+                        ..base()
+                    },
+                ),
+                (
+                    // `created_at` also exists in `embeddings`. The DSL takes
+                    // precedence over `tags`, so the absent tag has no effect.
+                    "nested filter, workspaces, scope and tier",
+                    SearchOptions {
+                        filter: Some(json!({"AND": [
+                            {"metadata.rank": {"gte": 1}},
+                            {"created_at": {"gt": "2000-01-01"}},
+                            {"OR": [
+                                {"tags": {"contains": "project-context"}},
+                                {"workspace": {"eq": "beta"}}
+                            ]}
+                        ]})),
+                        tags: Some(vec!["absent".to_string()]),
+                        workspaces: Some(vec!["alpha".to_string(), "beta".to_string()]),
+                        scope: Some(MemoryScope::Global),
+                        tier: Some(MemoryTier::Permanent),
+                        ..base()
+                    },
+                ),
             ]
         }
 
@@ -1630,25 +1877,12 @@ mod tests {
             };
             let conn = storage.connection();
             let scan = |ids: Option<&[MemoryId]>, query, limit, min, options: &_, config: &_| {
-                let candidates = ids.map(|ids| {
-                    ids.iter()
-                        .map(|&id| HnswCandidate {
-                            id,
-                            distance: 0.0,
-                            similarity: 0.0,
-                        })
-                        .collect()
-                });
-                score_current_vectors(
-                    &conn,
-                    candidates,
-                    (query, VectorMetric::Cosine),
-                    limit,
-                    min,
-                    options,
-                    config,
-                )
-                .unwrap()
+                let query = (query, VectorMetric::Cosine);
+                production_scan(&conn, ids, query, limit, min, options, config).unwrap()
+            };
+            let naive = |ids: Option<&[MemoryId]>, query, limit, min, options: &_, config: &_| {
+                let query = (query, VectorMetric::Cosine);
+                naive_scan(&conn, ids, query, limit, min, options, config).unwrap()
             };
 
             for (name, options) in filter_cases() {
@@ -1660,15 +1894,13 @@ mod tests {
                         };
                         for min_score in [0.0, 0.5] {
                             for limit in [0, 1, 2, 5, 17, 1000] {
-                                let expected = naive_scan(
-                                    &conn, None, query, limit, min_score, &options, config,
-                                );
+                                let expected =
+                                    naive(None, query, limit, min_score, &options, config);
                                 let actual = scan(None, query, limit, min_score, &options, config);
-                                assert_eq!(
-                                    as_json(&actual),
-                                    as_json(&expected),
+                                let context = format!(
                                     "{name}, model {model:?}, min {min_score}, limit {limit}"
                                 );
+                                assert_same(&actual, &expected, &context);
                             }
                         }
                         let all = scan(None, query, 1000, 0.0, &options, config);
@@ -1690,9 +1922,9 @@ mod tests {
 
             // ANN candidates go through the same two phases.
             let ids: Vec<MemoryId> = (1..=60).rev().filter(|id| id % 2 == 0).collect();
-            let expected = naive_scan(&conn, Some(&ids), query, 7, 0.0, &options, &boosted);
+            let expected = naive(Some(&ids), query, 7, 0.0, &options, &boosted);
             let actual = scan(Some(&ids), query, 7, 0.0, &options, &boosted);
-            assert_eq!(as_json(&actual), as_json(&expected));
+            assert_same(&actual, &expected, "ANN candidates");
 
             // The boost compares the tag byte by byte although `tags` is NOCASE.
             conn.execute(
@@ -1700,10 +1932,411 @@ mod tests {
                 [],
             )
             .unwrap();
-            let expected = naive_scan(&conn, None, query, 1000, 0.0, &options, &boosted);
+            let expected = naive(None, query, 1000, 0.0, &options, &boosted);
             let actual = scan(None, query, 1000, 0.0, &options, &boosted);
-            assert_eq!(as_json(&actual), as_json(&expected));
+            assert_same(&actual, &expected, "tag in another case");
             assert!(!actual.iter().any(is_boosted));
+        }
+
+        /// Insert a memory under an explicit ID. Its embedding is dated 2030: a
+        /// filter that read `created_at` from `embeddings` would change results.
+        fn insert_row(
+            conn: &Connection,
+            id: MemoryId,
+            workspace: &str,
+            created_at: &str,
+            vector: &[f32],
+        ) {
+            conn.execute(
+                "INSERT INTO memories
+                     (id, content, workspace, has_embedding, created_at, updated_at)
+                 VALUES (?1, 'row', ?2, 1, ?3, ?3)",
+                params![id, workspace, created_at],
+            )
+            .unwrap();
+            let bytes: Vec<u8> = vector.iter().flat_map(|v| v.to_le_bytes()).collect();
+            conn.execute(
+                "INSERT INTO embeddings (memory_id, embedding, model, dimensions, created_at)
+                 VALUES (?1, ?2, 'default', ?3, '2030-01-01T00:00:00+00:00')",
+                params![id, bytes, vector.len() as i64],
+            )
+            .unwrap();
+        }
+
+        #[test]
+        fn exact_ties_keep_the_original_order_when_a_limit_or_page_cuts_them() {
+            // Insertion, ID and date orders all differ. Powers of two scale the
+            // tied vectors without changing one bit of their cosine, and memory 5
+            // underflows to -0.0, which must tie with 0.0.
+            let rows: [(MemoryId, u32, [f32; 2]); 10] = [
+                (40, 6, [1.0, 1.0]),
+                (7, 3, [2.0, 2.0]),
+                (90, 9, [0.0, 3.0]),
+                (23, 8, [4.0, 4.0]),
+                (61, 2, [1.0, 0.0]),
+                (88, 1, [1.0, 1.0]),
+                (5, 10, [-1e-30, 1e18]),
+                (15, 4, [2.0, 2.0]),
+                (2, 7, [0.0, 1.0]),
+                (30, 5, [4.0, 4.0]),
+            ];
+            let by_id: [MemoryId; 10] = [61, 7, 15, 23, 30, 40, 88, 2, 5, 90];
+            let storage = Storage::open_in_memory().unwrap();
+            let conn = storage.connection();
+            for (id, day, vector) in rows {
+                let created_at = format!("2026-01-{day:02}T00:00:00+00:00");
+                insert_row(&conn, id, "ws", &created_at, &vector);
+            }
+            // Whichever workspace index the planner picks, it is not in ID order.
+            conn.execute("UPDATE memories SET scope_id = created_at", [])
+                .unwrap();
+
+            let values = [1.0, 0.0];
+            let query = (anonymous(&values), VectorMetric::Cosine);
+            let config = SearchConfig::default();
+            let dated = SearchOptions {
+                filter: Some(json!({"AND": [
+                    {"created_at": {"lt": "2026-01-09"}},
+                    {"workspace": {"eq": "ws"}}
+                ]})),
+                ..Default::default()
+            };
+            let mut candidates = by_id;
+            candidates.reverse();
+            for (name, options, matching) in [
+                ("none", SearchOptions::default(), 10_usize),
+                ("workspace", in_workspace("ws"), 10),
+                ("filter", dated, 8),
+            ] {
+                for ids in [None, Some(&candidates[..])] {
+                    for limit in 1..=11 {
+                        let context = format!("{name}, {ids:?}, limit {limit}");
+                        let expected =
+                            naive_scan(&conn, ids, query, limit, 0.0, &options, &config).unwrap();
+                        let actual =
+                            production_scan(&conn, ids, query, limit, 0.0, &options, &config)
+                                .unwrap();
+                        assert_eq!(actual.len(), matching.min(limit as usize), "{context}");
+                        assert_same(&actual, &expected, &context);
+                    }
+                }
+
+                let expected =
+                    naive_scan(&conn, None, query, 1000, 0.0, &options, &config).unwrap();
+                match name {
+                    "none" => {
+                        assert_eq!(ids_of(&expected), by_id);
+                        assert_eq!(expected[8].score.to_bits(), (-0.0_f32).to_bits());
+                    }
+                    "workspace" => assert_ne!(ids_of(&expected), by_id, "ties follow the index"),
+                    _ => {}
+                }
+                let mut paged = Vec::new();
+                for page in 0..4 {
+                    let options = SearchOptions {
+                        limit: Some(3),
+                        offset: Some(page * 3),
+                        min_score: Some(0.0),
+                        strategy: Some(SearchStrategy::SemanticOnly),
+                        ..options.clone()
+                    };
+                    paged.extend(
+                        hybrid_search(&conn, "", Some(&values), &options, &config).unwrap(),
+                    );
+                }
+                assert_same(&paged, &expected, name);
+            }
+        }
+
+        #[test]
+        fn only_valid_vectors_of_live_memories_are_scored() {
+            let storage = Storage::open_in_memory().unwrap();
+            let conn = storage.connection();
+            for id in 1..=17 {
+                insert_row(&conn, id, "default", TIMESTAMP, &[1.0, 0.0]);
+            }
+            // 1 and 17 stay untouched, so rejected rows sit between valid ones.
+            conn.execute_batch(
+                "UPDATE memories SET has_embedding = 0 WHERE id = 2;
+                 DELETE FROM embeddings WHERE memory_id = 3;
+                 UPDATE memories SET valid_to = '2026-01-02T00:00:00+00:00' WHERE id = 4;
+                 UPDATE memories SET expires_at = '2026-01-02T00:00:00+00:00' WHERE id = 5;
+                 UPDATE memories SET expires_at = '2999-01-01T00:00:00+00:00' WHERE id = 6;
+                 UPDATE memories SET lifecycle_state = NULL WHERE id = 7;
+                 UPDATE embeddings SET model = 'other' WHERE memory_id = 8;
+                 UPDATE embeddings SET model = 'DEFAULT' WHERE memory_id = 9;
+                 UPDATE embeddings SET dimensions = 3 WHERE memory_id = 10;
+                 UPDATE embeddings SET embedding = zeroblob(12) WHERE memory_id = 11;
+                 UPDATE embeddings SET embedding = zeroblob(7) WHERE memory_id = 12;
+                 UPDATE embeddings SET embedding = x'' WHERE memory_id = 13;
+                 UPDATE memories SET lifecycle_state = 'archived' WHERE id = 14;
+                 UPDATE memories SET memory_type = 'transcript_chunk' WHERE id = 15;
+                 UPDATE embeddings SET embedding = x'0000C07F00000000' WHERE memory_id = 16;",
+            )
+            .unwrap();
+
+            let everything = SearchOptions {
+                include_archived: true,
+                include_transcripts: true,
+                ..Default::default()
+            };
+            let live = SearchOptions::default();
+            let cases: [(&[f32], Option<&str>, &SearchOptions, &[MemoryId]); 5] = [
+                (&[1.0, 0.0], None, &live, &[1, 6, 7, 8, 9, 17]),
+                (&[1.0, 0.0], Some("default"), &live, &[1, 6, 7, 17]),
+                (
+                    &[1.0, 0.0],
+                    Some("default"),
+                    &everything,
+                    &[1, 6, 7, 14, 15, 17],
+                ),
+                (&[1.0, 0.0], Some("absent"), &live, &[]),
+                // 10 declares 3 dimensions but holds 2; 11 holds 3 but declares 2.
+                (&[1.0, 0.0, 0.0], None, &everything, &[]),
+            ];
+            let config = SearchConfig::default();
+            for (values, model, options, ids) in cases {
+                let query = (QueryVector { values, model }, VectorMetric::Cosine);
+                let actual =
+                    production_scan(&conn, None, query, 1000, -1.0, options, &config).unwrap();
+                let expected =
+                    naive_scan(&conn, None, query, 1000, -1.0, options, &config).unwrap();
+                assert_eq!(ids_of(&actual), ids, "{model:?}, {values:?}");
+                assert_same(&actual, &expected, "live memories");
+            }
+        }
+
+        #[test]
+        fn each_score_comes_from_the_vector_of_its_own_row() {
+            // One eight-lane block plus a remainder. A query of ones makes the dot
+            // product of a one-hot vector equal to its value: the memory ID.
+            const DIM: usize = 11;
+            let storage = Storage::open_in_memory().unwrap();
+            let conn = storage.connection();
+            for id in 1..=40_i64 {
+                let mut vector = [0.0_f32; DIM];
+                vector[id as usize * 3 % DIM] = id as f32;
+                if id % 8 == 0 {
+                    // Decoded, then rejected because the score is not finite.
+                    vector = [f32::NAN; DIM];
+                }
+                insert_row(&conn, id, "default", TIMESTAMP, &vector);
+            }
+            // Rejected before decoding: one component short.
+            conn.execute(
+                "UPDATE embeddings SET embedding = zeroblob(?1) WHERE memory_id % 8 = 4",
+                [(DIM as i64 - 1) * 4],
+            )
+            .unwrap();
+
+            let ones = [1.0_f32; DIM];
+            let options = SearchOptions::default();
+            let config = SearchConfig::default();
+            let query = (anonymous(&ones), VectorMetric::DotProduct);
+            for limit in [5, 1000] {
+                let hits =
+                    production_scan(&conn, None, query, limit, 0.0, &options, &config).unwrap();
+                let expected: Vec<_> = (1..=40_i64)
+                    .rev()
+                    .filter(|id| id % 4 != 0)
+                    .take(limit as usize)
+                    .map(|id| (id, (id as f32).to_bits(), Some((id as f32).to_bits())))
+                    .collect();
+                assert_eq!(score_bits(&hits), expected, "limit {limit}");
+            }
+            // Values with no short binary form, against the reference decoder.
+            let uneven: [f32; DIM] = std::array::from_fn(|i| 1.0 / (i as f32 + 3.0));
+            for metric in [VectorMetric::Cosine, VectorMetric::Euclidean] {
+                let query = (anonymous(&uneven), metric);
+                let actual =
+                    production_scan(&conn, None, query, 1000, -1.0, &options, &config).unwrap();
+                let expected =
+                    naive_scan(&conn, None, query, 1000, -1.0, &options, &config).unwrap();
+                assert_eq!(actual.len(), 30);
+                assert_same(&actual, &expected, &format!("{metric:?}"));
+            }
+        }
+
+        #[test]
+        fn non_blob_vectors_fail_only_when_their_length_matches_the_dimension() {
+            use rusqlite::types::{Type, Value};
+            use rusqlite::Error::InvalidColumnType;
+
+            // SQLite's length() counts bytes in a BLOB, but characters in TEXT and
+            // in the text form of a number. Two dimensions need a length of 8.
+            let text = |value: &str| Value::Text(value.to_string());
+            let cases = [
+                (text("12345678"), Some(Type::Text)),
+                (text("éééééééé"), Some(Type::Text)),
+                (text("éééé"), None),
+                (Value::Integer(12_345_678), Some(Type::Integer)),
+                (Value::Integer(7), None),
+                (Value::Real(1234.125), Some(Type::Real)),
+                (Value::Real(0.5), None),
+            ];
+            let outcome = |result: Result<Vec<SearchResult>>| match result {
+                Ok(hits) => Ok(ids_of(&hits)),
+                Err(EngramError::Database(InvalidColumnType(index, name, kind))) => {
+                    Err((index, name, kind.to_string()))
+                }
+                Err(other) => panic!("unexpected error: {other}"),
+            };
+
+            let storage = Storage::open_in_memory().unwrap();
+            let conn = storage.connection();
+            for (id, workspace) in [(1, "clean"), (2, "dirty"), (3, "clean")] {
+                insert_row(&conn, id, workspace, TIMESTAMP, &[1.0, 0.0]);
+            }
+            conn.execute(
+                "UPDATE embeddings SET model = 'other' WHERE memory_id = 2",
+                [],
+            )
+            .unwrap();
+            let valid: &[MemoryId] = &[1, 3];
+            let values = [1.0, 0.0];
+            let everywhere = SearchOptions::default();
+            let config = SearchConfig::default();
+            for (stored, failure) in cases {
+                conn.execute(
+                    "UPDATE embeddings SET embedding = ?1 WHERE memory_id = 2",
+                    params![stored],
+                )
+                .unwrap();
+                let any = (anonymous(&values), VectorMetric::Cosine);
+                for limit in [1, 2] {
+                    let expected = match &failure {
+                        Some(kind) => Err((1, "current_vector".to_string(), kind.to_string())),
+                        None => Ok(valid[..limit as usize].to_vec()),
+                    };
+                    let actual =
+                        production_scan(&conn, None, any, limit, 0.0, &everywhere, &config);
+                    assert_eq!(outcome(actual), expected, "{stored:?}, limit {limit}");
+                    assert!(conn.is_autocommit(), "a failure must close the snapshot");
+                    // The reference selects more columns: only the index differs.
+                    let original = naive_scan(&conn, None, any, limit, 0.0, &everywhere, &config);
+                    let original = outcome(original).map_err(|(_, name, kind)| (1, name, kind));
+                    assert_eq!(original, expected, "reference, {stored:?}, limit {limit}");
+                }
+
+                // A bad vector that the search does not read cannot break it.
+                let default_model = QueryVector {
+                    values: &values,
+                    model: Some("default"),
+                };
+                let by_model = (default_model, VectorMetric::Cosine);
+                let clean = in_workspace("clean");
+                for (query, options, limit, ids) in [
+                    (any, &clean, 5, valid),
+                    (by_model, &everywhere, 5, valid),
+                    (any, &everywhere, 0, &valid[..0]),
+                ] {
+                    let hits =
+                        production_scan(&conn, None, query, limit, 0.0, options, &config).unwrap();
+                    assert_eq!(ids_of(&hits), ids, "{stored:?}, limit {limit}");
+                }
+            }
+        }
+
+        /// The steps of a query plan, in the order SQLite reports them.
+        fn query_plan(conn: &Connection, scan: &VectorScan) -> Vec<String> {
+            let mut stmt = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {}", scan.sql))
+                .unwrap();
+            let mut rows = stmt.query(scan.param_refs().as_slice()).unwrap();
+            let mut steps = Vec::new();
+            while let Some(row) = rows.next().unwrap() {
+                steps.push(row.get("detail").unwrap());
+            }
+            steps
+        }
+
+        /// SQLite writes "SCAN m", or "SCAN TABLE memories AS m" before 3.36.
+        fn reads_table(step: &str, table: &str, alias: &str) -> bool {
+            let mut words = step.split_whitespace();
+            matches!(words.next(), Some("SCAN" | "SEARCH"))
+                && words.take(4).any(|word| word == table || word == alias)
+        }
+
+        #[test]
+        fn vectors_are_read_by_key_and_ties_keep_the_original_order() {
+            let storage = Storage::open_in_memory().unwrap();
+            storage
+                .with_transaction(|conn| {
+                    seed_corpus(conn);
+                    // Make every similarity tie so a change of row order is observable.
+                    conn.execute("UPDATE embeddings SET embedding = (SELECT embedding FROM embeddings WHERE memory_id = 1)", [])?;
+                    Ok(())
+                })
+                .unwrap();
+            let query = QueryVector {
+                values: &[1.0, 0.1, 0.0],
+                model: Some("default"),
+            };
+            let plain = SearchConfig::default();
+            let boosted = SearchConfig {
+                project_context_path: Some("/repo/a".to_string()),
+                ..Default::default()
+            };
+            // Short lists compete with the workspace indexes for access to `memories`.
+            let candidates: [MemoryId; 16] =
+                [30, 4, 11, 47, 25, 2, 58, 13, 36, 7, 41, 19, 52, 9, 22, 60];
+            // Statistics of a nearly empty `embeddings` must change neither the
+            // lookup by key nor the order of ties.
+            for few_vectors in [false, true] {
+                if few_vectors {
+                    // IDs 5, 8 and 11 are eligible in beta. ID 4 also lets
+                    // the short candidate lists exercise a tie across workspaces.
+                    storage
+                        .connection()
+                        .execute_batch(
+                            "DELETE FROM embeddings WHERE memory_id NOT IN (4, 5, 8, 11); ANALYZE;",
+                        )
+                        .unwrap();
+                }
+                for (name, options) in filter_cases() {
+                    for (config, ids) in [
+                        (&plain, None),
+                        (&plain, Some(&candidates[..1])),
+                        (&plain, Some(&candidates[..2])),
+                        (&plain, Some(&candidates[..3])),
+                        (&plain, Some(&candidates[..5])),
+                        (&plain, Some(&candidates[..])),
+                        (&boosted, None),
+                    ] {
+                        let conn = storage.connection();
+                        let columns = if config.project_context_path.is_some() {
+                            BOOSTED_RANKING_COLUMNS
+                        } else {
+                            RANKING_COLUMNS
+                        };
+                        let scan = build_vector_scan(columns, ids, query, &options).unwrap();
+                        let steps = query_plan(&conn, &scan);
+                        let context = format!("{name}, {ids:?}, {few_vectors}: {steps:#?}");
+                        let of_memories = |step: &&String| reads_table(step, "memories", "m");
+                        let of_vectors = |step: &&String| reads_table(step, "embeddings", "e");
+                        let by_key = |step: &String| step.contains("PRIMARY KEY");
+                        assert!(steps.iter().any(|step| of_memories(&step)), "{context}");
+                        assert!(steps.iter().any(|step| of_vectors(&step)), "{context}");
+                        assert!(steps.iter().filter(of_vectors).all(by_key), "{context}");
+
+                        // A rowid probe and a lookup by (type, rowid) can yield
+                        // identical ordering. Compare the actual rows, not index names.
+                        let metric = (query, VectorMetric::Cosine);
+                        let actual =
+                            production_scan(&conn, ids, metric, 60, 0.0, &options, config).unwrap();
+                        let expected =
+                            naive_scan(&conn, ids, metric, 60, 0.0, &options, config).unwrap();
+                        if few_vectors && name == "workspace" && ids.is_none() {
+                            assert_eq!(expected.len(), 3, "{context}");
+                            assert!(
+                                expected.iter().all(|hit| hit.score == expected[0].score),
+                                "{context}"
+                            );
+                        }
+                        assert_same(&actual, &expected, &context);
+                    }
+                }
+            }
         }
 
         #[test]
@@ -2501,3 +3134,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod tied_scan;

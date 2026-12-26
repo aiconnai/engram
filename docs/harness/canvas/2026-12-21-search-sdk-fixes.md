@@ -24,6 +24,8 @@ Scope: Align search ranking, paging, embedding fallback, vector selection and SD
 | Exact vector selection | O(n d + n log k) for n vectors of dimension d | O(k) ranked entries plus hydrated hits | Batch final reads in one snapshot. |
 | First search pages | Larger candidate set for small requests | At least 200 candidates requested for positive limits | Latency impact needs measurement. |
 
+The first row covers ranking only. Selecting rows also has a cost, described under [Complexity](#complexity).
+
 ## Edge Cases
 
 | Edge case | Verification plan |
@@ -108,3 +110,57 @@ A limpeza periódica deve continuar funcionando com o índice vetorial desativad
 Depois da primeira adoção, invalidar o cache, repor a origem e liberar os participantes da disputa com o feedback. Exigir uma tentativa de cada participante na nova fase. Verificar que a espera longa recebe o sinal de encerramento e retorna normalmente. A ausência de escritor ativo, isoladamente, também ocorre quando a thread falha.
 
 Na cópia de teste, suprimir a participação após a invalidação e injetar pânico na thread de limpeza durante o cenário de espera longa. Cada alteração deve fazer falhar o teste correspondente. Na preparação dos testes de expiração, usar o mesmo comando parametrizado e conferir que apenas uma linha foi alterada.
+
+## vector-scan-equivalence
+
+The exact scan ranks eligible vectors from one SQLite snapshot and uses scan order to break score ties. PR #296 first replaced the scalar subquery of `6ec3d717` with a join. Review found that the join could change the order of ties (J1) and scan the whole vector table for each memory (J2). The scan goes back to the `6ec3d717` query. The PR keeps four changes in how rows are read. Each blob is borrowed while its row is valid, the vector and ID column positions are resolved once per scan, one `Vec<f32>` is reused for decoding, and the decoder fills it with `extend` instead of one `push` per value.
+
+### Risks
+
+| Risk | Trigger | Effect | Mitigation | Test |
+|---|---|---|---|---|
+| J1. Tie order changes | After `ANALYZE` on 1,500 memories with equal vectors, the join read `idx_memories_workspace_created` while the subquery read `idx_memories_workspace_scope`. | The same 60 memories were eligible, but the first ID changed from 154 to 189 in semantic and hybrid search. | Restore the scalar subquery and its filters. | `ties_follow_the_scalar_scan_before_and_after_analyze` compares both strategies and several pages with the `6ec3d717` query. It also checks the exact bits of each final score against the global rank, including on later pages (K3). |
+| J2. Quadratic vector scan | Statistics were collected when `embeddings` had one row, and the table then grew. The join planned `SCAN m` followed by `SCAN e`. | With 10,000 memories, full-scan steps rose from 9,999 to 99,999,999. | Restore the scalar subquery, which used the primary key in the same run. | `vector_growth_after_analyze_keeps_the_scan_linear` grows the table without refreshing statistics and bounds full-scan steps by the number of memories. `vectors_are_read_by_key_and_ties_keep_the_original_order` requires the primary-key lookup, including after `ANALYZE` with four vectors. |
+| J2. Repeated scans while choosing between HNSW and exact search | With stale statistics, SQLite can turn the eligibility checks in `6ec3d717` into joins and rescan the vectors for each memory or sampled ID. | Choosing a search path can cost more than scanning all vectors once. | Check for a vector with a scalar subquery that returns 1 or `NULL`, so that both checks find each vector by primary key. | `vector_growth_after_analyze_keeps_the_scan_linear` checks counts and bounds full-scan and VM steps for both probes. |
+| K1. Repeated memory scans in the sample check | Statistics were collected with one memory, one vector and one tag link, and the tables then grew to 10,000 memories. The search used the `tags.exists` filter without a workspace. | At `0e8d229d`, checking 1,024 sampled IDs took 5,121,861 full-scan steps, compared with 10,243,722 in `6ec3d717`. The count was correct. With fresh statistics, neither version needed a full-scan step. | Keep the primary key as the only `WHERE` term of the sample lookup and test the filters in a `CASE`. This keeps the tag check out of the `WHERE` clause that SQLite rewrote as a join. The exact scan and the capped count keep their queries. | `tag_presence_filter_after_growth_keeps_the_probes_linear` runs the exact scan and both checks with `tags.exists` true and false, and with a model that has no vectors. It checks results and bounds full-scan and VM steps before and after statistics are refreshed. |
+| Scans with other filters | A filter has no useful index or adds its own subquery, or SQLite picks another plan when statistics change. | Selection can visit many memories or tag links to find few results. The capped count and the exact scan can visit every memory even when none qualifies. | Claim key lookups only for the tested queries. Add a growth case when a filter gains a subquery. | Filters outside the growth tests have no bound on scan steps. |
+| Buffer exposes an earlier vector | A malformed or non-finite vector sits between valid rows. | A memory could receive the score of another row. | Clear the buffer before each decode and skip rejected blobs. The borrow checker keeps a borrowed blob from outliving its row. | `reused_decode_buffer_never_exposes_the_previous_vector` and `each_score_comes_from_the_vector_of_its_own_row` |
+| Borrowed read treats a non-BLOB value differently | SQLite stores text or a number whose `length()` matches the expected size. | A typed error could become a skipped row. | Skip only `NULL` and return `InvalidColumnType` for other types. | `non_blob_vectors_fail_only_when_their_length_matches_the_dimension` |
+
+J1, J2 and K1 were reproduced only with planner statistics present. J2 and K1 also needed statistics older than the data. Existing databases may already have these statistics, for example after maintenance with an external tool. Restoring the query matches the tie order of `6ec3d717` under the same statistics. It does not fix one order for every plan, because SQLite can still choose another index when statistics change.
+
+### Complexity
+
+Selecting rows and ranking vectors have separate costs. A search pays for every memory it visits, even if the filters reject all of them and nothing is ranked. With no eligible vectors, the exact scan still took 999 full-scan steps for 1,000 memories and 9,999 for 10,000.
+
+| Stage | Rows | Time |
+|---|---|---|
+| Filter memories | r visited, including rejected ones | O(r f), where f is the average filter cost per visited memory |
+| Look up vectors | n memories that pass the filters, among v stored vectors | O(n log v) |
+| Decode and score | m vectors with the right model, dimension d and length | O(m d) |
+| Rank | q finite scores that reach `min_score`, for k finalists | O(q log(k + 1)) |
+
+Here q ≤ m ≤ n ≤ r. The values of r and f depend on the filters, the indexes and the plan SQLite chooses, and f can include subqueries such as tag checks. With the J2 plan, the join visited O(n v) vector rows instead of doing one key lookup per memory. Loading the finalists is a separate step.
+
+With HNSW enabled, eligibility checks can add selection work before ranking. The capped count stops after at most 4,096 eligible memories, but it can visit every memory when fewer qualify. If the count reaches that cap and the search needs more to decide, a second check looks at up to 1,024 indexed IDs. Neither check decodes vectors. In K1, the second check scanned `memories` again for each sampled ID, so its cost grew with both the sample and the table.
+
+Decoding and ranking need O(d + k) working space. The borrowed read removes the `Vec<u8>` allocation for each vector, and reusing the buffer removes the `Vec<f32>` allocation after the first. With 10,000 valid vectors, reuse alone saved 9,999 Rust allocations per vector search. The saving depends on m, not on r. These changes do not alter the time complexity of ranking.
+
+### Alternatives
+
+| Approach | Decision | Reason |
+|---|---|---|
+| `CROSS JOIN` with `memories` on the left | Rejected | It fixes the loop order but leaves the index choice to SQLite, which allowed J1 and J2. |
+| Break ties by memory ID | Rejected | The order would be stable but different from `6ec3d717`. |
+| Approximate index | Rejected | It would change recall and leave the exact fallback untouched. |
+| Previous query with borrowed reads and a reused buffer | Accepted | It keeps the `6ec3d717` query and avoids two allocations per vector after the first. |
+
+### Measurement and reversal
+
+Verify result order and scores before comparing latency. Latency figures measured at `844b2628` include the join and do not describe this version. Use the same query on every side. Comparing with `6ec3d717` measures the four row-reading changes together, including the move from `push` to `extend`. To isolate buffer reuse, compare with a disposable copy of this version that only moves `let mut buffer = Vec::new()` inside the row loop. Both sides of that comparison use `extend`, so it says nothing about the decoder change.
+
+The allocation saving is exact and repeatable, but the latency effect of buffer reuse alone is uncertain. Two paired comparisons at `0e8d229d`, with 64 and 384 dimensions, did not meet the precision criteria for showing a gain above run-to-run noise. Do not attribute the full difference from `6ec3d717` to the buffer. Use the unchanged Criterion search suite with 10,000 memories on one machine. Report the host and latency separately from the GitHub measurement. The 10 ms target applies to the synthetic benchmark.
+
+If equivalence fails, revert the squash commit for PR #296. If the PR was merged without squashing, revert the entire PR. Rolling back to `844b2628` would restore the join and both regressions in J1 and J2. No storage migration is needed.
+
+Switching `rank_current_vectors` back to `decode_embedding_blob` still calls the new decoder. Even restoring the old decoder would leave the column lookups and both eligibility probes in place. A wrong count in either probe could change the choice between HNSW and exact search.

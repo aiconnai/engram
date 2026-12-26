@@ -491,3 +491,7 @@ Ao atingir a capacidade do histórico de adoções ou rejeições, incluir o reg
 Em cada histórico cheio, descartar primeiro o registro mais antigo entre os que expiram juntos, sem renovar a validade original. Verificar o agendamento da limpeza, o caminho sem HNSW e a preservação do cache em caso de erro. Testar a disputa pela mesma consulta após invalidação e limitar as tentativas nos testes concorrentes.
 
 Exigir participação de cada thread na fase posterior à invalidação e confirmar que a espera da limpeza termina normalmente no encerramento. Vincular o ID da memória como parâmetro nas duas preparações de expiração.
+
+## Varredura vetorial (2026-12-25)
+
+Reduzir o custo do cenário híbrido com 10 mil memórias preservando a consulta de ranking de `6ec3d717`, os filtros, as pontuações e a ordem de desempate sob as mesmas estatísticas do SQLite. Verificar a ordem e a pontuação final de cada página antes e depois de `ANALYZE`. Limitar o trabalho da varredura e das duas consultas de elegibilidade do HNSW quando as estatísticas estiverem defasadas, inclusive na amostragem com o filtro `tags.exists`. Medir o efeito da reutilização do buffer mantendo a consulta e a leitura dos bytes constantes. O [plano de verificação](./canvas/2026-12-21-search-sdk-fixes.md#vector-scan-equivalence) distingue a meta de 10 ms das medições de cada máquina.
