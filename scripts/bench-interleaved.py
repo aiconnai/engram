@@ -20,6 +20,8 @@ CASES = ("hybrid", "semantic", "keyword")
 COMPARISONS = {"aa": ("b", "control"), "ab": ("a", "b")}
 ITERATIONS = 11
 MAX_SPREAD_PCT = 10
+# Linux epoll accepts a signed 32-bit timeout in milliseconds. Use whole seconds.
+MAX_TIMEOUT_SECONDS = (2**31 - 1) // 1000
 
 
 def sha256_file(path: Path) -> str:
@@ -179,9 +181,15 @@ def run(args):
         raise ValueError("pairs must be positive, even and divisible by the number of sessions")
     if args.blocks_per_pair < 2:
         raise ValueError("at least two blocks per pair are needed to measure both orders")
-    for value in (args.ready_timeout, args.query_timeout, args.shutdown_timeout):
-        if not math.isfinite(value) or value <= 0:
-            raise ValueError("timeouts must be finite and positive")
+    for flag, value in (
+        ("--ready-timeout", args.ready_timeout),
+        ("--query-timeout", args.query_timeout),
+        ("--shutdown-timeout", args.shutdown_timeout),
+    ):
+        if not math.isfinite(value) or value <= 0 or value > MAX_TIMEOUT_SECONDS:
+            raise ValueError(
+                f"{flag} must be finite, positive, and at most {MAX_TIMEOUT_SECONDS} seconds"
+            )
     output = args.output_dir.resolve()
     if ROOT == output or ROOT in output.parents or any((p / ".git").exists() for p in output.parents):
         raise ValueError("store results outside the worktrees")
@@ -238,7 +246,10 @@ def run(args):
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog=f"All timeouts must be positive and at most {MAX_TIMEOUT_SECONDS} seconds.",
+    )
     parser.add_argument("--bin-a", type=Path, required=True, help="Baseline search benchmark executable")
     parser.add_argument(
         "--bin-b",
@@ -264,9 +275,10 @@ def parse_args(argv=None):
 
 
 def main(argv=None):
+    """Reserve exit code 1 for a completed, failed A/A control."""
     try:
         return run(parse_args(argv))
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as exc:
         print(f"interleaved benchmark failed: {exc}", file=sys.stderr)
         return 2
 

@@ -7,14 +7,14 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest import mock
 
-_SPEC = importlib.util.spec_from_file_location(
-    "bench_interleaved", Path(__file__).with_name("bench-interleaved.py")
-)
+_SCRIPT = Path(__file__).resolve().with_name("bench-interleaved.py")
+_SPEC = importlib.util.spec_from_file_location("bench_interleaved", _SCRIPT)
 assert _SPEC is not None and _SPEC.loader is not None
 interleaved = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(interleaved)
@@ -211,11 +211,66 @@ class InterleavedTests(unittest.TestCase):
     def test_preflight_validation(self):
         for args in [("--pairs", "3"), ("--sessions", "0"), ("--sessions", "3"),
                      ("--blocks-per-pair", "1"), ("--query-timeout", "nan"),
+                     ("--ready-timeout", "0"), ("--query-timeout", "inf"),
+                     ("--shutdown-timeout", "-1"),
                      ("--bin-b", self.a), ("--sha256-b", "bad"),
                      ("--output-dir", self.root), ("--output-dir", interleaved.ROOT / "results")]:
             with self.subTest(args=args):
                 self.assertEqual(self.execute(*args), 2)
+        self.assertFalse((self.root / "out").exists())
         self.assertFalse(self.a.with_suffix(".started").exists())
+        self.assertFalse(self.b.with_suffix(".started").exists())
+
+    def test_cli_excessive_timeouts_fail_preflight(self):
+        out = self.root / "out"
+        for flag in ("--ready-timeout", "--query-timeout", "--shutdown-timeout"):
+            for value in ("2147484", "3000000", "1e10"):
+                with self.subTest(flag=flag, value=value):
+                    result = subprocess.run(
+                        [sys.executable, _SCRIPT, "--bin-a", self.a, "--bin-b", self.b,
+                         "--pairs", "2", "--blocks-per-pair", "3", "--output-dir", out, flag, value],
+                        capture_output=True, text=True, timeout=15,
+                    )
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(flag, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertFalse(out.exists())
+        self.assertFalse(self.a.with_suffix(".started").exists())
+        self.assertFalse(self.b.with_suffix(".started").exists())
+
+    def test_runtime_timeout_overflow_preserves_error_and_cleans_up(self):
+        real_select = interleaved.selectors.DefaultSelector.select
+        real_wait = subprocess.Popen.wait
+
+        def overflow_select(selector, timeout=None):
+            # Let all workers finish the handshake before forcing a query error.
+            if timeout is not None and timeout <= 5:
+                raise OverflowError("timeout is too large")
+            return real_select(selector, timeout)
+
+        def overflow_wait(proc, timeout=None):
+            if timeout is not None:
+                raise OverflowError("timeout is too large")
+            return real_wait(proc)
+
+        for name, patcher in (
+            ("select", mock.patch.object(interleaved.selectors.DefaultSelector, "select",
+                                         new=overflow_select)),
+            ("wait", mock.patch.object(subprocess.Popen, "wait", new=overflow_wait)),
+        ):
+            with self.subTest(point=name):
+                with patcher:
+                    self.assertEqual(self.execute("--query-timeout", "5"), 2)
+                self.assertIn("interleaved benchmark failed: timeout is too large", self.stderr.getvalue())
+                raw, summary = self.load("raw"), self.load("summary")
+                self.assertFalse(raw["completed"])
+                self.assertFalse(summary["completed"])
+                self.assertEqual(summary["control_status"], "incomplete")
+                self.assertIsNone(summary["control_failed"])
+                self.assertEqual(raw["error"], "timeout is too large")
+                self.assertEqual(summary["error"], "timeout is too large")
+                self.assert_all_started_exited()
+                (self.root / "out").rename(self.root / name)
 
     def test_no_proc_counters(self):
         with mock.patch.object(Path, "read_text", side_effect=OSError):

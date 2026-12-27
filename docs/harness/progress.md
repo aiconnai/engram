@@ -8,8 +8,8 @@
 | Active plan | `docs/harness/progress/2026-10-26-remediation.md` |
 | Last review | `2026-12-19 — post-review independente pré-tag v0.24.1 (CHANGELOG + channel-matrix + readiness + SPEC; subagente read-only, REVIEW_VERDICT PASS): docs/harness/reviews/2026-12-19-remediation-2026-10-26-v3-post.md (cobre e97b6551..62fd5192 na branch chore/prepare-v0241-notes-and-matrix). Parecer técnico independente, NÃO substitui receipts humanos H1 pendentes.` |
 | Last sensors | `docs/harness/.sensors-last (verified by sensors.sh verify-current)` |
-| Last commit | `0d0de185aa23202348d626d122bab0055764731a` |
-| Last live-state check | `No PR #297, executar sensors.sh full, sensors.sh verify-current e check-live-state.sh --progress docs/harness/progress.md. Após eventual squash, atualizar a referência para o pai do commit integrado e repetir as verificações.` |
+| Last commit | `3b59fcbee7907cce90c47307d49a5745aac96bd4` |
+| Last live-state check | `Executar sensors.sh full, sensors.sh verify-current e check-live-state.sh --progress docs/harness/progress.md. Se o próximo commit após o squash atualizar o estado vivo, registrar em Last commit o SHA do próprio squash (primeiro pai do novo commit) e repetir as três verificações.` |
 
 > Resumo vivo, **≤150 linhas** (task H6). Orçamentos, medição e regras de retenção:
 > [`context-budget.md`](./context-budget.md). O texto anterior deste arquivo foi movido
@@ -23,7 +23,7 @@
   pipeline, claims públicos). [SPEC](./SPEC.md); [plano](./plans/2026-10-26-remediation-plan.md);
   log ativo [`progress/2026-10-26-remediation.md`](./progress/2026-10-26-remediation.md).
 - **Handoff (2026-10-27), ler antes de agir**: [`progress/2026-10-27-remediation-handoff.md`](./progress/2026-10-27-remediation-handoff.md).
-- **Busca híbrida (2026-12-26)** — [PR #297](https://github.com/aiconnai/engram/pull/297) sobre `a0213dac`. Os [resultados](./progress/2026-10-26-remediation.md#hybrid-search-10k) separam falhas do A/A, série externa (−2,53%) e protocolo versionado (−2,72% / −2,34% / −2,15%) no Linux ARM64. Meta de 10 ms no Linux x86-64, recibo `H1` e merge seguem pendentes. Ver [riscos e reversão](./canvas/2026-12-26-hybrid-search-10k.md).
+- **Busca híbrida (2026-12-27)** — [PR #297](https://github.com/aiconnai/engram/pull/297) sobre `a0213dac`. O [histórico](./progress/2026-10-26-remediation.md#hybrid-search-10k) separa as falhas iniciais do A/A, o ensaio externo e as validações de `0d0de185` e `3b59fcbe`. Na rodada V01–V08, a variação pareada no Linux ARM64 foi de −3,71% e −2,58% com três processos e −1,95% com quatro. A possível influência do processo compartilhado na busca lexical segue em aberto (V08). Meta de 10 ms no Linux x86-64, recibo `H1` e merge seguem pendentes. Ver [riscos e reversão](./canvas/2026-12-26-hybrid-search-10k.md).
 - **Autorização anterior** (owner, chat, 2026-12-19): sobre `main` `e97b6551` (`#291`), abrir PR pré-tag `v0.24.1` movendo `#290`/`#291` para `## [0.24.1] - 2026-12-19` em `CHANGELOG.md` e atualizando `observed_utc` em `channel-matrix.toml` (mantendo `engram-types` em `0.24.0`), validar e **parar antes do merge**.
 - **Limites**: merge do PR em `main` exige todos os checks obrigatórios verdes no `HEAD` exato (nunca `--admin`); sem push de novas tags, criação de GitHub Release ou publicação externa em `crates.io`, `PyPI`, `npm` e `Homebrew` sem aprovação humana separada; receipts humanos `H1` permanecem pendentes (nunca fabricados); sem remoção de branches/worktrees, dados reais ou inferência paga. [Negativo do harness](./WHAT_WE_DONT_DO.md); [Gates](./GATES.md); [SPEC](./SPEC.md).
 - **Última evidência**: PR `#291` (`e97b6551`) + dry-runs `v0.24.1` (`50526643444`/`50526645972`) + [`Pré-tag v0.24.1`](./progress/2026-10-26-remediation.md#pre-tag-v0241-release-hygiene-2026-12-19) (`62fd519`, [post-review v3 PASS](./reviews/2026-12-19-remediation-2026-10-26-v3-post.md)).

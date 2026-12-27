@@ -1,5 +1,6 @@
 """Offline tests for paired search diagnostics. No Rust build is required."""
 import contextlib
+from decimal import Decimal
 from fractions import Fraction
 import importlib.util
 import io
@@ -129,6 +130,8 @@ class PairedTests(unittest.TestCase):
         case = paired.CASES[0]
         raw = home / "search_scale" / case / "10000/new"
         for file, key, value in [("sample", "times", [float("nan")] * 50),
+                                 ("sample", "iters", [True] * 50),
+                                 ("sample", "times", [float("inf")] * 50),
                                  ("sample", "iters", [1] * 50),
                                  ("benchmark", "full_id", "wrong")]:
             path = raw / (file + ".json")
@@ -272,6 +275,7 @@ if "ENGRAM_SEARCH_BENCH_PHASES" in os.environ:
             self.assertEqual(self.summary()["results"][case]["b_ms"], 6.5)
         for i, change in enumerate([dict(dimensions=32), dict(iterations=0),
                                     dict(statements=[]), dict(samples=report["samples"][1:]),
+                                    dict(samples=[dict(s, ms=True) for s in report["samples"]]),
                                     dict(samples=[dict(s, ms=float("nan")) for s in report["samples"]])]):
             emit(dict(report, **change))
             with self.subTest(i=i), self.assertRaises(ValueError):
@@ -283,6 +287,112 @@ if "ENGRAM_SEARCH_BENCH_PHASES" in os.environ:
         self.a.write_text("#!/bin/sh\nexit 3\n")
         with self.assertRaises(subprocess.CalledProcessError):
             self.execute("--mode", "aa", "--output-dir", self.root / "other")
+
+    def test_positive_and_pair_spread_numeric_types(self):
+        for valid in (1, 1.5, Decimal("3.10"), Fraction(31, 10)):
+            self.assertEqual(paired.positive(valid), valid)
+        for invalid in (
+            True, False, 0, -1, 0.0, -0.5, float("nan"), float("inf"), float("-inf"),
+            Decimal("0"), Decimal("-1.5"), Decimal("NaN"), Decimal("sNaN"),
+            Decimal("Infinity"), Decimal("-Infinity"),
+            Fraction(0, 1), Fraction(-1, 2), "3.1", None,
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                paired.positive(invalid)
+
+        for a_ms, b_ms in (
+            (Decimal("3.10"), Decimal("3.41")),
+            (Fraction(31, 10), Fraction(341, 100)),
+            (Fraction(3_000_001, 1_000_000), Fraction(33_000_011, 10_000_000)),
+            (9, Decimal("9.9")),
+        ):
+            spread = paired.pair_spread_pct(a_ms, b_ms)
+            self.assertIsInstance(spread, Fraction)
+            self.assertEqual(spread, Fraction(10, 1))
+        for bad in (True, float("nan"), Decimal("NaN"), Decimal("Infinity")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                paired.pair_spread_pct(bad, 10)
+
+        self.assertEqual(paired.control_status("aa", Decimal("10")), "passed")
+        self.assertEqual(paired.control_status("aa", Decimal("10.000000000000001")), "failed")
+
+    def test_cli_aa_phases_exact_ten_percent_boundary(self):
+        base = self.a.read_text()
+        cases = [
+            ("below", [3.409997, 3.410002], 0, "passed", False),
+            ("exact", [3.409998, 3.410002], 0, "passed", False),
+            ("above", [3.409998, 3.410003], 1, "failed", True),
+        ]
+        for name, b_mid, expected_code, expected_status, expected_failed in cases:
+            with self.subTest(name=name):
+                binary = self.root / f"cli-phase-{name}"
+                binary.write_text(base + f"""
+if "ENGRAM_SEARCH_BENCH_PHASES" in os.environ:
+    mid = {b_mid!r} if Path.cwd().name.endswith("b") else [3.099995, 3.100005]
+    series = [2.7, 2.8, 2.9, 3, 3.05] + mid + [3.45, 3.5, 3.6, 3.7, 3.8]
+    report = dict(
+        dimensions=64,
+        iterations=11,
+        statements=[dict(phase=p, vm_steps=42, plan=["SCAN m"]) for p in ("bm25", "vector")],
+        samples=[dict(case=k, ms=v if k == "hybrid" else 2, block=i)
+                 for k in ("keyword", "hybrid", "semantic")
+                 for i, v in enumerate(series, 1)],
+    )
+    Path(os.environ["ENGRAM_SEARCH_BENCH_PHASES"]).write_text(json.dumps(report))
+""")
+                binary.chmod(0o700)
+                out_dir = self.root / f"out-cli-phase-{name}"
+                run = self.run_cli("--mode", "aa", "--phases", "--bin-a", binary,
+                                   "--pairs", "2", "--output-dir", out_dir)
+                self.assertEqual(run.returncode, expected_code, run.stderr)
+                report = self.summary(out_dir)
+                self.assertIs(report["control_failed"], expected_failed)
+                self.assertEqual(report["control_status"], expected_status)
+                hybrid = report["results"]["hybrid"]
+                self.assertEqual(hybrid["control_status"], expected_status)
+                if name == "exact":
+                    self.assertEqual(hybrid["a_ms"], 3.1)
+                    self.assertEqual(hybrid["b_ms"], 3.41)
+                    self.assertEqual(hybrid["max_pair_spread_pct"], 10.0)
+                elif name == "below":
+                    self.assertLess(hybrid["max_pair_spread_pct"], 10.0)
+                else:
+                    self.assertGreater(hybrid["max_pair_spread_pct"], 10.0)
+                for other in ("hybrid_memories", "semantic_only_memories", "keyword", "semantic"):
+                    self.assertEqual(report["results"][other]["control_status"], "passed")
+                run_data = json.loads((out_dir / "01-a" / "run.json").read_text())
+                self.assertEqual(set(run_data["hybrid"].keys()), {"ms"})
+                self.assertIs(type(run_data["hybrid"]["ms"]), float)
+
+    def test_cli_aa_criterion_exact_ten_percent_boundary(self):
+        self.check_criterion_boundary((10, 30_000_010, 30_000_010), (10, 33_000_011, 33_000_011))
+
+    def test_cli_aa_criterion_distinct_central_samples(self):
+        # Each arm has a repeating-decimal median. Their ratio is exactly 11/10.
+        self.check_criterion_boundary((3, 9_000_001, 9_000_003), (15, 49_500_009, 49_500_013))
+
+    def check_criterion_boundary(self, a, b):
+        for offset, expected in [(-1, "passed"), (0, "passed"), (1, "failed")]:
+            with self.subTest(offset=offset):
+                iters, low, high = b
+                changed = (iters, low + offset, high + offset)
+                script = FAKE.replace("TIME_B", "9").replace("    ns = ms * 1e6", f"""
+    n, left, right = {a!r} if Path.cwd().name.endswith("a") else {changed!r}
+    ns = (left + right) / (2 * n)
+""").replace("iters=[2]*50, times=[2*ns]*50", "iters=[n]*50, times=[left, right]*25")
+                self.a.write_text(f"#!{sys.executable}\n" + script)
+                out = self.root / f"boundary-{offset}"
+                run = self.run_cli("--mode", "aa", "--bin-a", self.a, "--pairs", "2", "--output-dir", out)
+                self.assertEqual(run.returncode, int(offset > 0), run.stderr)
+                report = self.summary(out)
+                self.assertIs(report["control_failed"], offset > 0)
+                self.assertEqual(report["control_status"], expected)
+                for case in paired.CASES:
+                    result = report["results"][case]
+                    self.assertEqual(result["control_status"], expected)
+                    spread = result["max_pair_spread_pct"]
+                    self.assertEqual((spread > 10) - (spread < 10), offset)
+                    self.assertIs(type(report["runs"][0]["a"][case]["ms"]), float)
 
     def test_host_counters_and_threshold(self):
         data = paired.telemetry({"ticks": [0]*8}, {"ticks": list(range(8))})

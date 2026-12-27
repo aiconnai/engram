@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run already built Criterion search binaries in balanced pairs, offline."""
 import argparse
+from decimal import Decimal
 from fractions import Fraction
 import hashlib
 import json
@@ -17,7 +18,8 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ("hybrid_memories", "semantic_only_memories")
 PHASES = ("keyword", "hybrid", "semantic")
-CONTROL_MAX_SPREAD_PCT = 10.0
+CONTROL_MAX_SPREAD_PCT = 10
+NS_PER_MS = 1_000_000
 FILTER = "^search_scale/(" + "|".join(CASES) + ")/10000$"
 
 
@@ -84,9 +86,20 @@ def telemetry(before, after):
 
 
 def positive(value):
-    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+    if type(value) not in (int, float, Decimal, Fraction):
+        raise ValueError(f"expected a finite positive number, got {value!r}")
+    # Reject extreme exponents before constructing a potentially huge Fraction.
+    # Reports must still be representable as finite, positive JSON floats.
+    if isinstance(value, Decimal) and not value.is_finite():
+        raise ValueError(f"expected a finite positive number, got {value!r}")
+    if not math.isfinite(value) or float(value) <= 0:
         raise ValueError(f"expected a finite positive number, got {value!r}")
     return value
+
+
+def to_fraction(value):
+    value = positive(value)
+    return Fraction(str(value)) if isinstance(value, float) else Fraction(value)
 
 
 def verdict(low, high, target):
@@ -102,25 +115,29 @@ def criterion(home, case, threshold):
     raw = home / case_id / "new"
     if json.loads((raw / "benchmark.json").read_text())["full_id"] != case_id:
         raise ValueError(f"wrong Criterion identity for {case_id}")
-    sample = json.loads((raw / "sample.json").read_text())
+    sample = json.loads((raw / "sample.json").read_text(), parse_float=Decimal)
     if len(sample["iters"]) != 50 or len(sample["times"]) != 50:
         raise ValueError(f"expected 50 samples for {case_id}")
-    times = [positive(t) / positive(n) for t, n in zip(sample["times"], sample["iters"])]
-    estimate = json.loads((raw / "estimates.json").read_text())["median"]
-    point = positive(estimate["point_estimate"])
-    if not math.isclose(point, median(times), rel_tol=1e-8):
+    times = [to_fraction(t) / to_fraction(n) for t, n in zip(sample["times"], sample["iters"])]
+    sample_median_ns = median(times)
+    estimate = json.loads((raw / "estimates.json").read_text(), parse_float=Decimal)["median"]
+    point = to_fraction(estimate["point_estimate"])
+    if not math.isclose(point, sample_median_ns, rel_tol=1e-8):
         raise ValueError(f"median inconsistent with raw samples for {case_id}")
     ci = estimate["confidence_interval"]
-    low_ns, high_ns = [positive(ci[key]) for key in ("lower_bound", "upper_bound")]
-    if low_ns > high_ns or ci["confidence_level"] != 0.95:
+    low_ns, high_ns = [to_fraction(ci[key]) for key in ("lower_bound", "upper_bound")]
+    if low_ns > high_ns or ci["confidence_level"] != Decimal("0.95"):
         raise ValueError(f"invalid 95% interval for {case_id}")
     if not low_ns <= point <= high_ns:
         raise ValueError(
             f"median inconsistent with 95% interval for {case_id}: "
-            f"{point / 1e6} ms outside [{low_ns / 1e6}, {high_ns / 1e6}] ms"
+            f"{float(point / NS_PER_MS)} ms outside "
+            f"[{float(low_ns / NS_PER_MS)}, {float(high_ns / NS_PER_MS)}] ms"
         )
-    ms, low, high = point / 1e6, low_ns / 1e6, high_ns / 1e6
-    return dict(ms=ms, ci95_ms=[low, high], target=verdict(low, high, threshold),
+    ms = sample_median_ns / NS_PER_MS
+    low, high = low_ns / NS_PER_MS, high_ns / NS_PER_MS
+    return dict(ms=ms, ci95_ms=[float(low), float(high)],
+                target=verdict(low, high, to_fraction(threshold)),
                 sampling=sample["sampling_mode"])
 
 
@@ -140,7 +157,7 @@ def run_arm(directory, binary, settings):
     for case in CASES:
         result[case] = criterion(home, case, settings.threshold_ms)
     if settings.phases:
-        phases = json.loads((directory / "phases.json").read_text())
+        phases = json.loads((directory / "phases.json").read_text(), parse_float=Decimal)
         if phases["dimensions"] != 64 or phases["iterations"] != 11:
             raise ValueError("unexpected phase corpus or iteration count")
         measured = {s["phase"] for s in phases["statements"] if positive(s["vm_steps"]) and s["plan"]}
@@ -148,7 +165,7 @@ def run_arm(directory, binary, settings):
             raise ValueError("missing SQL trace or step counters")
         for case in PHASES:
             samples = [s for s in phases["samples"] if s["case"] == case]
-            values = [positive(s["ms"]) for s in samples]
+            values = [to_fraction(s["ms"]) for s in samples]
             if sorted(s["block"] for s in samples) != list(range(1, 13)):
                 raise ValueError("incomplete phase samples")
             result[case] = {"ms": median(values)}
@@ -156,17 +173,17 @@ def run_arm(directory, binary, settings):
 
 
 def pair_spread_pct(a_ms, b_ms):
-    """Compute exact relative pair spread (%) from decimal inputs."""
-    low, high = sorted((Fraction(str(positive(a_ms))), Fraction(str(positive(b_ms)))))
+    """Compute exact relative pair spread (%) from rational or decimal inputs."""
+    low, high = sorted((to_fraction(a_ms), to_fraction(b_ms)))
     return 100 * (high - low) / low
 
 
 def compare(pairs, case):
-    a = [pair["a"][case]["ms"] for pair in pairs]
-    b = [pair["b"][case]["ms"] for pair in pairs]
+    a = [to_fraction(pair["a"][case]["ms"]) for pair in pairs]
+    b = [to_fraction(pair["b"][case]["ms"]) for pair in pairs]
     changes = [(y / x - 1) * 100 for x, y in zip(a, b)]
-    result = dict(a_ms=median(a), b_ms=median(b), paired_pct=median(changes),
-                  paired_ms=median(y - x for x, y in zip(a, b)),
+    result = dict(a_ms=float(median(a)), b_ms=float(median(b)), paired_pct=float(median(changes)),
+                  paired_ms=float(median(y - x for x, y in zip(a, b))),
                   max_pair_spread_pct=max(pair_spread_pct(x, y) for x, y in zip(a, b)),
                   faster_pairs=sum(y < x for x, y in zip(a, b)))
     if case in CASES:
@@ -185,7 +202,8 @@ def control_status(mode, spread):
 
 
 def write(path, data):
-    path.write_text(json.dumps(data, allow_nan=False, indent=2) + "\n")
+    # Keep raw medians rational until the JSON serialization boundary.
+    path.write_text(json.dumps(data, default=float, allow_nan=False, indent=2) + "\n")
 
 
 def run(args):
@@ -220,11 +238,11 @@ def run(args):
             directory = output / f"{index + 1:02}-{label}"
             pair[label] = run_arm(directory, binary, args)
             write(directory / "run.json", pair[label])
-            print(directory.name, pair[label]["hybrid_memories"]["ms"], flush=True)
+            print(directory.name, float(pair[label]["hybrid_memories"]["ms"]), flush=True)
         pairs.append(pair)
     cases = CASES + (PHASES if args.phases else ())
     results = {case: compare(pairs, case) for case in cases}
-    # Decide on the decimal inputs before rounding the reports for JSON.
+    # Decide on exact rational spreads before rounding the reports for JSON.
     worst = max(result["max_pair_spread_pct"] for result in results.values())
     for result in results.values():
         spread = result["max_pair_spread_pct"]

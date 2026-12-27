@@ -254,7 +254,10 @@ python3 scripts/bench-paired-ab.py --bin-a "$A" --bin-b "$B" --output-dir "$OUT/
 - The command exits `0` for a completed A/B comparison or a passing A/A
   control. It writes `summary.json` and exits `1` if any A/A pair differs by
   more than 10% of the faster arm in either Criterion case or any requested
-  phase. Exactly 10% passes. Invalid inputs and execution errors exit `2`.
+  phase. Exactly 10% passes. The check uses exact medians of decimal phase
+  samples and Criterion time/iteration ratios. The JSON reports round to
+  floating point, so use the control status for borderline values.
+  Invalid inputs and execution errors exit `2`.
 - `--phases` requires both binaries to support `ENGRAM_SEARCH_BENCH_PHASES`.
   Each arm writes a new `phases.json` with query plans, SQLite virtual machine
   step counts and 12 rotating blocks of 11 queries per case after warmup.
@@ -304,6 +307,9 @@ are dependent.
 
 Use `--sha256-a` and `--sha256-b` to check build hashes. Set `--pairs` to an
 even total divisible by `--sessions`. Use at least two `--blocks-per-pair`.
+Set `--ready-timeout`, `--query-timeout` and `--shutdown-timeout` to positive,
+finite values up to 2,147,483 seconds (the whole-second limit for a signed
+32-bit millisecond timeout on Linux). Invalid values fail before worker startup.
 Keep both JSON files outside the worktrees.
 
 - `raw.json` records hashes, host metadata, PIDs, order and total nanoseconds
@@ -317,5 +323,18 @@ Keep both JSON files outside the worktrees.
   `summary.json`. Validation, protocol and subprocess errors exit `2`.
   Partial reports are marked incomplete and retain the original error.
 
-Repeat with fresh sessions to check consistency across process starts. Use
-ordinary Criterion on the intended platform for the absolute 10 ms target.
+### Interpreting small differences
+
+In a three-process session, the shared candidate `B` serves both A/B and A/A.
+It gets twice as many requests as the baseline and the second candidate.
+Repeated runs showed a small directional offset between the two candidates
+in lexical search. Unequal request load could contribute to that offset.
+The experiments have not established its cause.
+
+Pairs within a session share workers. The 10% A/A rule screens for instability
+and gives no estimate of statistical significance. Even a passing spread can
+exceed the estimated gain. Repeat with fresh sessions, inspect `by_order` and
+per-pair spreads, and check the order in `raw.json`. For small effects, try
+separate processes for A/A and A/B (four total) or compare with the second
+candidate across blocks as an indirect check. Use ordinary Criterion on the
+intended platform for the absolute 10 ms target.
