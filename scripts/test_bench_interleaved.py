@@ -69,10 +69,11 @@ class InterleavedTests(unittest.TestCase):
         path.chmod(0o700)
 
     def execute(self, *extra):
+        self.stderr = io.StringIO()
         args = ["--bin-a", self.a, "--bin-b", self.b, "--pairs", "2", "--sessions", "2",
                 "--blocks-per-pair", "3", "--output-dir", self.root / "out", *extra]
         with mock.patch.dict(os.environ, ENGRAM_SEARCH_BENCH_SCALE="large"), \
-                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(self.stderr):
             return interleaved.main(list(map(str, args)))
 
     def load(self, name):
@@ -127,20 +128,85 @@ class InterleavedTests(unittest.TestCase):
         self.assertEqual(self.execute(), 0)
         self.assertFalse(self.load("summary")["control_failed"])
 
+    def assert_all_started_exited(self):
+        for path in (self.a, self.b):
+            log = path.with_suffix(".started")
+            for pid in log.read_text().splitlines():
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(pid), 0)
+            log.unlink()
+
     def test_protocol_errors_timeout_and_cleanup(self):
         for mode in ("bad", "exit", "partial", "extra", "eof", "zero"):
             with self.subTest(mode=mode):
                 self.write(self.b, mode=mode, case="keyword", control_ns=0 if mode == "zero" else 1)
                 self.assertEqual(self.execute("--query-timeout", "0.5"), 2)
-                self.assertFalse(self.load("raw")["completed"])
-                self.assertEqual(self.load("summary")["control_status"], "incomplete")
-                for path in (self.a, self.b):
-                    log = path.with_suffix(".started")
-                    for pid in log.read_text().splitlines():
-                        with self.assertRaises(ProcessLookupError):
-                            os.kill(int(pid), 0)
-                    log.unlink()
+                raw, summary = self.load("raw"), self.load("summary")
+                self.assertFalse(raw["completed"])
+                self.assertEqual(summary["control_status"], "incomplete")
+                self.assertEqual(raw["error"], summary["error"])
+                self.assertNotIn("Operation not permitted", raw["error"])
+                pids = raw["sessions"][0]["pids"]
+                if mode == "bad":
+                    # The two lines may arrive separately or in the same read.
+                    self.assertIn(raw["error"], ("0-b: bad handshake", "expected exactly one response per request"))
+                elif mode == "extra":
+                    self.assertRegex(raw["error"], r"^(expected exactly one response per request|invalid \w+ timing: b'debug')$")
+                elif mode == "zero":
+                    self.assertEqual(raw["error"], "invalid keyword timing: b'0'")
+                elif mode == "exit":
+                    self.assertEqual(raw["error"], f"missing or oversized reply from worker {pids['b']}")
+                elif mode == "partial":
+                    self.assertEqual(raw["error"], f"worker {pids['b']} did not reply")
+                elif mode == "eof":
+                    self.assertEqual(raw["error"], "0-control: abnormal shutdown or unexpected output")
+                self.assert_all_started_exited()
                 (self.root / "out").rename(self.root / mode)
+
+    def test_killpg_permission_error_preserves_error_and_cleans_up(self):
+        # Exercise Darwin's EPERM path on Linux too, including the live siblings.
+        self.write(self.b, mode="exit")
+        with mock.patch.object(interleaved.os, "killpg", side_effect=PermissionError):
+            self.assertEqual(self.execute("--query-timeout", "2"), 2)
+        raw, summary = self.load("raw"), self.load("summary")
+        pid = raw["sessions"][0]["pids"]["b"]
+        self.assertEqual(raw["error"], f"missing or oversized reply from worker {pid}")
+        self.assertEqual(summary["error"], raw["error"])
+        self.assertFalse(summary["completed"])
+        self.assert_all_started_exited()
+
+    def test_group_signal_error_still_stops_unresponsive_worker(self):
+        self.write(self.b, mode="partial")
+        with mock.patch.object(interleaved.os, "killpg", side_effect=OSError("signal failed")):
+            self.assertEqual(self.execute("--query-timeout", "0.5"), 2)
+        self.assertIn("group cleanup failed: signal failed", self.stderr.getvalue())
+        raw = self.load("raw")
+        pid = raw["sessions"][0]["pids"]["b"]
+        self.assertEqual(self.load("summary")["error"], f"worker {pid} did not reply")
+        self.assert_all_started_exited()
+
+    def test_worker_signal_lifetime(self):
+        proc = mock.Mock()
+        with mock.patch.object(interleaved.os, "killpg", side_effect=PermissionError) as killpg:
+            proc.returncode = 1
+            interleaved.stop_worker(proc)
+            killpg.assert_not_called()
+            proc.returncode = None
+            proc.poll.return_value = 1
+            interleaved.stop_worker(proc)
+            proc.kill.assert_not_called()
+            proc.poll.return_value = None
+            interleaved.stop_worker(proc)
+            proc.kill.assert_called_once_with()
+            self.assertEqual(proc.wait.call_count, 2)
+
+            # The child can disappear between the fallback poll and kill.
+            proc.kill.side_effect = PermissionError
+            proc.poll.side_effect = [None, 1]
+            interleaved.stop_worker(proc)
+            proc.poll.side_effect = [None, None]
+            with self.assertRaises(PermissionError):
+                interleaved.stop_worker(proc)
 
     def test_preflight_validation(self):
         for args in [("--pairs", "3"), ("--sessions", "0"), ("--sessions", "3"),

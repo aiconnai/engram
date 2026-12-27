@@ -1084,18 +1084,74 @@ variações calculadas dentro dos pares são estatísticas distintas.
 A dispersão máxima A/A foi 4,30% na híbrida e 6,59% entre as três estratégias.
 Uma das duas séries curtas de nove blocos falhou (13,58% no pior caso) e serve
 apenas para diagnóstico. Os dez pares da série longa compartilham processos.
-P3 foi ensaiado apenas na busca exata sem boost. O ganho inclui a mudança de
-snapshot e de fusão junto com a hidratação posterior. P3 permanece fora do PR.
+P3 foi ensaiado apenas na busca exata sem boost (`−5,134579%`, arredondado para `−5,13%`).
+O ganho inclui a mudança de snapshot e de fusão junto com a hidratação posterior.
+P3 permanece fora do PR.
+
+<details>
+<summary>Proveniência da série externa de −2,53%</summary>
+
+Os três executáveis usaram Rust 1.96.0 no Debian 12 ARM64. O ensaio substituiu
+a entrada Criterion de `benches/search.rs` por uma instrumentação avulsa.
+O executor alternou a base, duas instâncias de P0–P2 e P3 na CPU lógica 2.
+Na preparação da base, a VM registrou o kernel `7.2.12-orbstack-00394-gbecdd6130068`.
+O JSON da rodada não registra o kernel. Os scripts desse experimento, o protótipo
+e as amostras são externos. O repositório sozinho não reproduz a série.
+
+| Artefato externo | SHA-256 |
+|---|---|
+| Base | `123514ab442a7713182b730eb5856dfcc7873788d58a4a335261153239cc2a61` |
+| P0–P2 e controle | `ae64709d67893da1b145a239939e25c63e3f682e4bda9fff2e9175b23c5f9f95` |
+| Protótipo P3 | `1213c16ddf00acb77d9adb0d8c4ab646feb8cb44c1d30a417d20525f928cafc2` |
+| Instrumentação `blocks.rs` | `fd8271fb6e7e581e44912f3ed2df9df41e6be45df784369f0edcd03dc3cc0ff7` |
+| Executor `long.py` | `c6f7b7553e334058ebb69f0a8f1cff8e7c1b230f0e49540f7ebf38e41bf77caa` |
+| Preparação `blockbuild.sh` | `9b3f03fb44bb32c8e58970fa98ffaed6eaa9761443da1adc7112b027b48da9c7` |
+| Amostras `extended.json` | `ded7749ce151a4d59cf83c507710354ca3f8282749a48d92cad76b9eca3e7824` |
+
+</details>
 
 O [job da main após #296](https://github.com/aiconnai/engram/actions/runs/51970218236/job/160683168327)
 mediu 11,293 ms. O [job inicial do PR](https://github.com/aiconnai/engram/actions/runs/52000232098/job/160778500876)
 mediu apenas extração de entidades. A meta de mediana abaixo de 10 ms continua
 pendente em Linux x86-64.
 
-### Correções após a revisão
+### Correções e validação de [`0d0de185`](https://github.com/aiconnai/engram/commit/0d0de185aa23202348d626d122bab0055764731a)
+
+O [canvas](../canvas/2026-12-26-hybrid-search-10k.md) descreve o risco e a reversão.
+O teste de paginação corta empates antes e depois de `ANALYZE`. A comparação com
+`a0213dac` preservou a ordem e os bits dos escores em 1.296 cenários e 14.228 resultados.
+
+- A CI local estrita e os sensores completos passaram. A conferência do recibo
+  dos sensores (`sensors.sh verify-current`) passou. O fechamento estrito ainda
+  sinalizava uma referência de commit desatualizada nessa revisão.
+  O [Ubuntu](https://github.com/aiconnai/engram/actions/runs/52020000684/job/160843261883)
+  registrou 2.722 testes Rust e 12 + 7 testes dos medidores. Passaram as seis
+  verificações obrigatórias e o Security Gate.
+- O [job de benchmarks](https://github.com/aiconnai/engram/actions/runs/52020000684/job/160841906945)
+  mediu apenas extração de entidades. A meta da busca em Linux x86-64 segue pendente.
+  O [gate de merge](https://github.com/aiconnai/engram/actions/runs/52020000746/job/160841906526)
+  retornou `REFUSED`. A mudança na CI exige decisão humana.
+- No macOS ARM64, as 78 medições do Criterion incluíram medianas de 3,280 ms
+  na híbrida e 2,551 ms na semântica com 10 mil memórias. A repetição independente
+  desses dois casos registrou 4,252 ms e 3,440 ms, respectivamente.
 
 O [protocolo versionado](../../../benches/README.md#interleaved-fixed-work-blocks)
-compara dois binários e intercala um controle. A tabela acima pertence ao ensaio
-externo anterior, que incluía também P3. Os testes offline dos medidores passam a
-integrar a CI. O teste de paginação cobre janelas que cortam empates dentro do corpus.
-O merge depende de decisão posterior.
+usou 10 pares de 31 blocos em duas sessões na CPU 2, com a mesma instrumentação
+na base e no candidato. Cada rodada produziu 1.860 registros. Os prefixos SHA-256
+dos executáveis foram `a50e9b48` e `efd24f7d`, respectivamente. Os pares de cada
+sessão compartilham processos. A dispersão A/A às vezes supera o ganho medido.
+
+| Rodada (Linux ARM64, busca híbrida top 10) | Base A (ms) | Candidato B (ms) | Variação pareada | B mais rápido | A/A máx. híbrida | A/A máx. geral |
+|---|---:|---:|---:|---:|---:|---:|
+| Protocolo versionado original | 3,260 | 3,175 | −2,72% | 10/10 | 1,91% | 2,26% |
+| Repetição independente 1 | 4,177 | 4,087 | −2,34% | 10/10 | 5,41% | 5,41% |
+| Repetição independente 2 | 4,201 | 4,066 | −2,15% | 9/10 | 3,47% | 3,47% |
+| Diagnóstico externo, 4 processos | 4,286 | 4,169 | −3,43% | 10/10 | 3,22% | 3,28% |
+
+### Revisão dos medidores após `0d0de185`
+
+A revisão cobre o limite inclusivo de 10%, os códigos de saída e a preservação
+do erro original ao encerrar os processos. O responsável autorizou abrir o PR
+com a ressalva do controle A/A e depois autorizou corrigir os dez achados,
+atualizar a descrição e publicar as correções se os benchmarks e a CI passarem.
+O recibo H1 e a decisão de merge permanecem separados dessa autorização.

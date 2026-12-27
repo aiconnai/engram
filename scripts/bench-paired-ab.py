@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run already built Criterion search binaries in balanced pairs, offline."""
 import argparse
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -154,14 +155,19 @@ def run_arm(directory, binary, settings):
     return result
 
 
+def pair_spread_pct(a_ms, b_ms):
+    """Compute exact relative pair spread (%) from decimal inputs."""
+    low, high = sorted((Fraction(str(positive(a_ms))), Fraction(str(positive(b_ms)))))
+    return 100 * (high - low) / low
+
+
 def compare(pairs, case):
     a = [pair["a"][case]["ms"] for pair in pairs]
     b = [pair["b"][case]["ms"] for pair in pairs]
     changes = [(y / x - 1) * 100 for x, y in zip(a, b)]
     result = dict(a_ms=median(a), b_ms=median(b), paired_pct=median(changes),
                   paired_ms=median(y - x for x, y in zip(a, b)),
-                  max_pair_spread_pct=max(100 * (max(x, y) - min(x, y)) / min(x, y)
-                                          for x, y in zip(a, b)),
+                  max_pair_spread_pct=max(pair_spread_pct(x, y) for x, y in zip(a, b)),
                   faster_pairs=sum(y < x for x, y in zip(a, b)))
     if case in CASES:
         verdicts = [pair["b"][case]["target"] for pair in pairs]
@@ -218,9 +224,12 @@ def run(args):
         pairs.append(pair)
     cases = CASES + (PHASES if args.phases else ())
     results = {case: compare(pairs, case) for case in cases}
-    for result in results.values():
-        result["control_status"] = control_status(args.mode, result["max_pair_spread_pct"])
+    # Decide on the decimal inputs before rounding the reports for JSON.
     worst = max(result["max_pair_spread_pct"] for result in results.values())
+    for result in results.values():
+        spread = result["max_pair_spread_pct"]
+        result["control_status"] = control_status(args.mode, spread)
+        result["max_pair_spread_pct"] = float(spread)
     status = control_status(args.mode, worst)
     failed = None if status == "not_run" else status == "failed"
     write(output / "summary.json", dict(meta=meta, runs=pairs, results=results,
@@ -229,7 +238,7 @@ def run(args):
     return 1 if failed else 0
 
 
-def parse_args(argv):
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("aa", "ab"), default="ab")
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -245,8 +254,14 @@ def parse_args(argv):
     return parser.parse_args(argv)
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    """Reserve exit code 1 for a completed, failed A/A control."""
     try:
-        sys.exit(run(parse_args(sys.argv[1:])))
-    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
-        sys.exit(f"paired benchmark failed: {exc}")
+        return run(parse_args(argv))
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError, subprocess.SubprocessError) as exc:
+        print(f"paired benchmark failed: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

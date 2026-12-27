@@ -150,8 +150,6 @@ fn ties_follow_the_scalar_scan_before_and_after_analyze() {
     }
 }
 
-/// Both lists contribute, but lexical ties and distinct vector scores visit
-/// the same IDs in different orders. Compare each page at its own RRF window.
 fn lexical_ties(conn: &Connection) -> Vec<(MemoryId, f32)> {
     let mut stmt = conn
         .prepare(
@@ -166,6 +164,8 @@ fn lexical_ties(conn: &Connection) -> Vec<(MemoryId, f32)> {
         .unwrap()
 }
 
+/// Both lists contribute, but lexical ties and distinct vector scores visit
+/// the same IDs in different orders. Compare each page at its own RRF window.
 #[test]
 fn both_ranks_keep_their_scores_across_pages() {
     let storage = Storage::open_in_memory().unwrap();

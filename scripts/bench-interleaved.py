@@ -62,6 +62,25 @@ def read_line(proc, timeout):
     return data[:-1]
 
 
+def stop_worker(proc):
+    # Never signal a process group after wait() has released the child PID.
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError as exc:
+        # On macOS killpg can return EPERM for an exited, unreaped worker.
+        if proc.poll() is None:
+            if not isinstance(exc, (PermissionError, ProcessLookupError)):
+                print(f"worker {proc.pid}: group cleanup failed: {exc}", file=sys.stderr)
+            try:
+                proc.kill()
+            except OSError:
+                if proc.poll() is None:
+                    raise
+    proc.wait()
+
+
 @contextmanager
 def worker(binary, output, label, args):
     env = {k: v for k, v in os.environ.items() if not k.startswith("ENGRAM_SEARCH_BENCH_")}
@@ -80,9 +99,10 @@ def worker(binary, output, label, args):
             if status != 0 or proc.stdout.read(1) != b"":
                 raise ValueError(f"{label}: abnormal shutdown or unexpected output")
         except BaseException:
-            with suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
+            try:
+                stop_worker(proc)
+            except OSError as cleanup_error:
+                print(f"{label}: worker cleanup failed: {cleanup_error}", file=sys.stderr)
             raise
 
 

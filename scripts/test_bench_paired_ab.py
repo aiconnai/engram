@@ -1,16 +1,20 @@
 """Offline tests for paired search diagnostics. No Rust build is required."""
 import contextlib
+from fractions import Fraction
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest import mock
 
-spec = importlib.util.spec_from_file_location("paired", Path(__file__).with_name("bench-paired-ab.py"))
+SCRIPT = Path(__file__).with_name("bench-paired-ab.py")
+spec = importlib.util.spec_from_file_location("paired", SCRIPT)
 paired = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(paired)
 
@@ -57,8 +61,31 @@ class PairedTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             return paired.run(self.args(*args))
 
-    def summary(self):
-        return json.loads((self.output / "summary.json").read_text())
+    def summary(self, output=None):
+        return json.loads(((output or self.output) / "summary.json").read_text())
+
+    def cli_env(self):
+        bin_dir = self.root / "bin"
+        rustc = bin_dir / "rustc"
+        if not rustc.exists():
+            bin_dir.mkdir(exist_ok=True)
+            toolchain = (paired.ROOT / "rust-toolchain.toml").read_text()
+            channel = re.search(r'(?m)^channel\s*=\s*"([^"]+)"', toolchain)[1]
+            rustc.write_text(f"#!{sys.executable}\nprint('release: {channel}')\n")
+            rustc.chmod(0o700)
+        env = os.environ.copy()
+        env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+        env["ENGRAM_SEARCH_BENCH_SCALE"] = "large"
+        return env
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *map(str, args)],
+            env=self.cli_env(),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
 
     def test_balance_raw_files_and_absolute_vs_paired(self):
         self.assertEqual(self.execute("--bin-b", self.b), 0)
@@ -154,6 +181,77 @@ if "ENGRAM_SEARCH_BENCH_PHASES" in os.environ:
         self.assertEqual(paired.control_status("aa", 10), "passed")
         self.assertEqual(paired.control_status("aa", 10.01), "failed")
         self.assertEqual(paired.control_status("ab", 0), "not_run")
+
+    def test_exact_pair_spread_without_epsilon(self):
+        self.assertEqual(paired.pair_spread_pct(9, 9.9), Fraction(10, 1))
+        self.assertEqual(paired.control_status("aa", paired.pair_spread_pct(9, 9.899999)), "passed")
+        self.assertEqual(paired.control_status("aa", paired.pair_spread_pct(9, 9.9)), "passed")
+        self.assertEqual(paired.control_status("aa", paired.pair_spread_pct(9, 9.900001)), "failed")
+        sub_ulp_over = paired.pair_spread_pct(10**18, 11 * 10**17 + 1)
+        self.assertEqual(float(sub_ulp_over), 10.0)
+        self.assertEqual(paired.control_status("aa", sub_ulp_over), "failed")
+
+    def test_aa_phases_spread_boundary_around_ten_percent(self):
+        base = self.a.read_text()
+        cases = [
+            (9.899999, 0, "passed", False),
+            (9.9, 0, "passed", False),
+            (9.900001, 1, "failed", True),
+        ]
+        for index, (b_ms, expected_code, expected_status, expected_failed) in enumerate(cases):
+            with self.subTest(b_ms=b_ms):
+                binary = self.root / f"phase-boundary-{index}"
+                binary.write_text(base + f"""
+if "ENGRAM_SEARCH_BENCH_PHASES" in os.environ:
+    cases = {{"hybrid": 5, "semantic": 5, "keyword": {b_ms!r} if Path.cwd().name.endswith("b") else 9}}
+    report = dict(dimensions=64, iterations=11,
+                  statements=[dict(phase=k, vm_steps=42, plan=["SCAN m"]) for k in ("bm25", "vector")],
+                  samples=[dict(case=k, ms=v, block=i) for k, v in cases.items() for i in range(1, 13)])
+    Path(os.environ["ENGRAM_SEARCH_BENCH_PHASES"]).write_text(json.dumps(report))
+""")
+                binary.chmod(0o700)
+                out_dir = self.root / f"out-boundary-{index}"
+                code = self.execute("--mode", "aa", "--phases", "--bin-a", binary, "--output-dir", out_dir)
+                self.assertEqual(code, expected_code)
+                report = self.summary(out_dir)
+                self.assertIs(report["control_failed"], expected_failed)
+                self.assertEqual(report["control_status"], expected_status)
+                keyword = report["results"]["keyword"]
+                self.assertEqual(keyword["control_status"], expected_status)
+                if b_ms == 9.9:
+                    self.assertEqual(keyword["max_pair_spread_pct"], 10.0)
+                elif b_ms < 9.9:
+                    self.assertLess(keyword["max_pair_spread_pct"], 10.0)
+                else:
+                    self.assertGreater(keyword["max_pair_spread_pct"], 10.0)
+                for other in ("hybrid_memories", "semantic_only_memories", "hybrid", "semantic"):
+                    self.assertEqual(report["results"][other]["control_status"], "passed")
+
+    def test_cli_subprocess_exit_codes(self):
+        broken = self.root / "failing-child"
+        broken.write_text(f"#!{sys.executable}\nraise SystemExit(1)\n")
+        broken.chmod(0o700)
+        cases = [
+            ("ab", self.a, ["--bin-b", self.b], 0, "not_run"),
+            ("pass", self.a, ["--mode", "aa"], 0, "passed"),
+            ("drift", self.b, ["--mode", "aa"], 1, "failed"),
+            ("bad-sha", self.a, ["--mode", "aa", "--sha256-a", "wrong"], 2, None),
+            ("missing-phases", self.a, ["--mode", "aa", "--phases"], 2, None),
+            ("child-failed", broken, ["--mode", "aa"], 2, None),
+        ]
+        for name, binary, args, expected, status in cases:
+            with self.subTest(name=name):
+                out = self.root / name
+                run = self.run_cli("--bin-a", binary, "--output-dir", out, "--pairs", "2", *args)
+                self.assertEqual(run.returncode, expected, run.stderr)
+                if status is None:
+                    self.assertIn("paired benchmark failed:", run.stderr)
+                    self.assertFalse((out / "summary.json").exists())
+                    if name == "child-failed":
+                        self.assertIn("non-zero exit status 1", run.stderr)
+                else:
+                    self.assertEqual(self.summary(out)["control_status"], status)
+        self.assertEqual(self.run_cli("--unknown-option").returncode, 2)
 
     def test_phase_report(self):
         report = dict(dimensions=64, iterations=11,
