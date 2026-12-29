@@ -113,6 +113,7 @@ pub fn health_check_storage(storage: &Storage) -> Result<HealthStatus> {
 fn sqlite_derived_index_health(conn: &rusqlite::Connection) -> Result<Vec<DerivedIndexHealth>> {
     Ok(vec![
         sqlite_embedding_health(conn)?,
+        sqlite_hnsw_checkpoint_health(conn)?,
         sqlite_fts_health(conn)?,
         sqlite_graph_health(conn)?,
     ])
@@ -367,6 +368,124 @@ fn sqlite_fts_health(conn: &rusqlite::Connection) -> Result<DerivedIndexHealth> 
         details: HashMap::from([
             ("missing_rows".to_string(), missing.to_string()),
             ("drift_rows".to_string(), missing.to_string()),
+        ]),
+    })
+}
+
+fn sqlite_hnsw_checkpoint_health(conn: &rusqlite::Connection) -> Result<DerivedIndexHealth> {
+    if !sqlite_table_exists(conn, "hnsw_checkpoints")? {
+        return Ok(DerivedIndexHealth {
+            name: "hnsw_checkpoints".to_string(),
+            kind: DerivedIndexKind::Embedding,
+            status: DerivedIndexStatus::Healthy,
+            source_count: 0,
+            indexed_count: 0,
+            pending_count: 0,
+            stale_count: 0,
+            failed_count: 0,
+            orphaned_count: 0,
+            details: HashMap::from([
+                ("state".to_string(), "no_checkpoint_table".to_string()),
+                ("checkpoint_count".to_string(), "0".to_string()),
+            ]),
+        });
+    }
+
+    let checkpoint_count = count_i64(conn, "SELECT COUNT(*) FROM hnsw_checkpoints")?;
+    let now = chrono::Utc::now().to_rfc3339();
+
+    if checkpoint_count == 0 {
+        let source_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM embeddings e
+             INNER JOIN memories m ON m.id = e.memory_id
+             WHERE m.valid_to IS NULL AND m.has_embedding = 1
+               AND (m.expires_at IS NULL OR m.expires_at > ?1)
+               AND length(e.embedding) = 4 * e.dimensions",
+            rusqlite::params![now],
+            |row| row.get(0),
+        )?;
+        return Ok(DerivedIndexHealth {
+            name: "hnsw_checkpoints".to_string(),
+            kind: DerivedIndexKind::Embedding,
+            status: DerivedIndexStatus::Healthy,
+            source_count,
+            indexed_count: 0,
+            pending_count: 0,
+            stale_count: 0,
+            failed_count: 0,
+            orphaned_count: 0,
+            details: HashMap::from([
+                ("state".to_string(), "no_checkpoint".to_string()),
+                ("checkpoint_count".to_string(), "0".to_string()),
+            ]),
+        });
+    }
+
+    let (model, dimensions, metric, vector_count, blob_bytes, created_at): (
+        String,
+        i64,
+        String,
+        i64,
+        i64,
+        String,
+    ) = conn.query_row(
+        "SELECT model, dimensions, metric, vector_count, length(checkpoint_blob), created_at
+         FROM hnsw_checkpoints
+         ORDER BY id DESC
+         LIMIT 1",
+        [],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        },
+    )?;
+
+    let source_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM embeddings e
+         INNER JOIN memories m ON m.id = e.memory_id
+         WHERE m.valid_to IS NULL AND m.has_embedding = 1
+           AND (m.expires_at IS NULL OR m.expires_at > ?1)
+           AND e.model = ?2 AND e.dimensions = ?3
+           AND length(e.embedding) = 4 * e.dimensions",
+        rusqlite::params![now, model, dimensions],
+        |row| row.get(0),
+    )?;
+
+    let indexed_count = vector_count.max(0);
+    let pending_count = (source_count - indexed_count).max(0);
+    let orphaned_count = (indexed_count - source_count).max(0);
+    let status = if orphaned_count > 0 {
+        DerivedIndexStatus::Degraded
+    } else if pending_count > 0 {
+        DerivedIndexStatus::Backlogged
+    } else {
+        DerivedIndexStatus::Healthy
+    };
+
+    Ok(DerivedIndexHealth {
+        name: "hnsw_checkpoints".to_string(),
+        kind: DerivedIndexKind::Embedding,
+        status,
+        source_count,
+        indexed_count,
+        pending_count,
+        stale_count: 0,
+        failed_count: 0,
+        orphaned_count,
+        details: HashMap::from([
+            ("state".to_string(), "checkpoint_present".to_string()),
+            ("checkpoint_count".to_string(), checkpoint_count.to_string()),
+            ("model".to_string(), model),
+            ("dimensions".to_string(), dimensions.to_string()),
+            ("metric".to_string(), metric),
+            ("checkpoint_blob_bytes".to_string(), blob_bytes.to_string()),
+            ("created_at".to_string(), created_at),
         ]),
     })
 }

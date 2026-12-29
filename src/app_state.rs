@@ -47,10 +47,13 @@ impl AppState {
         #[cfg(feature = "meilisearch")] meili_sync_interval: Option<u64>,
     ) -> Self {
         let hnsw_index = Arc::new(parking_lot::RwLock::new(
-            crate::search::hnsw::HnswIndex::new(crate::search::hnsw::HnswConfig::new(
-                embedder.dimensions(),
-                crate::search::VectorMetric::Cosine,
-            )),
+            crate::search::hnsw::HnswIndex::new(
+                crate::search::hnsw::HnswConfig::from_search_config(
+                    embedder.dimensions(),
+                    crate::search::VectorMetric::Cosine,
+                    &search_config,
+                ),
+            ),
         ));
 
         // HNSW is opt-in: skip the warmup (full DB replay) when it is disabled.

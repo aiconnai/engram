@@ -30,7 +30,10 @@ use std::time::{Duration, Instant};
 
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use engram::embedding::{cosine_similarity, Embedder, TfIdfEmbedder};
-use engram::search::{bm25_search, hybrid_search, FuzzyEngine, SearchConfig};
+use engram::search::{
+    bm25_search, hybrid_search, hybrid_search_for_model, warmup_hnsw_for_model, FuzzyEngine,
+    HnswConfig, HnswIndex, SearchConfig, VectorMetric,
+};
 use engram::storage::queries::*;
 use engram::storage::Storage;
 use engram::types::*;
@@ -111,6 +114,13 @@ struct LatencyMetrics {
     hybrid_p95_us: u128,
     semantic_p50_us: u128,
     semantic_p95_us: u128,
+    hnsw_hybrid_p50_us: u128,
+    hnsw_hybrid_p95_us: u128,
+    hnsw_semantic_p50_us: u128,
+    hnsw_semantic_p95_us: u128,
+    hnsw_warmup_ms: u128,
+    hnsw_recall_at_10: f64,
+    hnsw_returned_at_10: usize,
     vec0_ideal_p50_us: u128,
     vec0_ideal_p95_us: u128,
     vec0_postfilter_p50_us: u128,
@@ -354,7 +364,7 @@ fn store_bench_embedding(
     let bytes = f32_blob(embedding);
     conn.execute(
         "INSERT OR REPLACE INTO embeddings (memory_id, embedding, model, dimensions)
-         VALUES (?1, ?2, 'bench-tfidf', ?3)",
+         VALUES (?1, ?2, 'tfidf', ?3)",
         params![memory_id, bytes, embedding.len() as i64],
     )?;
     conn.execute(
@@ -750,6 +760,93 @@ fn measure_latency(storage: &Storage, dimensions: usize) -> (LatencyMetrics, Com
         underfilled_samples: returned.iter().filter(|count| **count < requested).count(),
     };
 
+    let hnsw_config = SearchConfig {
+        hnsw_enabled: true,
+        ..SearchConfig::default()
+    };
+    let mut hnsw_index = HnswIndex::new(HnswConfig::from_search_config(
+        dimensions,
+        VectorMetric::Cosine,
+        &hnsw_config,
+    ));
+    let warmup_start = Instant::now();
+    storage
+        .with_connection(|conn| warmup_hnsw_for_model(conn, &mut hnsw_index, embedder.model_name()))
+        .unwrap();
+    let hnsw_warmup_ms = warmup_start.elapsed().as_millis();
+
+    let hnsw_hybrid = measure_operation(iterations, || {
+        storage
+            .with_connection(|conn| {
+                hybrid_search_for_model(
+                    conn,
+                    query,
+                    Some(query_embedding.as_slice()),
+                    &hybrid_options,
+                    &hnsw_config,
+                    Some(&hnsw_index),
+                    Some(embedder.model_name()),
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+    });
+    let hnsw_semantic = measure_operation(iterations, || {
+        storage
+            .with_connection(|conn| {
+                hybrid_search_for_model(
+                    conn,
+                    query,
+                    Some(query_embedding.as_slice()),
+                    &semantic_options,
+                    &hnsw_config,
+                    Some(&hnsw_index),
+                    Some(embedder.model_name()),
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+    });
+
+    let exact_top10 = storage
+        .with_connection(|conn| {
+            hybrid_search_for_model(
+                conn,
+                query,
+                Some(query_embedding.as_slice()),
+                &semantic_options,
+                &config,
+                None,
+                Some(embedder.model_name()),
+            )
+        })
+        .unwrap();
+    let hnsw_top10 = storage
+        .with_connection(|conn| {
+            hybrid_search_for_model(
+                conn,
+                query,
+                Some(query_embedding.as_slice()),
+                &semantic_options,
+                &hnsw_config,
+                Some(&hnsw_index),
+                Some(embedder.model_name()),
+            )
+        })
+        .unwrap();
+    let exact_ids: std::collections::HashSet<MemoryId> =
+        exact_top10.iter().map(|r| r.memory.id).collect();
+    let overlap = hnsw_top10
+        .iter()
+        .filter(|r| exact_ids.contains(&r.memory.id))
+        .count();
+    let hnsw_recall_at_10 = if exact_ids.is_empty() {
+        1.0
+    } else {
+        overlap as f64 / exact_ids.len() as f64
+    };
+    let hnsw_returned_at_10 = hnsw_top10.len();
+
     let latency = LatencyMetrics {
         keyword_p50_us: percentile_us(&keyword, 0.50),
         keyword_p95_us: percentile_us(&keyword, 0.95),
@@ -757,6 +854,13 @@ fn measure_latency(storage: &Storage, dimensions: usize) -> (LatencyMetrics, Com
         hybrid_p95_us: percentile_us(&hybrid, 0.95),
         semantic_p50_us: percentile_us(&semantic, 0.50),
         semantic_p95_us: percentile_us(&semantic, 0.95),
+        hnsw_hybrid_p50_us: percentile_us(&hnsw_hybrid, 0.50),
+        hnsw_hybrid_p95_us: percentile_us(&hnsw_hybrid, 0.95),
+        hnsw_semantic_p50_us: percentile_us(&hnsw_semantic, 0.50),
+        hnsw_semantic_p95_us: percentile_us(&hnsw_semantic, 0.95),
+        hnsw_warmup_ms,
+        hnsw_recall_at_10,
+        hnsw_returned_at_10,
         vec0_ideal_p50_us: percentile_us(&vec0_ideal, 0.50),
         vec0_ideal_p95_us: percentile_us(&vec0_ideal, 0.95),
         vec0_postfilter_p50_us: percentile_us(&vec0_postfilter, 0.50),
@@ -1004,13 +1108,13 @@ fn format_search_index_v2_report(rows: &[ReportRow]) -> String {
 
     report.push_str(
         "## Results\n\n\
-         | memories | precision@10 | mrr | ndcg@10 | keyword p50/p95 us | hybrid p50/p95 us | manual_cosine p50/p95 us | vec0_ideal p50/p95 us | vec0_postfilter p50/p95 us | postfilter returned@N (min/p50/p95 of N) | postfilter underfilled | rebuild ms | fts drift after | delete lag us | disk loaded | disk after rebuild | disk after delete |\n\
-         |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+         | memories | precision@10 | mrr | ndcg@10 | keyword p50/p95 us | hybrid p50/p95 us | manual_cosine p50/p95 us | hnsw_hybrid p50/p95 us | hnsw_semantic p50/p95 us | hnsw warmup ms | hnsw recall@10 | hnsw returned@10 | vec0_ideal p50/p95 us | vec0_postfilter p50/p95 us | postfilter returned@N (min/p50/p95 of N) | postfilter underfilled | rebuild ms | fts drift after | delete lag us | disk loaded | disk after rebuild | disk after delete |\n\
+         |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
     );
 
     for row in rows {
         report.push_str(&format!(
-            "| {} | {:.3} | {:.3} | {:.3} | {}/{} | {}/{} | {}/{} | {}/{} | {}/{} | {}/{}/{} of {} | {}/{} | {} | {} | {} ({} check{}) | {} | {} | {} |\n",
+            "| {} | {:.3} | {:.3} | {:.3} | {}/{} | {}/{} | {}/{} | {}/{} | {}/{} | {} | {:.3} | {} | {}/{} | {}/{} | {}/{}/{} of {} | {}/{} | {} | {} | {} ({} check{}) | {} | {} | {} |\n",
             row.size,
             row.quality.precision_at_10,
             row.quality.mrr,
@@ -1021,6 +1125,13 @@ fn format_search_index_v2_report(rows: &[ReportRow]) -> String {
             row.latency.hybrid_p95_us,
             row.latency.semantic_p50_us,
             row.latency.semantic_p95_us,
+            row.latency.hnsw_hybrid_p50_us,
+            row.latency.hnsw_hybrid_p95_us,
+            row.latency.hnsw_semantic_p50_us,
+            row.latency.hnsw_semantic_p95_us,
+            row.latency.hnsw_warmup_ms,
+            row.latency.hnsw_recall_at_10,
+            row.latency.hnsw_returned_at_10,
             row.latency.vec0_ideal_p50_us,
             row.latency.vec0_ideal_p95_us,
             row.latency.vec0_postfilter_p50_us,
@@ -1347,6 +1458,160 @@ fn bench_search_at_scale(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark HNSW vs exact SQLite vector scan with explicit model binding (384d),
+/// covering both clean (0% tombstones) and soft-deleted (~24% tombstones) states.
+fn bench_hnsw_vs_exact(c: &mut Criterion) {
+    let dimensions = 384usize;
+    let size = 1000usize;
+    let embedder = TfIdfEmbedder::new(dimensions);
+    let model = embedder.model_name();
+    let query = "authentication jwt refresh tokens";
+    let query_embedding = embedder.embed(query).unwrap();
+
+    let exact_config = SearchConfig::default();
+    let hnsw_config = SearchConfig {
+        hnsw_enabled: true,
+        ..SearchConfig::default()
+    };
+
+    let semantic_options = SearchOptions {
+        limit: Some(10),
+        strategy: Some(SearchStrategy::SemanticOnly),
+        ..Default::default()
+    };
+    let hybrid_options = SearchOptions {
+        limit: Some(10),
+        strategy: Some(SearchStrategy::Hybrid),
+        ..Default::default()
+    };
+
+    let storage = setup_storage_with_embeddings(size, dimensions);
+    let mut hnsw = HnswIndex::new(HnswConfig::from_search_config(
+        dimensions,
+        VectorMetric::Cosine,
+        &hnsw_config,
+    ));
+    storage
+        .with_connection(|conn| warmup_hnsw_for_model(conn, &mut hnsw, model))
+        .unwrap();
+
+    let mut group = c.benchmark_group("hnsw_vs_exact_384d");
+    group.sample_size(50);
+
+    group.bench_function("exact_semantic", |b| {
+        b.iter(|| {
+            storage
+                .with_connection(|conn| {
+                    hybrid_search_for_model(
+                        conn,
+                        black_box(query),
+                        Some(query_embedding.as_slice()),
+                        &semantic_options,
+                        &exact_config,
+                        None,
+                        Some(model),
+                    )
+                })
+                .unwrap()
+        })
+    });
+    group.bench_function("hnsw_semantic_0pct_tombstones", |b| {
+        b.iter(|| {
+            storage
+                .with_connection(|conn| {
+                    hybrid_search_for_model(
+                        conn,
+                        black_box(query),
+                        Some(query_embedding.as_slice()),
+                        &semantic_options,
+                        &hnsw_config,
+                        Some(&hnsw),
+                        Some(model),
+                    )
+                })
+                .unwrap()
+        })
+    });
+    group.bench_function("exact_hybrid", |b| {
+        b.iter(|| {
+            storage
+                .with_connection(|conn| {
+                    hybrid_search_for_model(
+                        conn,
+                        black_box(query),
+                        Some(query_embedding.as_slice()),
+                        &hybrid_options,
+                        &exact_config,
+                        None,
+                        Some(model),
+                    )
+                })
+                .unwrap()
+        })
+    });
+    group.bench_function("hnsw_hybrid_0pct_tombstones", |b| {
+        b.iter(|| {
+            storage
+                .with_connection(|conn| {
+                    hybrid_search_for_model(
+                        conn,
+                        black_box(query),
+                        Some(query_embedding.as_slice()),
+                        &hybrid_options,
+                        &hnsw_config,
+                        Some(&hnsw),
+                        Some(model),
+                    )
+                })
+                .unwrap()
+        })
+    });
+
+    // Mark 24% of memories soft-deleted and tombstone them in HNSW (below compaction threshold 25%).
+    let deleted_ids: Vec<MemoryId> = storage
+        .with_connection(|conn| {
+            let mut stmt = conn.prepare("SELECT id FROM memories ORDER BY id LIMIT ?1")?;
+            let rows = stmt.query_map(params![(size * 24) / 100], |row| row.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<MemoryId>>>()?)
+        })
+        .unwrap();
+    storage
+        .with_transaction(|conn| {
+            let now = chrono::Utc::now().to_rfc3339();
+            for id in &deleted_ids {
+                conn.execute(
+                    "UPDATE memories SET valid_to = ?1 WHERE id = ?2",
+                    params![now, id],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    for id in &deleted_ids {
+        hnsw.remove(id);
+    }
+
+    group.bench_function("hnsw_semantic_24pct_tombstones", |b| {
+        b.iter(|| {
+            storage
+                .with_connection(|conn| {
+                    hybrid_search_for_model(
+                        conn,
+                        black_box(query),
+                        Some(query_embedding.as_slice()),
+                        &semantic_options,
+                        &hnsw_config,
+                        Some(&hnsw),
+                        Some(model),
+                    )
+                })
+                .unwrap()
+        })
+    });
+
+    group.finish();
+}
+
 /// Opt-in RFC 0003 report hook.
 ///
 /// Criterion still needs a benchmark function to select, but the expensive
@@ -1364,6 +1629,7 @@ criterion_group!(
     bench_tfidf_embedding,
     bench_fuzzy_search,
     bench_search_at_scale,
+    bench_hnsw_vs_exact,
     bench_search_index_v2_report,
 );
 
