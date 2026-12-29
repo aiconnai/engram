@@ -104,22 +104,41 @@ pub fn meilisearch_reindex(ctx: &HandlerContext, _params: Value) -> Value {
 
 #[cfg(feature = "meilisearch")]
 pub fn meilisearch_status(ctx: &HandlerContext, _params: Value) -> Value {
-    use crate::storage::StorageBackend;
-
     let meili = match &ctx.meili {
         Some(m) => m,
         None => return json!({"error": "Meilisearch not configured."}),
     };
 
+    let now = chrono::Utc::now().to_rfc3339();
+    let sqlite_live_count: Result<i64, _> = ctx.storage.with_connection(|conn| {
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM memories
+             WHERE valid_to IS NULL AND (expires_at IS NULL OR expires_at > ?1)",
+            rusqlite::params![now],
+            |row| row.get(0),
+        )?)
+    });
+
     match meili.get_index_stats() {
         Ok(stats) => {
-            let health = meili.health_check();
+            let health = match sqlite_live_count {
+                Ok(live_count) => meili.health_check_against_sqlite(live_count),
+                Err(e) => Err(e),
+            };
             json!({
                 "configured": true,
                 "url": meili.url(),
                 "index_stats": stats,
                 "healthy": health.as_ref().map(|h| h.healthy).unwrap_or(false),
-                "health_error": health.as_ref().ok().and_then(|h| h.error.clone()),
+                "health_error": health
+                    .as_ref()
+                    .ok()
+                    .and_then(|h| h.error.clone())
+                    .or_else(|| health.as_ref().err().map(|e| e.to_string())),
+                "derived_indexes": health
+                    .as_ref()
+                    .map(|h| serde_json::to_value(&h.derived_indexes).unwrap_or_else(|_| json!([])))
+                    .unwrap_or_else(|_| json!([])),
             })
         }
         Err(e) => json!({"error": e.to_string()}),
