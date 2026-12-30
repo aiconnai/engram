@@ -1,0 +1,1543 @@
+<?xml version='1.0' encoding='utf-8'?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Defs_EngramRepoCompleto" targetNamespace="https://aiconnai.com/engram/bpmn/completo" exporter="Engram | BPMN 2.0.2">
+  <bpmn:dataStore id="DS_SQLite" name="SQLite WAL v49 • memórias, versões, eventos, fila e locks" />
+  <bpmn:dataStore id="DS_HNSW" name="HNSW + checkpoints • isolado por (model, dim, metric)" />
+  <bpmn:dataStore id="DS_DuckDB" name="DuckDB Snapshot • cópia VACUUM INTO (Invariante #27)" />
+  <bpmn:dataStore id="DS_Cloud" name="Object Storage S3/R2/GCS • snapshots e mídia" />
+  <bpmn:dataStore id="DS_Port" name="Vault Markdown, Snapshots .egm e Cadeia Merkle" />
+  <bpmn:dataStore id="DS_Harness" name="Git, .sensors-last, Recibos H1 e Evidência H4/H5" />
+  <bpmn:collaboration id="EngramRepoCompleto">
+    <bpmn:documentation>AS-IS • Mapa mestre BPMN 2.0.2 dos 22 domínios inventariados do repositório Engram (v0.24.1). Integra os processos detalhados em as-is/P01.bpmn..P22.bpmn (e o recorte HTTP as-is/M00.bpmn) em 5 participantes, 17 raias, 8 fluxos de mensagem de runtime e 6 data stores. Operações independentes usam gateways exclusivos de seleção ou fluxos separados de início/fim; assinaturas realtime (SSE/WS/gRPC Subscribe) correm em caminho distinto do despacho MCP; chamadas autorizadas entram em MK_route, ramificam em MK_domain_pick para 1 de 5 raias e retornam por MK_result -&gt; ME_respond. Sincronização (Part_Sync) compartilha SQLite (DS_SQLite) com o núcleo, e Engenharia (Part_Eng) verifica artefatos de repositório sem chamadas de runtime ao servidor. Evidência por elemento em rastreabilidade.md.</bpmn:documentation>
+    <bpmn:participant id="Part_Clients" name="01 • Clientes Externos, SDKs &amp; Watcher" processRef="Proc_Clients" />
+    <bpmn:participant id="Part_Edge" name="02 • Runtime, CLI/Bench, Transportes &amp; Governança de Acesso" processRef="Proc_Edge" />
+    <bpmn:participant id="Part_Core" name="03 • Núcleo de Memória, Busca, Grafo, Ingestão &amp; Inteligência" processRef="Proc_Core" />
+    <bpmn:participant id="Part_Sync" name="04 • Sincronização, Integrações Server-Side &amp; Portabilidade" processRef="Proc_Sync" />
+    <bpmn:participant id="Part_Eng" name="05 • Engenharia, Harness de Agentes, CI/CD &amp; Releases" processRef="Proc_Eng" />
+    <bpmn:messageFlow id="MF_SDK_To_Edge" sourceRef="MC_sdk_call" targetRef="ME_ingress" name="POST /v1/mcp (tools/call)" />
+    <bpmn:messageFlow id="MF_Edge_To_SDK" sourceRef="ME_respond" targetRef="MC_sdk_recv" name="ToolCallResult / erro" />
+    <bpmn:messageFlow id="MF_Host_To_Edge" sourceRef="MC_mcp_host" targetRef="ME_ingress" name="MCP stdio / HTTP / gRPC" />
+    <bpmn:messageFlow id="MF_Stream_To_Edge" sourceRef="MC_stream_sub" targetRef="ME_sub_serve" name="SSE /v1/events, WS /ws, gRPC Subscribe" />
+    <bpmn:messageFlow id="MF_Edge_To_Stream" sourceRef="ME_sub_serve" targetRef="MC_stream_sub" name="SSE replay+live, WS/gRPC live" />
+    <bpmn:messageFlow id="MF_Watcher_To_Edge" sourceRef="MC_watch_buf" targetRef="ME_ingress" name="memory_create (HTTP)" />
+    <bpmn:messageFlow id="MF_Edge_To_Core" sourceRef="ME_dispatch" targetRef="MK_route" name="Chamada autorizada" />
+    <bpmn:messageFlow id="MF_Core_To_Edge" sourceRef="MK_result" targetRef="ME_respond" name="Resultado + observabilidade" />
+  </bpmn:collaboration>
+  <bpmn:process id="Proc_Clients" name="Clientes MCP, SDKs Python/TS, WASM e Watcher (P01, P12, P15, P19, P20)" isExecutable="false">
+    <bpmn:documentation>Superfícies externas independentes: SDKs Python/TS via POST /v1/mcp ou primitivas puras engram-wasm (alternativas exclusivas em Lane_SDKs), hosts MCP/hooks ou assinantes realtime SSE/WS/gRPC Subscribe (alternativas exclusivas em Lane_Agents) e daemon engram-watcher.</bpmn:documentation>
+    <bpmn:laneSet id="LS_Proc_Clients">
+      <bpmn:lane id="Lane_SDKs" name="SDKs Python/TS, engram-types &amp; WASM">
+        <bpmn:flowNodeRef>MC_sdk_start</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MC_sdk_mode</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MC_sdk_call</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MC_sdk_recv</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MC_wasm_eval</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MC_sdk_join</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MC_sdk_end</bpmn:flowNodeRef>
+      </bpmn:lane>
+      <bpmn:lane id="Lane_Agents" name="Hosts MCP &amp; Assinantes Realtime">
+        <bpmn:flowNodeRef>MC_host_start</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MC_host_mode</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MC_mcp_host</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MC_stream_sub</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MC_host_join</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MC_host_end</bpmn:flowNodeRef>
+      </bpmn:lane>
+      <bpmn:lane id="Lane_Watcher" name="Daemon engram-watcher (FS/Browser/App)">
+        <bpmn:flowNodeRef>MC_watch_start</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MC_watch_buf</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MC_watch_end</bpmn:flowNodeRef>
+      </bpmn:lane>
+    </bpmn:laneSet>
+    <bpmn:startEvent id="MC_sdk_start" name="Uso SDK ou WASM">
+      <bpmn:outgoing>MC_f0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:exclusiveGateway id="MC_sdk_mode" name="Modo?" gatewayDirection="Diverging">
+      <bpmn:incoming>MC_f0</bpmn:incoming>
+      <bpmn:outgoing>MC_f1</bpmn:outgoing>
+      <bpmn:outgoing>MC_f1b</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="MC_sdk_call" name="P20 • SDKs Python/TS + engram-types -&gt; tools/call">
+      <bpmn:incoming>MC_f1</bpmn:incoming>
+      <bpmn:outgoing>MC_f2</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="MC_sdk_recv" name="P20 • Decodificar CallToolResult (Py) ou envelope (TS)">
+      <bpmn:incoming>MC_f2</bpmn:incoming>
+      <bpmn:outgoing>MC_f3</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="MC_wasm_eval" name="P12 • engram-wasm (BM25/TF-IDF/RRF/grafo puro)">
+      <bpmn:incoming>MC_f1b</bpmn:incoming>
+      <bpmn:outgoing>MC_f2b</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="MC_sdk_join" gatewayDirection="Converging">
+      <bpmn:incoming>MC_f3</bpmn:incoming>
+      <bpmn:incoming>MC_f2b</bpmn:incoming>
+      <bpmn:outgoing>MC_f3b</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="MC_sdk_end" name="Resultado SDK ou WASM">
+      <bpmn:incoming>MC_f3b</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="MC_host_start" name="Host MCP ou stream">
+      <bpmn:outgoing>MC_f4</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:exclusiveGateway id="MC_host_mode" name="Canal?" gatewayDirection="Diverging">
+      <bpmn:incoming>MC_f4</bpmn:incoming>
+      <bpmn:outgoing>MC_f5</bpmn:outgoing>
+      <bpmn:outgoing>MC_f5b</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="MC_mcp_host" name="P01/P15 • Hosts MCP -&gt; stdio/HTTP/gRPC e hooks">
+      <bpmn:incoming>MC_f5</bpmn:incoming>
+      <bpmn:outgoing>MC_f6</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="MC_stream_sub" name="P19 • Assinar SSE /v1/events, WS /ws ou gRPC Subscribe">
+      <bpmn:incoming>MC_f5b</bpmn:incoming>
+      <bpmn:outgoing>MC_f6b</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="MC_host_join" gatewayDirection="Converging">
+      <bpmn:incoming>MC_f6</bpmn:incoming>
+      <bpmn:incoming>MC_f6b</bpmn:incoming>
+      <bpmn:outgoing>MC_f6c</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="MC_host_end" name="Chamada ou stream encerrado">
+      <bpmn:incoming>MC_f6c</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="MC_watch_start" name="Evento FS/Browser/App">
+      <bpmn:outgoing>MC_f7</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="MC_watch_buf" name="P19 • engram-watcher fila 1.024 / 16 MiB (Drop) + POST /v1/mcp">
+      <bpmn:incoming>MC_f7</bpmn:incoming>
+      <bpmn:outgoing>MC_f8</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="MC_watch_end" name="Confirmado (id &gt; 0) ou descartado">
+      <bpmn:incoming>MC_f8</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="MC_f0" sourceRef="MC_sdk_start" targetRef="MC_sdk_mode" />
+    <bpmn:sequenceFlow id="MC_f1" sourceRef="MC_sdk_mode" targetRef="MC_sdk_call" name="SDK MCP" />
+    <bpmn:sequenceFlow id="MC_f2" sourceRef="MC_sdk_call" targetRef="MC_sdk_recv" />
+    <bpmn:sequenceFlow id="MC_f3" sourceRef="MC_sdk_recv" targetRef="MC_sdk_join" />
+    <bpmn:sequenceFlow id="MC_f1b" sourceRef="MC_sdk_mode" targetRef="MC_wasm_eval" name="WASM puro" />
+    <bpmn:sequenceFlow id="MC_f2b" sourceRef="MC_wasm_eval" targetRef="MC_sdk_join" />
+    <bpmn:sequenceFlow id="MC_f3b" sourceRef="MC_sdk_join" targetRef="MC_sdk_end" />
+    <bpmn:sequenceFlow id="MC_f4" sourceRef="MC_host_start" targetRef="MC_host_mode" />
+    <bpmn:sequenceFlow id="MC_f5" sourceRef="MC_host_mode" targetRef="MC_mcp_host" name="RPC/Hooks" />
+    <bpmn:sequenceFlow id="MC_f5b" sourceRef="MC_host_mode" targetRef="MC_stream_sub" name="Realtime" />
+    <bpmn:sequenceFlow id="MC_f6" sourceRef="MC_mcp_host" targetRef="MC_host_join" />
+    <bpmn:sequenceFlow id="MC_f6b" sourceRef="MC_stream_sub" targetRef="MC_host_join" />
+    <bpmn:sequenceFlow id="MC_f6c" sourceRef="MC_host_join" targetRef="MC_host_end" />
+    <bpmn:sequenceFlow id="MC_f7" sourceRef="MC_watch_start" targetRef="MC_watch_buf" />
+    <bpmn:sequenceFlow id="MC_f8" sourceRef="MC_watch_buf" targetRef="MC_watch_end" />
+  </bpmn:process>
+  <bpmn:process id="Proc_Edge" name="Runtime, StorageLock, CLI/Bench, Transportes e Controle de Acesso (P01, P09, P10, P19)" isExecutable="false">
+    <bpmn:documentation>Bootstrap com StorageLock seletivo, SQLite WAL v49, bifurcação entre modo servidor (dreno supervisionado de 5s incluindo scheduler cooperativo de auto_consolidate) e CLI/engram-bench; em Lane_Transports, requisições MCP RPC (ME_ingress -&gt; ME_authz -&gt; ME_allow -&gt; ME_dispatch/ME_deny -&gt; ME_respond) e assinaturas realtime (ME_sub_start -&gt; ME_sub_serve -&gt; ME_sub_end) seguem caminhos distintos.</bpmn:documentation>
+    <bpmn:laneSet id="LS_Proc_Edge">
+      <bpmn:lane id="Lane_Runtime" name="Runtime, StorageLock, CLI &amp; Bench">
+        <bpmn:flowNodeRef>ME_boot_start</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>ME_lock_open</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>ME_rt_mode</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>ME_serve_rt</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>ME_shutdown</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>ME_cli_bench</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>ME_boot_join</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>ME_boot_end</bpmn:flowNodeRef>
+      </bpmn:lane>
+      <bpmn:lane id="Lane_Transports" name="Transportes HTTP, stdio, gRPC, SSE &amp; WS">
+        <bpmn:flowNodeRef>ME_req_start</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>ME_ingress</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>ME_respond</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>ME_req_end</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>ME_sub_start</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>ME_sub_serve</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>ME_sub_end</bpmn:flowNodeRef>
+      </bpmn:lane>
+      <bpmn:lane id="Lane_Auth" name="Auth, Identidades, Resources, Escopos &amp; Anti-IDOR">
+        <bpmn:flowNodeRef>ME_authz</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>ME_allow</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>ME_dispatch</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>ME_deny</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>ME_join</bpmn:flowNodeRef>
+      </bpmn:lane>
+    </bpmn:laneSet>
+    <bpmn:startEvent id="ME_boot_start" name="Arranque / CLI / Bench">
+      <bpmn:outgoing>ME_f0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="ME_lock_open" name="P09 • StorageLock seletivo -&gt; SQLite WAL/0600 -&gt; v49">
+      <bpmn:incoming>ME_f0</bpmn:incoming>
+      <bpmn:outgoing>ME_f1</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="ME_rt_mode" name="Modo?" gatewayDirection="Diverging">
+      <bpmn:incoming>ME_f1</bpmn:incoming>
+      <bpmn:outgoing>ME_f2</bpmn:outgoing>
+      <bpmn:outgoing>ME_f2c</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="ME_serve_rt" name="P09 • Workers supervisionados, /health, counters e redact">
+      <bpmn:incoming>ME_f2</bpmn:incoming>
+      <bpmn:outgoing>ME_f2a</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="ME_shutdown" name="P09 • Dreno supervisionado 5s (incl. auto_consolidate), HNSW e lock">
+      <bpmn:incoming>ME_f2a</bpmn:incoming>
+      <bpmn:outgoing>ME_f2b</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="ME_cli_bench" name="P09 • engram-cli direto (lock seletivo) e engram-bench (4 suítes)">
+      <bpmn:incoming>ME_f2c</bpmn:incoming>
+      <bpmn:outgoing>ME_f2d</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="ME_boot_join" gatewayDirection="Converging">
+      <bpmn:incoming>ME_f2b</bpmn:incoming>
+      <bpmn:incoming>ME_f2d</bpmn:incoming>
+      <bpmn:outgoing>ME_f12</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="ME_boot_end" name="Processo encerrado">
+      <bpmn:incoming>ME_f12</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="ME_req_start" name="Requisição MCP">
+      <bpmn:outgoing>ME_f3</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="ME_ingress" name="P01/P09 • Parse HTTP/stdio/gRPC + guardas de transporte">
+      <bpmn:incoming>ME_f3</bpmn:incoming>
+      <bpmn:outgoing>ME_f4</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="ME_respond" name="P01/P09 • Resposta MCP e redact">
+      <bpmn:incoming>ME_f10</bpmn:incoming>
+      <bpmn:outgoing>ME_f11</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="ME_req_end" name="Resposta entregue">
+      <bpmn:incoming>ME_f11</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="ME_sub_start" name="Assinatura realtime">
+      <bpmn:outgoing>ME_f13</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="ME_sub_serve" name="P19 • SSE/WS/gRPC Subscribe: auth, escopo e broadcast">
+      <bpmn:incoming>ME_f13</bpmn:incoming>
+      <bpmn:outgoing>ME_f14</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="ME_sub_end" name="Stream encerrado">
+      <bpmn:incoming>ME_f14</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="ME_authz" name="P01/P10 • Principal, API key, modo, scope_grants e anti-IDOR">
+      <bpmn:incoming>ME_f4</bpmn:incoming>
+      <bpmn:outgoing>ME_f5</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="ME_allow" name="Acesso permitido?" gatewayDirection="Diverging" default="ME_f7">
+      <bpmn:incoming>ME_f5</bpmn:incoming>
+      <bpmn:outgoing>ME_f6</bpmn:outgoing>
+      <bpmn:outgoing>ME_f7</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="ME_dispatch" name="P01/P10 • Catálogo MCP (254/301), resources, prompts e identidades">
+      <bpmn:incoming>ME_f6</bpmn:incoming>
+      <bpmn:outgoing>ME_f8</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="ME_deny" name="P01/P10 • Negar fail-closed sem mutação (401/403/not_found)">
+      <bpmn:incoming>ME_f7</bpmn:incoming>
+      <bpmn:outgoing>ME_f9</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="ME_join" gatewayDirection="Converging">
+      <bpmn:incoming>ME_f8</bpmn:incoming>
+      <bpmn:incoming>ME_f9</bpmn:incoming>
+      <bpmn:outgoing>ME_f10</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:sequenceFlow id="ME_f0" sourceRef="ME_boot_start" targetRef="ME_lock_open" />
+    <bpmn:sequenceFlow id="ME_f1" sourceRef="ME_lock_open" targetRef="ME_rt_mode" />
+    <bpmn:sequenceFlow id="ME_f2" sourceRef="ME_rt_mode" targetRef="ME_serve_rt" name="Servidor" />
+    <bpmn:sequenceFlow id="ME_f2a" sourceRef="ME_serve_rt" targetRef="ME_shutdown" />
+    <bpmn:sequenceFlow id="ME_f2b" sourceRef="ME_shutdown" targetRef="ME_boot_join" />
+    <bpmn:sequenceFlow id="ME_f2c" sourceRef="ME_rt_mode" targetRef="ME_cli_bench" name="CLI/Bench" />
+    <bpmn:sequenceFlow id="ME_f2d" sourceRef="ME_cli_bench" targetRef="ME_boot_join" />
+    <bpmn:sequenceFlow id="ME_f12" sourceRef="ME_boot_join" targetRef="ME_boot_end" />
+    <bpmn:sequenceFlow id="ME_f3" sourceRef="ME_req_start" targetRef="ME_ingress" />
+    <bpmn:sequenceFlow id="ME_f4" sourceRef="ME_ingress" targetRef="ME_authz" />
+    <bpmn:sequenceFlow id="ME_f11" sourceRef="ME_respond" targetRef="ME_req_end" />
+    <bpmn:sequenceFlow id="ME_f13" sourceRef="ME_sub_start" targetRef="ME_sub_serve" />
+    <bpmn:sequenceFlow id="ME_f14" sourceRef="ME_sub_serve" targetRef="ME_sub_end" />
+    <bpmn:sequenceFlow id="ME_f5" sourceRef="ME_authz" targetRef="ME_allow" />
+    <bpmn:sequenceFlow id="ME_f6" sourceRef="ME_allow" targetRef="ME_dispatch" name="Sim" />
+    <bpmn:sequenceFlow id="ME_f7" sourceRef="ME_allow" targetRef="ME_deny" name="Não" />
+    <bpmn:sequenceFlow id="ME_f8" sourceRef="ME_dispatch" targetRef="ME_join" />
+    <bpmn:sequenceFlow id="ME_f9" sourceRef="ME_deny" targetRef="ME_join" />
+    <bpmn:sequenceFlow id="ME_f10" sourceRef="ME_join" targetRef="ME_respond" />
+    <bpmn:dataStoreReference id="ME_DS_SQLite" dataStoreRef="DS_SQLite" name="SQLite WAL v49" />
+    <bpmn:association id="ME_A_SQLite" sourceRef="ME_lock_open" targetRef="ME_DS_SQLite" associationDirection="None" />
+  </bpmn:process>
+  <bpmn:process id="Proc_Core" name="Núcleo de Domínio Engram (P02, P03, P04, P11, P12, P13, P14, P15, P16, P17)" isExecutable="false">
+    <bpmn:documentation>Roteador de domínio síncrono (MK_route -&gt; MK_domain_pick -&gt; 1 de 5 domínios independentes -&gt; MK_domain_join -&gt; MK_result) somado ao worker assíncrono independente da fila SQL de embeddings/HNSW. Cada ramo representa uma família de operações selecionadas por ferramenta, nunca executadas em série.</bpmn:documentation>
+    <bpmn:laneSet id="LS_Proc_Core">
+      <bpmn:lane id="Lane_Memory" name="Memória CRUD, Dedup, Retenção &amp; Contexto">
+        <bpmn:flowNodeRef>MK_call_start</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MK_route</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MK_domain_pick</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MK_mem_ops</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MK_domain_join</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MK_result</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MK_call_end</bpmn:flowNodeRef>
+      </bpmn:lane>
+      <bpmn:lane id="Lane_Search" name="Busca, Cache, Embeddings, HNSW &amp; Meilisearch">
+        <bpmn:flowNodeRef>MK_search_ops</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MK_bg_start</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MK_embed_bg</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MK_bg_end</bpmn:flowNodeRef>
+      </bpmn:lane>
+      <bpmn:lane id="Lane_Graph" name="Grafo, Emergente, Temporal, DuckDB &amp; Palácio">
+        <bpmn:flowNodeRef>MK_graph_ops</bpmn:flowNodeRef>
+      </bpmn:lane>
+      <bpmn:lane id="Lane_Ingest" name="Ingestão Documental, PDF Worker &amp; Multimodal">
+        <bpmn:flowNodeRef>MK_ingest_ops</bpmn:flowNodeRef>
+      </bpmn:lane>
+      <bpmn:lane id="Lane_Intel" name="Hooks, Dream, Consolidação, Jardinagem &amp; Evolução">
+        <bpmn:flowNodeRef>MK_intel_ops</bpmn:flowNodeRef>
+      </bpmn:lane>
+    </bpmn:laneSet>
+    <bpmn:startEvent id="MK_call_start" name="Chamada ao núcleo">
+      <bpmn:outgoing>MK_f0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="MK_route" name="P02..P17 • Roteador de handlers de domínio autorizados">
+      <bpmn:incoming>MK_f0</bpmn:incoming>
+      <bpmn:outgoing>MK_f1</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="MK_domain_pick" name="Domínio?" gatewayDirection="Diverging">
+      <bpmn:incoming>MK_f1</bpmn:incoming>
+      <bpmn:outgoing>MK_f2</bpmn:outgoing>
+      <bpmn:outgoing>MK_f4</bpmn:outgoing>
+      <bpmn:outgoing>MK_f8</bpmn:outgoing>
+      <bpmn:outgoing>MK_f10</bpmn:outgoing>
+      <bpmn:outgoing>MK_f12</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="MK_mem_ops" name="P02/P04/P11 • Criar/Dedup, CRUD/Tiers/Blocos ou Retenção">
+      <bpmn:incoming>MK_f2</bpmn:incoming>
+      <bpmn:outgoing>MK_f3</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="MK_domain_join" gatewayDirection="Converging">
+      <bpmn:incoming>MK_f3</bpmn:incoming>
+      <bpmn:incoming>MK_f5</bpmn:incoming>
+      <bpmn:incoming>MK_f9</bpmn:incoming>
+      <bpmn:incoming>MK_f11</bpmn:incoming>
+      <bpmn:incoming>MK_f13</bpmn:incoming>
+      <bpmn:outgoing>MK_f18</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="MK_result" name="P02..P17 • Resultado do domínio + cache/observabilidade">
+      <bpmn:incoming>MK_f18</bpmn:incoming>
+      <bpmn:outgoing>MK_f19</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="MK_call_end" name="Retorno ao Edge">
+      <bpmn:incoming>MK_f19</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="MK_search_ops" name="P03/P12 • Busca híbrida/cache, HNSW (model/dim/metric) ou rerank">
+      <bpmn:incoming>MK_f4</bpmn:incoming>
+      <bpmn:outgoing>MK_f5</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:startEvent id="MK_bg_start" name="Worker fila SQL">
+      <bpmn:outgoing>MK_f6</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="MK_embed_bg" name="P12 • Drenar fila fora do lock + HNSW (meili-indexer separado)">
+      <bpmn:incoming>MK_f6</bpmn:incoming>
+      <bpmn:outgoing>MK_f7</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="MK_bg_end" name="Índice atualizado">
+      <bpmn:incoming>MK_f7</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="MK_graph_ops" name="P13 • Links/triplas/temporal, DuckDB VACUUM INTO ou Palácio">
+      <bpmn:incoming>MK_f8</bpmn:incoming>
+      <bpmn:outgoing>MK_f9</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="MK_ingest_ops" name="P14 • MD/PDF (engram-pdf-worker) ou mídia (política por handler)">
+      <bpmn:incoming>MK_f10</bpmn:incoming>
+      <bpmn:outgoing>MK_f11</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="MK_intel_ops" name="P15/P16/P17 • Hooks/Handoff/harness_*, Dream/Garden ou Evolução">
+      <bpmn:incoming>MK_f12</bpmn:incoming>
+      <bpmn:outgoing>MK_f13</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:sequenceFlow id="MK_f0" sourceRef="MK_call_start" targetRef="MK_route" />
+    <bpmn:sequenceFlow id="MK_f1" sourceRef="MK_route" targetRef="MK_domain_pick" />
+    <bpmn:sequenceFlow id="MK_f2" sourceRef="MK_domain_pick" targetRef="MK_mem_ops" name="Memória" />
+    <bpmn:sequenceFlow id="MK_f3" sourceRef="MK_mem_ops" targetRef="MK_domain_join" />
+    <bpmn:sequenceFlow id="MK_f18" sourceRef="MK_domain_join" targetRef="MK_result" />
+    <bpmn:sequenceFlow id="MK_f19" sourceRef="MK_result" targetRef="MK_call_end" />
+    <bpmn:sequenceFlow id="MK_f4" sourceRef="MK_domain_pick" targetRef="MK_search_ops" name="Busca" />
+    <bpmn:sequenceFlow id="MK_f5" sourceRef="MK_search_ops" targetRef="MK_domain_join" />
+    <bpmn:sequenceFlow id="MK_f6" sourceRef="MK_bg_start" targetRef="MK_embed_bg" />
+    <bpmn:sequenceFlow id="MK_f7" sourceRef="MK_embed_bg" targetRef="MK_bg_end" />
+    <bpmn:sequenceFlow id="MK_f8" sourceRef="MK_domain_pick" targetRef="MK_graph_ops" name="Grafo" />
+    <bpmn:sequenceFlow id="MK_f9" sourceRef="MK_graph_ops" targetRef="MK_domain_join" />
+    <bpmn:sequenceFlow id="MK_f10" sourceRef="MK_domain_pick" targetRef="MK_ingest_ops" name="Ingestão" />
+    <bpmn:sequenceFlow id="MK_f11" sourceRef="MK_ingest_ops" targetRef="MK_domain_join" />
+    <bpmn:sequenceFlow id="MK_f12" sourceRef="MK_domain_pick" targetRef="MK_intel_ops" name="Inteligência" />
+    <bpmn:sequenceFlow id="MK_f13" sourceRef="MK_intel_ops" targetRef="MK_domain_join" />
+    <bpmn:dataStoreReference id="MK_DS_SQLite" dataStoreRef="DS_SQLite" name="SQLite WAL v49" />
+    <bpmn:dataStoreReference id="MK_DS_HNSW" dataStoreRef="DS_HNSW" name="HNSW + Checkpoints" />
+    <bpmn:dataStoreReference id="MK_DS_DuckDB" dataStoreRef="DS_DuckDB" name="DuckDB Snapshot" />
+    <bpmn:association id="MK_A_SQLite" sourceRef="MK_mem_ops" targetRef="MK_DS_SQLite" associationDirection="None" />
+    <bpmn:association id="MK_A_HNSW" sourceRef="MK_embed_bg" targetRef="MK_DS_HNSW" associationDirection="None" />
+    <bpmn:association id="MK_A_DuckDB" sourceRef="MK_graph_ops" targetRef="MK_DS_DuckDB" associationDirection="None" />
+  </bpmn:process>
+  <bpmn:process id="Proc_Sync" name="Delta SQLite, Worker Nuvem, Langfuse, Replicação WAL, Markdown, Snapshots e Atestação (P05, P06, P18, P19)" isExecutable="false">
+    <bpmn:documentation>Fluxos independentes de propagação e portabilidade sobre SQLite compartilhado (DS_SQLite): delta SQLite e resumo de compartilhamento entre agentes (P05), worker de nuvem S3/R2 (P06; tickets exclusivos de Push/Pull, Bidirectional reconcilia sem ticket) separado de Langfuse server-side (P19), e replicação WAL/VACUUM INTO (P18) separada de Markdown/Snapshots .egm/Merkle (P18).</bpmn:documentation>
+    <bpmn:laneSet id="LS_Proc_Sync">
+      <bpmn:lane id="Lane_Delta" name="Delta SQLite, Réplicas &amp; Compartilhamento">
+        <bpmn:flowNodeRef>MS_delta_start</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MS_delta</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MS_delta_end</bpmn:flowNodeRef>
+      </bpmn:lane>
+      <bpmn:lane id="Lane_Cloud" name="Worker Nuvem S3/R2 &amp; Integração Langfuse">
+        <bpmn:flowNodeRef>MS_cloud_start</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MS_cloud</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MS_cloud_end</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MS_lf_start</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MS_langfuse</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MS_lf_end</bpmn:flowNodeRef>
+      </bpmn:lane>
+      <bpmn:lane id="Lane_Port" name="Replicação WAL, Markdown, Snapshots &amp; Merkle">
+        <bpmn:flowNodeRef>MS_wal_start</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MS_wal</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MS_wal_end</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MS_port_start</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MS_md_snap</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MS_port_end</bpmn:flowNodeRef>
+      </bpmn:lane>
+    </bpmn:laneSet>
+    <bpmn:startEvent id="MS_delta_start" name="sync_delta / share">
+      <bpmn:outgoing>MS_f0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="MS_delta" name="P05 • Snapshot delta (10k eventos/cursor), sync_state e memory_share*">
+      <bpmn:incoming>MS_f0</bpmn:incoming>
+      <bpmn:outgoing>MS_f1</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="MS_delta_end" name="Página delta ou share entregue">
+      <bpmn:incoming>MS_f1</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="MS_cloud_start" name="Sync nuvem">
+      <bpmn:outgoing>MS_f2</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="MS_cloud" name="P06 • Push snapshot, Pull offline, Bidirectional e sync_tasks">
+      <bpmn:incoming>MS_f2</bpmn:incoming>
+      <bpmn:outgoing>MS_f3</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="MS_cloud_end" name="Ticket (Push/Pull) ou sync_tasks">
+      <bpmn:incoming>MS_f3</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="MS_lf_start" name="Chamada Langfuse">
+      <bpmn:outgoing>MS_f7</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="MS_langfuse" name="P19 • Langfuse try_from_env/connect (anti-SSRF + DNS) ou status local">
+      <bpmn:incoming>MS_f7</bpmn:incoming>
+      <bpmn:outgoing>MS_f8</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="MS_lf_end" name="Traces ou status">
+      <bpmn:incoming>MS_f8</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="MS_wal_start" name="WAL ou ativo">
+      <bpmn:outgoing>MS_f4</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="MS_wal" name="P18 • WAL 64 GiB/staging 0600 ou VACUUM INTO em banco ativo">
+      <bpmn:incoming>MS_f4</bpmn:incoming>
+      <bpmn:outgoing>MS_f5</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="MS_wal_end" name="Base recuperada">
+      <bpmn:incoming>MS_f5</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="MS_port_start" name="MD / .egm / Merkle">
+      <bpmn:outgoing>MS_f6</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="MS_md_snap" name="P18 • Markdown O_NOFOLLOW, .egm (inspect/load) ou Merkle v2">
+      <bpmn:incoming>MS_f6</bpmn:incoming>
+      <bpmn:outgoing>MS_f9</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="MS_port_end" name="Vault, carga ou prova">
+      <bpmn:incoming>MS_f9</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="MS_f0" sourceRef="MS_delta_start" targetRef="MS_delta" />
+    <bpmn:sequenceFlow id="MS_f1" sourceRef="MS_delta" targetRef="MS_delta_end" />
+    <bpmn:sequenceFlow id="MS_f2" sourceRef="MS_cloud_start" targetRef="MS_cloud" />
+    <bpmn:sequenceFlow id="MS_f3" sourceRef="MS_cloud" targetRef="MS_cloud_end" />
+    <bpmn:sequenceFlow id="MS_f7" sourceRef="MS_lf_start" targetRef="MS_langfuse" />
+    <bpmn:sequenceFlow id="MS_f8" sourceRef="MS_langfuse" targetRef="MS_lf_end" />
+    <bpmn:sequenceFlow id="MS_f4" sourceRef="MS_wal_start" targetRef="MS_wal" />
+    <bpmn:sequenceFlow id="MS_f5" sourceRef="MS_wal" targetRef="MS_wal_end" />
+    <bpmn:sequenceFlow id="MS_f6" sourceRef="MS_port_start" targetRef="MS_md_snap" />
+    <bpmn:sequenceFlow id="MS_f9" sourceRef="MS_md_snap" targetRef="MS_port_end" />
+    <bpmn:dataStoreReference id="MS_DS_Cloud" dataStoreRef="DS_Cloud" name="S3/R2/GCS" />
+    <bpmn:dataStoreReference id="MS_DS_Port" dataStoreRef="DS_Port" name="Vault / .egm / Merkle" />
+    <bpmn:association id="MS_A_Cloud" sourceRef="MS_cloud" targetRef="MS_DS_Cloud" associationDirection="None" />
+    <bpmn:association id="MS_A_Port" sourceRef="MS_md_snap" targetRef="MS_DS_Port" associationDirection="None" />
+  </bpmn:process>
+  <bpmn:process id="Proc_Eng" name="CI Local, Proveniência, Harness H1-H6/O2-O4, Security Gate e Releases (P07, P08, P20, P21, P22)" isExecutable="false">
+    <bpmn:documentation>Fluxos independentes de engenharia (sem mensagens operacionais de runtime para o servidor): CI local (P07/P20) separado de sensors/verify-current (P08), ciclo de tarefa H1-H6 separado das rotinas periódicas O2/O4 (P21), e CI/nightly/quality de PR/cron separados dos pipelines de release Core (release.yml) e SDKs (sdk-release.yml) (P22).</bpmn:documentation>
+    <bpmn:laneSet id="LS_Proc_Eng">
+      <bpmn:lane id="Lane_LocalCI" name="CI Local, Contratos &amp; Proveniência">
+        <bpmn:flowNodeRef>MG_loc_start</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MG_ci_local</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MG_loc_end</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MG_prov_start</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MG_prov</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MG_prov_end</bpmn:flowNodeRef>
+      </bpmn:lane>
+      <bpmn:lane id="Lane_Harness" name="Harness de Agentes (H1–H6, O2, O4)">
+        <bpmn:flowNodeRef>MG_har_start</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MG_h_run</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MG_h_gate</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MG_har_end</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MG_ops_start</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MG_h_ops</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MG_ops_end</bpmn:flowNodeRef>
+      </bpmn:lane>
+      <bpmn:lane id="Lane_RemoteCI" name="GitHub CI, Security Gate &amp; Releases (16 workflows)">
+        <bpmn:flowNodeRef>MG_rem_start</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MG_sec_gate</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MG_rem_end</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MG_rel_start</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MG_release</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>MG_rel_end</bpmn:flowNodeRef>
+      </bpmn:lane>
+    </bpmn:laneSet>
+    <bpmn:startEvent id="MG_loc_start" name="make ci local">
+      <bpmn:outgoing>MG_f0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="MG_ci_local" name="P07/P20 • make ci: fmt, clippy, Core, WASM, BPMN e contratos SDK">
+      <bpmn:incoming>MG_f0</bpmn:incoming>
+      <bpmn:outgoing>MG_f1</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="MG_loc_end" name="CI local concluído">
+      <bpmn:incoming>MG_f1</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="MG_prov_start" name="sensors / verify">
+      <bpmn:outgoing>MG_f2</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="MG_prov" name="P08 • sensors.sh full + verify-current (HEAD e digest estáveis)">
+      <bpmn:incoming>MG_f2</bpmn:incoming>
+      <bpmn:outgoing>MG_f2b</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="MG_prov_end" name="Checkout verificado">
+      <bpmn:incoming>MG_f2b</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="MG_har_start" name="Tarefa harness">
+      <bpmn:outgoing>MG_f3</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="MG_h_run" name="P21 • Contexto H6, offline H2, sandbox H3 e runner H4">
+      <bpmn:incoming>MG_f3</bpmn:incoming>
+      <bpmn:outgoing>MG_f4</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="MG_h_gate" name="P21 • review-gate H1 externo e merge-gate H5 read-only">
+      <bpmn:incoming>MG_f4</bpmn:incoming>
+      <bpmn:outgoing>MG_f5</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="MG_har_end" name="Elegível p/ humano">
+      <bpmn:incoming>MG_f5</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="MG_ops_start" name="Rotinas O2 / O4">
+      <bpmn:outgoing>MG_f5b</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="MG_h_ops" name="P21 • Standing checks O4 e retenção reversível O2">
+      <bpmn:incoming>MG_f5b</bpmn:incoming>
+      <bpmn:outgoing>MG_f5c</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="MG_ops_end" name="Recibos O2/O4">
+      <bpmn:incoming>MG_f5c</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="MG_rem_start" name="PR, push ou cron">
+      <bpmn:outgoing>MG_f6</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="MG_sec_gate" name="P22 • Jobs paralelos + Security Gate -&gt; Test, nightly e quality">
+      <bpmn:incoming>MG_f6</bpmn:incoming>
+      <bpmn:outgoing>MG_f7</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="MG_rem_end" name="Checks registrados">
+      <bpmn:incoming>MG_f7</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="MG_rel_start" name="Tag v* ou dispatch">
+      <bpmn:outgoing>MG_f8</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="MG_release" name="P22 • Releases Core (release.yml) e SDKs (sdk-release.yml)">
+      <bpmn:incoming>MG_f8</bpmn:incoming>
+      <bpmn:outgoing>MG_f9</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="MG_rel_end" name="Release verificado">
+      <bpmn:incoming>MG_f9</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="MG_f0" sourceRef="MG_loc_start" targetRef="MG_ci_local" />
+    <bpmn:sequenceFlow id="MG_f1" sourceRef="MG_ci_local" targetRef="MG_loc_end" />
+    <bpmn:sequenceFlow id="MG_f2" sourceRef="MG_prov_start" targetRef="MG_prov" />
+    <bpmn:sequenceFlow id="MG_f2b" sourceRef="MG_prov" targetRef="MG_prov_end" />
+    <bpmn:sequenceFlow id="MG_f3" sourceRef="MG_har_start" targetRef="MG_h_run" />
+    <bpmn:sequenceFlow id="MG_f4" sourceRef="MG_h_run" targetRef="MG_h_gate" />
+    <bpmn:sequenceFlow id="MG_f5" sourceRef="MG_h_gate" targetRef="MG_har_end" />
+    <bpmn:sequenceFlow id="MG_f5b" sourceRef="MG_ops_start" targetRef="MG_h_ops" />
+    <bpmn:sequenceFlow id="MG_f5c" sourceRef="MG_h_ops" targetRef="MG_ops_end" />
+    <bpmn:sequenceFlow id="MG_f6" sourceRef="MG_rem_start" targetRef="MG_sec_gate" />
+    <bpmn:sequenceFlow id="MG_f7" sourceRef="MG_sec_gate" targetRef="MG_rem_end" />
+    <bpmn:sequenceFlow id="MG_f8" sourceRef="MG_rel_start" targetRef="MG_release" />
+    <bpmn:sequenceFlow id="MG_f9" sourceRef="MG_release" targetRef="MG_rel_end" />
+    <bpmn:dataStoreReference id="MG_DS_Harness" dataStoreRef="DS_Harness" name="Git / Recibos / Evidência" />
+    <bpmn:association id="MG_A_Harness" sourceRef="MG_h_gate" targetRef="MG_DS_Harness" associationDirection="None" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_EngramRepoCompleto" name="Engram • BPMN 2.0.2 Completo do Repositório">
+    <bpmndi:BPMNPlane id="Plane_EngramRepoCompleto" bpmnElement="EngramRepoCompleto">
+      <bpmndi:BPMNShape id="DI_Part_Clients" bpmnElement="Part_Clients" isHorizontal="true">
+        <dc:Bounds x="40" y="60" width="2080" height="778" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_Lane_SDKs" bpmnElement="Lane_SDKs" isHorizontal="true">
+        <dc:Bounds x="70" y="60" width="2050" height="296" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MC_sdk_start" bpmnElement="MC_sdk_start">
+        <dc:Bounds x="148" y="139" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="112" y="175" width="108" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MC_sdk_mode" bpmnElement="MC_sdk_mode" isMarkerVisible="true">
+        <dc:Bounds x="290" y="132" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="230" y="191" width="76" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MC_sdk_call" bpmnElement="MC_sdk_call">
+        <dc:Bounds x="440" y="122" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MC_sdk_recv" bpmnElement="MC_sdk_recv">
+        <dc:Bounds x="810" y="122" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MC_wasm_eval" bpmnElement="MC_wasm_eval">
+        <dc:Bounds x="620" y="238" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MC_sdk_join" bpmnElement="MC_sdk_join" isMarkerVisible="true">
+        <dc:Bounds x="1170" y="132" width="46" height="46" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MC_sdk_end" bpmnElement="MC_sdk_end">
+        <dc:Bounds x="1310" y="139" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1260" y="175" width="136" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_Lane_Agents" bpmnElement="Lane_Agents" isHorizontal="true">
+        <dc:Bounds x="70" y="356" width="2050" height="296" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MC_host_start" bpmnElement="MC_host_start">
+        <dc:Bounds x="148" y="435" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="112" y="471" width="108" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MC_host_mode" bpmnElement="MC_host_mode" isMarkerVisible="true">
+        <dc:Bounds x="290" y="428" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="230" y="487" width="76" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MC_mcp_host" bpmnElement="MC_mcp_host">
+        <dc:Bounds x="440" y="418" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MC_stream_sub" bpmnElement="MC_stream_sub">
+        <dc:Bounds x="440" y="534" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MC_host_join" bpmnElement="MC_host_join" isMarkerVisible="true">
+        <dc:Bounds x="820" y="428" width="46" height="46" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MC_host_end" bpmnElement="MC_host_end">
+        <dc:Bounds x="960" y="435" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="910" y="471" width="136" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_Lane_Watcher" bpmnElement="Lane_Watcher" isHorizontal="true">
+        <dc:Bounds x="70" y="652" width="2050" height="186" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MC_watch_start" bpmnElement="MC_watch_start">
+        <dc:Bounds x="148" y="731" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="112" y="767" width="108" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MC_watch_buf" bpmnElement="MC_watch_buf">
+        <dc:Bounds x="290" y="714" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MC_watch_end" bpmnElement="MC_watch_end">
+        <dc:Bounds x="680" y="731" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="630" y="767" width="136" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_Part_Edge" bpmnElement="Part_Edge" isHorizontal="true">
+        <dc:Bounds x="40" y="902" width="2080" height="888" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_Lane_Runtime" bpmnElement="Lane_Runtime" isHorizontal="true">
+        <dc:Bounds x="70" y="902" width="2050" height="296" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_ME_boot_start" bpmnElement="ME_boot_start">
+        <dc:Bounds x="148" y="981" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="112" y="1017" width="108" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_ME_lock_open" bpmnElement="ME_lock_open">
+        <dc:Bounds x="280" y="964" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_ME_rt_mode" bpmnElement="ME_rt_mode" isMarkerVisible="true">
+        <dc:Bounds x="620" y="974" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="560" y="1033" width="76" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_ME_serve_rt" bpmnElement="ME_serve_rt">
+        <dc:Bounds x="770" y="964" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_ME_shutdown" bpmnElement="ME_shutdown">
+        <dc:Bounds x="1130" y="964" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_ME_cli_bench" bpmnElement="ME_cli_bench">
+        <dc:Bounds x="770" y="1080" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_ME_boot_join" bpmnElement="ME_boot_join" isMarkerVisible="true">
+        <dc:Bounds x="1490" y="974" width="46" height="46" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_ME_boot_end" bpmnElement="ME_boot_end">
+        <dc:Bounds x="1630" y="981" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1580" y="1017" width="136" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_Lane_Transports" bpmnElement="Lane_Transports" isHorizontal="true">
+        <dc:Bounds x="70" y="1198" width="2050" height="296" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_ME_req_start" bpmnElement="ME_req_start">
+        <dc:Bounds x="148" y="1277" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="112" y="1313" width="108" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_ME_ingress" bpmnElement="ME_ingress">
+        <dc:Bounds x="280" y="1260" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_ME_respond" bpmnElement="ME_respond">
+        <dc:Bounds x="1490" y="1260" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_ME_req_end" bpmnElement="ME_req_end">
+        <dc:Bounds x="1850" y="1277" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1800" y="1313" width="136" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_ME_sub_start" bpmnElement="ME_sub_start">
+        <dc:Bounds x="620" y="1393" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="584" y="1429" width="108" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_ME_sub_serve" bpmnElement="ME_sub_serve">
+        <dc:Bounds x="760" y="1376" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_ME_sub_end" bpmnElement="ME_sub_end">
+        <dc:Bounds x="1140" y="1393" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1090" y="1429" width="136" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_Lane_Auth" bpmnElement="Lane_Auth" isHorizontal="true">
+        <dc:Bounds x="70" y="1494" width="2050" height="296" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_ME_authz" bpmnElement="ME_authz">
+        <dc:Bounds x="540" y="1556" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_ME_allow" bpmnElement="ME_allow" isMarkerVisible="true">
+        <dc:Bounds x="870" y="1566" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="758" y="1625" width="128" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_ME_dispatch" bpmnElement="ME_dispatch">
+        <dc:Bounds x="1010" y="1556" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_ME_deny" bpmnElement="ME_deny">
+        <dc:Bounds x="1010" y="1672" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_ME_join" bpmnElement="ME_join" isMarkerVisible="true">
+        <dc:Bounds x="1350" y="1566" width="46" height="46" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_ME_DS_SQLite" bpmnElement="ME_DS_SQLite">
+        <dc:Bounds x="1910" y="972" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1865" y="1027" width="140" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_Part_Core" bpmnElement="Part_Core" isHorizontal="true">
+        <dc:Bounds x="40" y="1854" width="2080" height="930" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_Lane_Memory" bpmnElement="Lane_Memory" isHorizontal="true">
+        <dc:Bounds x="70" y="1854" width="2050" height="186" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MK_call_start" bpmnElement="MK_call_start">
+        <dc:Bounds x="148" y="1933" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="112" y="1969" width="108" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MK_route" bpmnElement="MK_route">
+        <dc:Bounds x="248" y="1916" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MK_domain_pick" bpmnElement="MK_domain_pick" isMarkerVisible="true">
+        <dc:Bounds x="560" y="1926" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="500" y="1985" width="76" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MK_mem_ops" bpmnElement="MK_mem_ops">
+        <dc:Bounds x="760" y="1916" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MK_domain_join" bpmnElement="MK_domain_join" isMarkerVisible="true">
+        <dc:Bounds x="1150" y="1926" width="46" height="46" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MK_result" bpmnElement="MK_result">
+        <dc:Bounds x="1280" y="1916" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MK_call_end" bpmnElement="MK_call_end">
+        <dc:Bounds x="1630" y="1933" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1580" y="1969" width="136" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_Lane_Search" bpmnElement="Lane_Search" isHorizontal="true">
+        <dc:Bounds x="70" y="2040" width="2050" height="186" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MK_search_ops" bpmnElement="MK_search_ops">
+        <dc:Bounds x="760" y="2102" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MK_bg_start" bpmnElement="MK_bg_start">
+        <dc:Bounds x="1250" y="2119" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1214" y="2155" width="108" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MK_embed_bg" bpmnElement="MK_embed_bg">
+        <dc:Bounds x="1350" y="2102" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MK_bg_end" bpmnElement="MK_bg_end">
+        <dc:Bounds x="1700" y="2119" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1650" y="2155" width="136" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_Lane_Graph" bpmnElement="Lane_Graph" isHorizontal="true">
+        <dc:Bounds x="70" y="2226" width="2050" height="186" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MK_graph_ops" bpmnElement="MK_graph_ops">
+        <dc:Bounds x="760" y="2288" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_Lane_Ingest" bpmnElement="Lane_Ingest" isHorizontal="true">
+        <dc:Bounds x="70" y="2412" width="2050" height="186" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MK_ingest_ops" bpmnElement="MK_ingest_ops">
+        <dc:Bounds x="760" y="2474" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_Lane_Intel" bpmnElement="Lane_Intel" isHorizontal="true">
+        <dc:Bounds x="70" y="2598" width="2050" height="186" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MK_intel_ops" bpmnElement="MK_intel_ops">
+        <dc:Bounds x="760" y="2660" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MK_DS_SQLite" bpmnElement="MK_DS_SQLite">
+        <dc:Bounds x="1910" y="1924" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1865" y="1979" width="140" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MK_DS_HNSW" bpmnElement="MK_DS_HNSW">
+        <dc:Bounds x="1910" y="2110" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1865" y="2165" width="140" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MK_DS_DuckDB" bpmnElement="MK_DS_DuckDB">
+        <dc:Bounds x="1910" y="2296" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1865" y="2351" width="140" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_Part_Sync" bpmnElement="Part_Sync" isHorizontal="true">
+        <dc:Bounds x="40" y="2848" width="2080" height="558" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_Lane_Delta" bpmnElement="Lane_Delta" isHorizontal="true">
+        <dc:Bounds x="70" y="2848" width="2050" height="186" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MS_delta_start" bpmnElement="MS_delta_start">
+        <dc:Bounds x="148" y="2927" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="112" y="2963" width="108" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MS_delta" bpmnElement="MS_delta">
+        <dc:Bounds x="290" y="2910" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MS_delta_end" bpmnElement="MS_delta_end">
+        <dc:Bounds x="680" y="2927" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="630" y="2963" width="136" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_Lane_Cloud" bpmnElement="Lane_Cloud" isHorizontal="true">
+        <dc:Bounds x="70" y="3034" width="2050" height="186" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MS_cloud_start" bpmnElement="MS_cloud_start">
+        <dc:Bounds x="148" y="3113" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="112" y="3149" width="108" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MS_cloud" bpmnElement="MS_cloud">
+        <dc:Bounds x="290" y="3096" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MS_cloud_end" bpmnElement="MS_cloud_end">
+        <dc:Bounds x="680" y="3113" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="630" y="3149" width="136" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MS_lf_start" bpmnElement="MS_lf_start">
+        <dc:Bounds x="960" y="3113" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="924" y="3149" width="108" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MS_langfuse" bpmnElement="MS_langfuse">
+        <dc:Bounds x="1100" y="3096" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MS_lf_end" bpmnElement="MS_lf_end">
+        <dc:Bounds x="1500" y="3113" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1450" y="3149" width="136" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_Lane_Port" bpmnElement="Lane_Port" isHorizontal="true">
+        <dc:Bounds x="70" y="3220" width="2050" height="186" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MS_wal_start" bpmnElement="MS_wal_start">
+        <dc:Bounds x="148" y="3299" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="112" y="3335" width="108" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MS_wal" bpmnElement="MS_wal">
+        <dc:Bounds x="290" y="3282" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MS_wal_end" bpmnElement="MS_wal_end">
+        <dc:Bounds x="680" y="3299" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="630" y="3335" width="136" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MS_port_start" bpmnElement="MS_port_start">
+        <dc:Bounds x="960" y="3299" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="924" y="3335" width="108" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MS_md_snap" bpmnElement="MS_md_snap">
+        <dc:Bounds x="1100" y="3282" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MS_port_end" bpmnElement="MS_port_end">
+        <dc:Bounds x="1500" y="3299" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1450" y="3335" width="136" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MS_DS_Cloud" bpmnElement="MS_DS_Cloud">
+        <dc:Bounds x="1910" y="3104" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1865" y="3159" width="140" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MS_DS_Port" bpmnElement="MS_DS_Port">
+        <dc:Bounds x="1910" y="3290" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1865" y="3345" width="140" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_Part_Eng" bpmnElement="Part_Eng" isHorizontal="true">
+        <dc:Bounds x="40" y="3470" width="2080" height="558" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_Lane_LocalCI" bpmnElement="Lane_LocalCI" isHorizontal="true">
+        <dc:Bounds x="70" y="3470" width="2050" height="186" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MG_loc_start" bpmnElement="MG_loc_start">
+        <dc:Bounds x="148" y="3549" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="112" y="3585" width="108" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MG_ci_local" bpmnElement="MG_ci_local">
+        <dc:Bounds x="290" y="3532" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MG_loc_end" bpmnElement="MG_loc_end">
+        <dc:Bounds x="680" y="3549" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="630" y="3585" width="136" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MG_prov_start" bpmnElement="MG_prov_start">
+        <dc:Bounds x="960" y="3549" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="924" y="3585" width="108" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MG_prov" bpmnElement="MG_prov">
+        <dc:Bounds x="1100" y="3532" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MG_prov_end" bpmnElement="MG_prov_end">
+        <dc:Bounds x="1500" y="3549" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1450" y="3585" width="136" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_Lane_Harness" bpmnElement="Lane_Harness" isHorizontal="true">
+        <dc:Bounds x="70" y="3656" width="2050" height="186" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MG_har_start" bpmnElement="MG_har_start">
+        <dc:Bounds x="148" y="3735" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="112" y="3771" width="108" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MG_h_run" bpmnElement="MG_h_run">
+        <dc:Bounds x="290" y="3718" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MG_h_gate" bpmnElement="MG_h_gate">
+        <dc:Bounds x="640" y="3718" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MG_har_end" bpmnElement="MG_har_end">
+        <dc:Bounds x="980" y="3735" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="930" y="3771" width="136" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MG_ops_start" bpmnElement="MG_ops_start">
+        <dc:Bounds x="1160" y="3735" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1124" y="3771" width="108" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MG_h_ops" bpmnElement="MG_h_ops">
+        <dc:Bounds x="1300" y="3718" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MG_ops_end" bpmnElement="MG_ops_end">
+        <dc:Bounds x="1650" y="3735" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1600" y="3771" width="136" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_Lane_RemoteCI" bpmnElement="Lane_RemoteCI" isHorizontal="true">
+        <dc:Bounds x="70" y="3842" width="2050" height="186" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MG_rem_start" bpmnElement="MG_rem_start">
+        <dc:Bounds x="148" y="3921" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="112" y="3957" width="108" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MG_sec_gate" bpmnElement="MG_sec_gate">
+        <dc:Bounds x="290" y="3904" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MG_rem_end" bpmnElement="MG_rem_end">
+        <dc:Bounds x="680" y="3921" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="630" y="3957" width="136" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MG_rel_start" bpmnElement="MG_rel_start">
+        <dc:Bounds x="960" y="3921" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="924" y="3957" width="108" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MG_release" bpmnElement="MG_release">
+        <dc:Bounds x="1100" y="3904" width="256" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MG_rel_end" bpmnElement="MG_rel_end">
+        <dc:Bounds x="1500" y="3921" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1450" y="3957" width="136" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_MG_DS_Harness" bpmnElement="MG_DS_Harness">
+        <dc:Bounds x="1910" y="3726" width="50" height="50" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="1865" y="3781" width="140" height="34" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_MC_f0" bpmnElement="MC_f0">
+        <di:waypoint x="180" y="155" />
+        <di:waypoint x="290" y="155" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MC_f1" bpmnElement="MC_f1">
+        <di:waypoint x="336" y="155" />
+        <di:waypoint x="440" y="155" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="354" y="131" width="68" height="20" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MC_f2" bpmnElement="MC_f2">
+        <di:waypoint x="696" y="155" />
+        <di:waypoint x="810" y="155" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MC_f3" bpmnElement="MC_f3">
+        <di:waypoint x="1066" y="155" />
+        <di:waypoint x="1170" y="155" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MC_f1b" bpmnElement="MC_f1b">
+        <di:waypoint x="313" y="178" />
+        <di:waypoint x="313" y="271" />
+        <di:waypoint x="620" y="271" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="321" y="247" width="78" height="20" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MC_f2b" bpmnElement="MC_f2b">
+        <di:waypoint x="876" y="271" />
+        <di:waypoint x="1193" y="271" />
+        <di:waypoint x="1193" y="178" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MC_f3b" bpmnElement="MC_f3b">
+        <di:waypoint x="1216" y="155" />
+        <di:waypoint x="1310" y="155" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MC_f4" bpmnElement="MC_f4">
+        <di:waypoint x="180" y="451" />
+        <di:waypoint x="290" y="451" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MC_f5" bpmnElement="MC_f5">
+        <di:waypoint x="336" y="451" />
+        <di:waypoint x="440" y="451" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="346" y="427" width="84" height="20" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MC_f5b" bpmnElement="MC_f5b">
+        <di:waypoint x="313" y="474" />
+        <di:waypoint x="313" y="567" />
+        <di:waypoint x="440" y="567" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="321" y="543" width="78" height="20" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MC_f6" bpmnElement="MC_f6">
+        <di:waypoint x="696" y="451" />
+        <di:waypoint x="820" y="451" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MC_f6b" bpmnElement="MC_f6b">
+        <di:waypoint x="696" y="567" />
+        <di:waypoint x="843" y="567" />
+        <di:waypoint x="843" y="474" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MC_f6c" bpmnElement="MC_f6c">
+        <di:waypoint x="866" y="451" />
+        <di:waypoint x="960" y="451" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MC_f7" bpmnElement="MC_f7">
+        <di:waypoint x="180" y="747" />
+        <di:waypoint x="290" y="747" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MC_f8" bpmnElement="MC_f8">
+        <di:waypoint x="546" y="747" />
+        <di:waypoint x="680" y="747" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_ME_f0" bpmnElement="ME_f0">
+        <di:waypoint x="180" y="997" />
+        <di:waypoint x="280" y="997" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_ME_f1" bpmnElement="ME_f1">
+        <di:waypoint x="536" y="997" />
+        <di:waypoint x="620" y="997" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_ME_f2" bpmnElement="ME_f2">
+        <di:waypoint x="666" y="997" />
+        <di:waypoint x="770" y="997" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="680" y="973" width="76" height="20" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_ME_f2a" bpmnElement="ME_f2a">
+        <di:waypoint x="1026" y="997" />
+        <di:waypoint x="1130" y="997" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_ME_f2b" bpmnElement="ME_f2b">
+        <di:waypoint x="1386" y="997" />
+        <di:waypoint x="1490" y="997" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_ME_f2c" bpmnElement="ME_f2c">
+        <di:waypoint x="643" y="1020" />
+        <di:waypoint x="643" y="1113" />
+        <di:waypoint x="770" y="1113" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="651" y="1089" width="78" height="20" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_ME_f2d" bpmnElement="ME_f2d">
+        <di:waypoint x="1026" y="1113" />
+        <di:waypoint x="1513" y="1113" />
+        <di:waypoint x="1513" y="1020" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_ME_f12" bpmnElement="ME_f12">
+        <di:waypoint x="1536" y="997" />
+        <di:waypoint x="1630" y="997" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_ME_f3" bpmnElement="ME_f3">
+        <di:waypoint x="180" y="1293" />
+        <di:waypoint x="280" y="1293" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_ME_f4" bpmnElement="ME_f4">
+        <di:waypoint x="536" y="1293" />
+        <di:waypoint x="524" y="1293" />
+        <di:waypoint x="524" y="1589" />
+        <di:waypoint x="540" y="1589" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_ME_f11" bpmnElement="ME_f11">
+        <di:waypoint x="1746" y="1293" />
+        <di:waypoint x="1850" y="1293" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_ME_f13" bpmnElement="ME_f13">
+        <di:waypoint x="652" y="1409" />
+        <di:waypoint x="760" y="1409" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_ME_f14" bpmnElement="ME_f14">
+        <di:waypoint x="1016" y="1409" />
+        <di:waypoint x="1140" y="1409" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_ME_f5" bpmnElement="ME_f5">
+        <di:waypoint x="796" y="1589" />
+        <di:waypoint x="870" y="1589" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_ME_f6" bpmnElement="ME_f6">
+        <di:waypoint x="916" y="1589" />
+        <di:waypoint x="1010" y="1589" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="941" y="1565" width="44" height="20" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_ME_f7" bpmnElement="ME_f7">
+        <di:waypoint x="893" y="1612" />
+        <di:waypoint x="893" y="1705" />
+        <di:waypoint x="1010" y="1705" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="901" y="1681" width="44" height="20" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_ME_f8" bpmnElement="ME_f8">
+        <di:waypoint x="1266" y="1589" />
+        <di:waypoint x="1350" y="1589" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_ME_f9" bpmnElement="ME_f9">
+        <di:waypoint x="1266" y="1705" />
+        <di:waypoint x="1373" y="1705" />
+        <di:waypoint x="1373" y="1612" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_ME_f10" bpmnElement="ME_f10">
+        <di:waypoint x="1396" y="1589" />
+        <di:waypoint x="1466" y="1589" />
+        <di:waypoint x="1466" y="1293" />
+        <di:waypoint x="1490" y="1293" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_ME_A_SQLite" bpmnElement="ME_A_SQLite">
+        <di:waypoint x="356" y="964" />
+        <di:waypoint x="356" y="950" />
+        <di:waypoint x="1935" y="950" />
+        <di:waypoint x="1935" y="972" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MK_f0" bpmnElement="MK_f0">
+        <di:waypoint x="180" y="1949" />
+        <di:waypoint x="248" y="1949" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MK_f1" bpmnElement="MK_f1">
+        <di:waypoint x="504" y="1949" />
+        <di:waypoint x="560" y="1949" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MK_f2" bpmnElement="MK_f2">
+        <di:waypoint x="606" y="1949" />
+        <di:waypoint x="760" y="1949" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="649" y="1925" width="68" height="20" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MK_f3" bpmnElement="MK_f3">
+        <di:waypoint x="1016" y="1949" />
+        <di:waypoint x="1150" y="1949" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MK_f18" bpmnElement="MK_f18">
+        <di:waypoint x="1196" y="1949" />
+        <di:waypoint x="1280" y="1949" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MK_f19" bpmnElement="MK_f19">
+        <di:waypoint x="1536" y="1949" />
+        <di:waypoint x="1630" y="1949" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MK_f4" bpmnElement="MK_f4">
+        <di:waypoint x="598" y="1957" />
+        <di:waypoint x="598" y="2135" />
+        <di:waypoint x="760" y="2135" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="636" y="2111" width="96" height="20" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MK_f5" bpmnElement="MK_f5">
+        <di:waypoint x="1016" y="2135" />
+        <di:waypoint x="1158" y="2135" />
+        <di:waypoint x="1158" y="1957" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MK_f6" bpmnElement="MK_f6">
+        <di:waypoint x="1282" y="2135" />
+        <di:waypoint x="1350" y="2135" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MK_f7" bpmnElement="MK_f7">
+        <di:waypoint x="1606" y="2135" />
+        <di:waypoint x="1700" y="2135" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MK_f8" bpmnElement="MK_f8">
+        <di:waypoint x="593" y="1962" />
+        <di:waypoint x="593" y="2321" />
+        <di:waypoint x="760" y="2321" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="636" y="2297" width="96" height="20" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MK_f9" bpmnElement="MK_f9">
+        <di:waypoint x="1016" y="2321" />
+        <di:waypoint x="1163" y="2321" />
+        <di:waypoint x="1163" y="1962" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MK_f10" bpmnElement="MK_f10">
+        <di:waypoint x="588" y="1967" />
+        <di:waypoint x="588" y="2507" />
+        <di:waypoint x="760" y="2507" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="636" y="2483" width="96" height="20" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MK_f11" bpmnElement="MK_f11">
+        <di:waypoint x="1016" y="2507" />
+        <di:waypoint x="1168" y="2507" />
+        <di:waypoint x="1168" y="1967" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MK_f12" bpmnElement="MK_f12">
+        <di:waypoint x="583" y="1972" />
+        <di:waypoint x="583" y="2693" />
+        <di:waypoint x="760" y="2693" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="636" y="2669" width="96" height="20" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MK_f13" bpmnElement="MK_f13">
+        <di:waypoint x="1016" y="2693" />
+        <di:waypoint x="1173" y="2693" />
+        <di:waypoint x="1173" y="1972" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MK_A_SQLite" bpmnElement="MK_A_SQLite">
+        <di:waypoint x="836" y="1916" />
+        <di:waypoint x="836" y="1902" />
+        <di:waypoint x="1935" y="1902" />
+        <di:waypoint x="1935" y="1924" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MK_A_HNSW" bpmnElement="MK_A_HNSW">
+        <di:waypoint x="1426" y="2102" />
+        <di:waypoint x="1426" y="2088" />
+        <di:waypoint x="1935" y="2088" />
+        <di:waypoint x="1935" y="2110" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MK_A_DuckDB" bpmnElement="MK_A_DuckDB">
+        <di:waypoint x="836" y="2288" />
+        <di:waypoint x="836" y="2274" />
+        <di:waypoint x="1935" y="2274" />
+        <di:waypoint x="1935" y="2296" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MS_f0" bpmnElement="MS_f0">
+        <di:waypoint x="180" y="2943" />
+        <di:waypoint x="290" y="2943" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MS_f1" bpmnElement="MS_f1">
+        <di:waypoint x="546" y="2943" />
+        <di:waypoint x="680" y="2943" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MS_f2" bpmnElement="MS_f2">
+        <di:waypoint x="180" y="3129" />
+        <di:waypoint x="290" y="3129" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MS_f3" bpmnElement="MS_f3">
+        <di:waypoint x="546" y="3129" />
+        <di:waypoint x="680" y="3129" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MS_f7" bpmnElement="MS_f7">
+        <di:waypoint x="992" y="3129" />
+        <di:waypoint x="1100" y="3129" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MS_f8" bpmnElement="MS_f8">
+        <di:waypoint x="1356" y="3129" />
+        <di:waypoint x="1500" y="3129" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MS_f4" bpmnElement="MS_f4">
+        <di:waypoint x="180" y="3315" />
+        <di:waypoint x="290" y="3315" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MS_f5" bpmnElement="MS_f5">
+        <di:waypoint x="546" y="3315" />
+        <di:waypoint x="680" y="3315" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MS_f6" bpmnElement="MS_f6">
+        <di:waypoint x="992" y="3315" />
+        <di:waypoint x="1100" y="3315" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MS_f9" bpmnElement="MS_f9">
+        <di:waypoint x="1356" y="3315" />
+        <di:waypoint x="1500" y="3315" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MS_A_Cloud" bpmnElement="MS_A_Cloud">
+        <di:waypoint x="366" y="3096" />
+        <di:waypoint x="366" y="3082" />
+        <di:waypoint x="1935" y="3082" />
+        <di:waypoint x="1935" y="3104" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MS_A_Port" bpmnElement="MS_A_Port">
+        <di:waypoint x="1176" y="3282" />
+        <di:waypoint x="1176" y="3268" />
+        <di:waypoint x="1935" y="3268" />
+        <di:waypoint x="1935" y="3290" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MG_f0" bpmnElement="MG_f0">
+        <di:waypoint x="180" y="3565" />
+        <di:waypoint x="290" y="3565" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MG_f1" bpmnElement="MG_f1">
+        <di:waypoint x="546" y="3565" />
+        <di:waypoint x="680" y="3565" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MG_f2" bpmnElement="MG_f2">
+        <di:waypoint x="992" y="3565" />
+        <di:waypoint x="1100" y="3565" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MG_f2b" bpmnElement="MG_f2b">
+        <di:waypoint x="1356" y="3565" />
+        <di:waypoint x="1500" y="3565" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MG_f3" bpmnElement="MG_f3">
+        <di:waypoint x="180" y="3751" />
+        <di:waypoint x="290" y="3751" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MG_f4" bpmnElement="MG_f4">
+        <di:waypoint x="546" y="3751" />
+        <di:waypoint x="640" y="3751" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MG_f5" bpmnElement="MG_f5">
+        <di:waypoint x="896" y="3751" />
+        <di:waypoint x="980" y="3751" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MG_f5b" bpmnElement="MG_f5b">
+        <di:waypoint x="1192" y="3751" />
+        <di:waypoint x="1300" y="3751" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MG_f5c" bpmnElement="MG_f5c">
+        <di:waypoint x="1556" y="3751" />
+        <di:waypoint x="1650" y="3751" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MG_f6" bpmnElement="MG_f6">
+        <di:waypoint x="180" y="3937" />
+        <di:waypoint x="290" y="3937" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MG_f7" bpmnElement="MG_f7">
+        <di:waypoint x="546" y="3937" />
+        <di:waypoint x="680" y="3937" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MG_f8" bpmnElement="MG_f8">
+        <di:waypoint x="992" y="3937" />
+        <di:waypoint x="1100" y="3937" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MG_f9" bpmnElement="MG_f9">
+        <di:waypoint x="1356" y="3937" />
+        <di:waypoint x="1500" y="3937" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MG_A_Harness" bpmnElement="MG_A_Harness">
+        <di:waypoint x="716" y="3718" />
+        <di:waypoint x="716" y="3704" />
+        <di:waypoint x="1935" y="3704" />
+        <di:waypoint x="1935" y="3726" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MF_SDK_To_Edge" bpmnElement="MF_SDK_To_Edge">
+        <di:waypoint x="568" y="122" />
+        <di:waypoint x="568" y="70" />
+        <di:waypoint x="2152" y="70" />
+        <di:waypoint x="2152" y="1208" />
+        <di:waypoint x="408" y="1208" />
+        <di:waypoint x="408" y="1260" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="2352" y="627" width="210" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MF_Edge_To_SDK" bpmnElement="MF_Edge_To_SDK">
+        <di:waypoint x="1618" y="1260" />
+        <di:waypoint x="1618" y="1218" />
+        <di:waypoint x="2178" y="1218" />
+        <di:waypoint x="2178" y="80" />
+        <di:waypoint x="938" y="80" />
+        <di:waypoint x="938" y="122" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="2352" y="659" width="210" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MF_Host_To_Edge" bpmnElement="MF_Host_To_Edge">
+        <di:waypoint x="568" y="418" />
+        <di:waypoint x="568" y="366" />
+        <di:waypoint x="2204" y="366" />
+        <di:waypoint x="2204" y="1228" />
+        <di:waypoint x="444" y="1228" />
+        <di:waypoint x="444" y="1260" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="2352" y="785" width="210" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MF_Stream_To_Edge" bpmnElement="MF_Stream_To_Edge">
+        <di:waypoint x="568" y="534" />
+        <di:waypoint x="568" y="508" />
+        <di:waypoint x="2230" y="508" />
+        <di:waypoint x="2230" y="1350" />
+        <di:waypoint x="888" y="1350" />
+        <di:waypoint x="888" y="1376" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="2352" y="917" width="210" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MF_Edge_To_Stream" bpmnElement="MF_Edge_To_Stream">
+        <di:waypoint x="924" y="1376" />
+        <di:waypoint x="924" y="1360" />
+        <di:waypoint x="2256" y="1360" />
+        <di:waypoint x="2256" y="518" />
+        <di:waypoint x="604" y="518" />
+        <di:waypoint x="604" y="534" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="2352" y="949" width="210" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MF_Watcher_To_Edge" bpmnElement="MF_Watcher_To_Edge">
+        <di:waypoint x="418" y="714" />
+        <di:waypoint x="418" y="662" />
+        <di:waypoint x="2282" y="662" />
+        <di:waypoint x="2282" y="1238" />
+        <di:waypoint x="372" y="1238" />
+        <di:waypoint x="372" y="1260" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="2352" y="981" width="210" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MF_Edge_To_Core" bpmnElement="MF_Edge_To_Core">
+        <di:waypoint x="1138" y="1556" />
+        <di:waypoint x="1138" y="1504" />
+        <di:waypoint x="2308" y="1504" />
+        <di:waypoint x="2308" y="1864" />
+        <di:waypoint x="376" y="1864" />
+        <di:waypoint x="376" y="1916" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="2352" y="1672" width="210" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_MF_Core_To_Edge" bpmnElement="MF_Core_To_Edge">
+        <di:waypoint x="1408" y="1916" />
+        <di:waypoint x="1408" y="1874" />
+        <di:waypoint x="2334" y="1874" />
+        <di:waypoint x="2334" y="1248" />
+        <di:waypoint x="1654" y="1248" />
+        <di:waypoint x="1654" y="1260" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="2352" y="1549" width="210" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

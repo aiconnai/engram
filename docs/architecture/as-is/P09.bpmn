@@ -1,0 +1,331 @@
+<?xml version='1.0' encoding='utf-8'?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Defs_P09" targetNamespace="https://aiconnai.com/engram/bpmn/P09" exporter="Engram | BPMN 2.0.2">
+  <bpmn:process id="P09" name="P09 | ATUAL • Runtime, SQLite WAL e transportes" isExecutable="false">
+    <bpmn:documentation>AS-IS • engram-server instala o hook de pânico com redação no arranque e adquire StorageLock exclusivo via flock(LOCK_EX|LOCK_NB) no caminho canônico .lock antes de abrir, criar ou migrar o SQLite. Em engram-cli, apenas maintenance {compact|rebuild|queue-hygiene} --apply, import markdown --confirm, snapshot load (não dry-run) e mine --watch exigem StorageLock; os demais subcomandos da CLI (inclusive mutantes como create/delete/link/compress/mine pontual), consultas read-only, :memory:, engram-agent e engram-bench (4 suítes: LoCoMo, LongMemEval, MemBench e concurrency) não adquirem StorageLock. Storage::open prepara diretórios 0700 e arquivos 0600 recusando symlinks (O_NOFOLLOW), configura WAL (Local, com sonda e retry de -shm read-only) ou DELETE (CloudSafe), preserva locks POSIX (G1) ajustando permissões por caminho e recusando abrir artefatos ativos fora do SQLite. run_migrations rejeita schema acima da v49 sem mutações e executa cada passo em BEGIN IMMEDIATE com rollback em erro. Os transportes stdio (padrão), HTTP, Both, WebSocket e gRPC (feature grpc, proto/mcp.proto, sem TLS nativo) recusam bind não-loopback sem chave de API. AppState existe na biblioteca, mas o servidor ainda instancia EngramHandler com warmup HNSW opt-in. Observabilidade combina counters/alerts, GET /health (com exportação opcional ENGRAM_OBSERVABILITY_EXPORT), OperationEvent e redact ocultando payloads e caminhos salvo ENGRAM_LOG_ERROR_DETAIL=1. A segunda entrada é o encerramento supervisionado: EOF no stdio ou sinal dispara dreno de 5s sobre os workers registrados no Supervisor e também drena cooperativamente o scheduler sob demanda de auto_consolidate.rs (via condvar/join); se algum escritor exceder o prazo, o servidor pula o checkpoint HNSW e retém StorageLock até o exit. Evidência por elemento em ../rastreabilidade.md.</bpmn:documentation>
+    <bpmn:startEvent id="P09_start" name="Arranque de engram-server">
+      <bpmn:outgoing>P09_f0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:exclusiveGateway id="P09_lock" name="StorageLock livre ou dispensado (:memory:)?" gatewayDirection="Diverging" default="P09_f1">
+      <bpmn:incoming>P09_f0</bpmn:incoming>
+      <bpmn:outgoing>P09_f1</bpmn:outgoing>
+      <bpmn:outgoing>P09_f2</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="P09_lock_stop" name="Recusa antes de abrir o SQLite">
+      <bpmn:incoming>P09_f1</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P09_open" name="Abrir SQLite WAL/0600 com guardas G1">
+      <bpmn:incoming>P09_f2</bpmn:incoming>
+      <bpmn:outgoing>P09_f4</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P09_open_err" attachedToRef="P09_open" cancelActivity="true">
+      <bpmn:outgoing>P09_f3</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P09_open_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P09_open_stop" name="Abertura SQLite recusada">
+      <bpmn:incoming>P09_f3</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P09_migrate" name="Validar schema até v49 e migrar em BEGIN IMMEDIATE">
+      <bpmn:incoming>P09_f4</bpmn:incoming>
+      <bpmn:outgoing>P09_f6</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P09_migrate_err" attachedToRef="P09_migrate" cancelActivity="true">
+      <bpmn:outgoing>P09_f5</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P09_migrate_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P09_migrate_stop" name="Schema recusado com rollback">
+      <bpmn:incoming>P09_f5</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:exclusiveGateway id="P09_bind" name="Listener não-loopback autenticado?" gatewayDirection="Diverging" default="P09_f7">
+      <bpmn:incoming>P09_f6</bpmn:incoming>
+      <bpmn:outgoing>P09_f7</bpmn:outgoing>
+      <bpmn:outgoing>P09_f8</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="P09_bind_stop" name="Bind público recusado antes de aceitar">
+      <bpmn:incoming>P09_f7</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P09_serve" name="Subir workers, servir stdio/HTTP/gRPC e redigir">
+      <bpmn:incoming>P09_f8</bpmn:incoming>
+      <bpmn:outgoing>P09_f9</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P09_running" name="Servidor ativo com telemetria redigida">
+      <bpmn:incoming>P09_f9</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P09_cli_start" name="Execução direta engram-cli ou engram-bench">
+      <bpmn:outgoing>P09_f10</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:exclusiveGateway id="P09_cli_lock" name="StorageLock seletivo (4 subcomandos CLI) livre ou dispensado?" gatewayDirection="Diverging" default="P09_f11">
+      <bpmn:incoming>P09_f10</bpmn:incoming>
+      <bpmn:outgoing>P09_f11</bpmn:outgoing>
+      <bpmn:outgoing>P09_f12</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="P09_cli_lock_stop" name="Subcomando CLI bloqueado pelo lock">
+      <bpmn:incoming>P09_f11</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P09_cli_run" name="Abrir SQLite WAL/v49 e executar engram-cli ou engram-bench (sem bind)">
+      <bpmn:incoming>P09_f12</bpmn:incoming>
+      <bpmn:outgoing>P09_f13</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P09_cli_end" name="Comando CLI ou benchmark concluído">
+      <bpmn:incoming>P09_f13</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P09_shutdown" name="EOF no stdio ou sinal de parada">
+      <bpmn:outgoing>P09_f14</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P09_drain" name="Sinalizar workers supervisionados e auto_consolidate (dreno 5s)">
+      <bpmn:incoming>P09_f14</bpmn:incoming>
+      <bpmn:outgoing>P09_f15</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P09_quiescent" name="Escritores locais drenaram no prazo?" gatewayDirection="Diverging" default="P09_f16">
+      <bpmn:incoming>P09_f15</bpmn:incoming>
+      <bpmn:outgoing>P09_f16</bpmn:outgoing>
+      <bpmn:outgoing>P09_f17</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="P09_quiescent_stop" name="Pular HNSW e reter StorageLock até o exit">
+      <bpmn:incoming>P09_f16</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P09_end" name="Checkpoint HNSW opcional e StorageLock liberado">
+      <bpmn:incoming>P09_f17</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="P09_f0" sourceRef="P09_start" targetRef="P09_lock" />
+    <bpmn:sequenceFlow id="P09_f1" sourceRef="P09_lock" targetRef="P09_lock_stop" name="Não" />
+    <bpmn:sequenceFlow id="P09_f2" sourceRef="P09_lock" targetRef="P09_open" name="Sim" />
+    <bpmn:sequenceFlow id="P09_f3" sourceRef="P09_open_err" targetRef="P09_open_stop" name="Symlink ou falha no -shm" />
+    <bpmn:sequenceFlow id="P09_f4" sourceRef="P09_open" targetRef="P09_migrate" />
+    <bpmn:sequenceFlow id="P09_f5" sourceRef="P09_migrate_err" targetRef="P09_migrate_stop" name="Versão futura ou erro DDL" />
+    <bpmn:sequenceFlow id="P09_f6" sourceRef="P09_migrate" targetRef="P09_bind" />
+    <bpmn:sequenceFlow id="P09_f7" sourceRef="P09_bind" targetRef="P09_bind_stop" name="Não" />
+    <bpmn:sequenceFlow id="P09_f8" sourceRef="P09_bind" targetRef="P09_serve" name="Sim" />
+    <bpmn:sequenceFlow id="P09_f9" sourceRef="P09_serve" targetRef="P09_running" />
+    <bpmn:sequenceFlow id="P09_f10" sourceRef="P09_cli_start" targetRef="P09_cli_lock" />
+    <bpmn:sequenceFlow id="P09_f11" sourceRef="P09_cli_lock" targetRef="P09_cli_lock_stop" name="Não" />
+    <bpmn:sequenceFlow id="P09_f12" sourceRef="P09_cli_lock" targetRef="P09_cli_run" name="Sim" />
+    <bpmn:sequenceFlow id="P09_f13" sourceRef="P09_cli_run" targetRef="P09_cli_end" />
+    <bpmn:sequenceFlow id="P09_f14" sourceRef="P09_shutdown" targetRef="P09_drain" />
+    <bpmn:sequenceFlow id="P09_f15" sourceRef="P09_drain" targetRef="P09_quiescent" />
+    <bpmn:sequenceFlow id="P09_f16" sourceRef="P09_quiescent" targetRef="P09_quiescent_stop" name="Não" />
+    <bpmn:sequenceFlow id="P09_f17" sourceRef="P09_quiescent" targetRef="P09_end" name="Sim" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_P09" name="P09 | ATUAL • Runtime, SQLite WAL e transportes">
+    <bpmndi:BPMNPlane id="Plane_P09" bpmnElement="P09">
+      <bpmndi:BPMNShape id="DI_P09_start" bpmnElement="P09_start">
+        <dc:Bounds x="238" y="29" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="23" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P09_lock" bpmnElement="P09_lock" isMarkerVisible="true">
+        <dc:Bounds x="231" y="140" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="141" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P09_lock_stop" bpmnElement="P09_lock_stop">
+        <dc:Bounds x="768" y="147" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="141" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P09_open" bpmnElement="P09_open">
+        <dc:Bounds x="122" y="248" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P09_open_err" bpmnElement="P09_open_err">
+        <dc:Bounds x="371" y="266" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P09_open_stop" bpmnElement="P09_open_stop">
+        <dc:Bounds x="768" y="265" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="259" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P09_migrate" bpmnElement="P09_migrate">
+        <dc:Bounds x="122" y="366" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P09_migrate_err" bpmnElement="P09_migrate_err">
+        <dc:Bounds x="371" y="384" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P09_migrate_stop" bpmnElement="P09_migrate_stop">
+        <dc:Bounds x="768" y="383" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="377" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P09_bind" bpmnElement="P09_bind" isMarkerVisible="true">
+        <dc:Bounds x="231" y="494" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="495" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P09_bind_stop" bpmnElement="P09_bind_stop">
+        <dc:Bounds x="768" y="501" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="495" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P09_serve" bpmnElement="P09_serve">
+        <dc:Bounds x="122" y="602" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P09_running" bpmnElement="P09_running">
+        <dc:Bounds x="238" y="737" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="731" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P09_cli_start" bpmnElement="P09_cli_start">
+        <dc:Bounds x="238" y="851" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="845" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P09_cli_lock" bpmnElement="P09_cli_lock" isMarkerVisible="true">
+        <dc:Bounds x="231" y="962" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="963" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P09_cli_lock_stop" bpmnElement="P09_cli_lock_stop">
+        <dc:Bounds x="768" y="969" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="963" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P09_cli_run" bpmnElement="P09_cli_run">
+        <dc:Bounds x="122" y="1070" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P09_cli_end" bpmnElement="P09_cli_end">
+        <dc:Bounds x="238" y="1205" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1199" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P09_shutdown" bpmnElement="P09_shutdown">
+        <dc:Bounds x="238" y="1319" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1313" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P09_drain" bpmnElement="P09_drain">
+        <dc:Bounds x="122" y="1420" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P09_quiescent" bpmnElement="P09_quiescent" isMarkerVisible="true">
+        <dc:Bounds x="231" y="1548" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="1549" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P09_quiescent_stop" bpmnElement="P09_quiescent_stop">
+        <dc:Bounds x="768" y="1555" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1549" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P09_end" bpmnElement="P09_end">
+        <dc:Bounds x="238" y="1673" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1667" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_P09_f0" bpmnElement="P09_f0">
+        <di:waypoint x="254" y="61" />
+        <di:waypoint x="254" y="140" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P09_f1" bpmnElement="P09_f1">
+        <di:waypoint x="277" y="163" />
+        <di:waypoint x="768" y="163" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="450" y="133" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P09_f2" bpmnElement="P09_f2">
+        <di:waypoint x="254" y="186" />
+        <di:waypoint x="254" y="248" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="205" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P09_f3" bpmnElement="P09_f3">
+        <di:waypoint x="401" y="281" />
+        <di:waypoint x="768" y="281" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="251" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P09_f4" bpmnElement="P09_f4">
+        <di:waypoint x="254" y="314" />
+        <di:waypoint x="254" y="366" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P09_f5" bpmnElement="P09_f5">
+        <di:waypoint x="401" y="399" />
+        <di:waypoint x="768" y="399" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="369" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P09_f6" bpmnElement="P09_f6">
+        <di:waypoint x="254" y="432" />
+        <di:waypoint x="254" y="494" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P09_f7" bpmnElement="P09_f7">
+        <di:waypoint x="277" y="517" />
+        <di:waypoint x="768" y="517" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="450" y="487" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P09_f8" bpmnElement="P09_f8">
+        <di:waypoint x="254" y="540" />
+        <di:waypoint x="254" y="602" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="559" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P09_f9" bpmnElement="P09_f9">
+        <di:waypoint x="254" y="668" />
+        <di:waypoint x="254" y="737" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P09_f10" bpmnElement="P09_f10">
+        <di:waypoint x="254" y="883" />
+        <di:waypoint x="254" y="962" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P09_f11" bpmnElement="P09_f11">
+        <di:waypoint x="277" y="985" />
+        <di:waypoint x="768" y="985" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="450" y="955" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P09_f12" bpmnElement="P09_f12">
+        <di:waypoint x="254" y="1008" />
+        <di:waypoint x="254" y="1070" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="1027" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P09_f13" bpmnElement="P09_f13">
+        <di:waypoint x="254" y="1136" />
+        <di:waypoint x="254" y="1205" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P09_f14" bpmnElement="P09_f14">
+        <di:waypoint x="254" y="1351" />
+        <di:waypoint x="254" y="1420" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P09_f15" bpmnElement="P09_f15">
+        <di:waypoint x="254" y="1486" />
+        <di:waypoint x="254" y="1548" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P09_f16" bpmnElement="P09_f16">
+        <di:waypoint x="277" y="1571" />
+        <di:waypoint x="768" y="1571" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="450" y="1541" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P09_f17" bpmnElement="P09_f17">
+        <di:waypoint x="254" y="1594" />
+        <di:waypoint x="254" y="1673" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="1621" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

@@ -1,0 +1,378 @@
+<?xml version='1.0' encoding='utf-8'?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Defs_P12" targetNamespace="https://aiconnai.com/engram/bpmn/P12" exporter="Engram | BPMN 2.0.2">
+  <bpmn:process id="P12" name="P12 | ATUAL • Embeddings, HNSW, fusão híbrida, Meilisearch e WASM" isExecutable="false">
+    <bpmn:documentation>AS-IS • Quatro fluxos independentes modelam embeddings/HNSW, o worker meili-indexer, busca híbrida/rerank e primitivas WASM: (1) create_embedder instancia TF-IDF, OpenAI, ONNX/local e CLIP conforme features e configuração, enquanto Ollama, Cohere, Voyage e EmbeddingRegistry existem sob features/API sem despacho automático por create_embedder (as features ollama/cohere/voyage estão declaradas vazias [] em Cargo.toml sem http-client); EmbeddingCache (LRU por bytes com Arc&lt;[f32]&gt;) existe como componente avulso exposto a estatísticas/limpeza, não integrado ao hot path dos provedores; a fila SQL separa claim transacional, chamada ao provedor fora do lock SQLite e persistência atômica por memória (lotes curtos ou falhas marcam failed com retry+1 sem re-enfileirar automaticamente, conteúdo alterado em voo descarta o vetor obsoleto e higiene recupera leases expirados respeitando max_retries); o HNSW é opt-in, isolado por (model, dimensions, metric), com checkpoint binário Adler-32, warmup com catch-up/backfill V-08/reconciliação e fallback completo ao SQLite se corrompido ou incompatível; (2) o worker independente meili-indexer sincroniza o espelho Meilisearch por polling paginado e recusa grafo e filtros avançados; (3) na busca híbrida, HNSW alarga candidatos de forma limitada e re-pontua sobre o vetor atual do SQLite antes da fusão RRF e MMR opcional, enquanto o reranker neural ONNX falha fechado enquanto NEURAL_SCORING_IMPLEMENTED for false, preservando o reranker heurístico; (4) o quarto fluxo cobre as primitivas puras de engram-wasm sem SQLite nem I/O. Evidência por elemento em ../rastreabilidade.md.</bpmn:documentation>
+    <bpmn:startEvent id="P12_start" name="Configuração de provedor, drenagem da fila e espelhos">
+      <bpmn:outgoing>P12_f0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P12_provider" name="Resolver provedor (TF-IDF/OpenAI/ONNX/CLIP); EmbeddingCache LRU avulso">
+      <bpmn:incoming>P12_f0</bpmn:incoming>
+      <bpmn:outgoing>P12_f2</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P12_provider_err" attachedToRef="P12_provider" cancelActivity="true">
+      <bpmn:outgoing>P12_f1</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P12_provider_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P12_provider_stop" name="Erro de configuração do provedor">
+      <bpmn:incoming>P12_f1</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P12_hygiene" name="Recuperar leases expirados na fila SQL ou encerrar esgotados">
+      <bpmn:incoming>P12_f2</bpmn:incoming>
+      <bpmn:outgoing>P12_f3</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P12_drain" name="Reivindicar lote e chamar provedor fora do lock SQLite">
+      <bpmn:incoming>P12_f3</bpmn:incoming>
+      <bpmn:outgoing>P12_f4</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P12_batch_ok" name="Lote do provedor válido e conteúdo inalterado em voo?" gatewayDirection="Diverging" default="P12_f5">
+      <bpmn:incoming>P12_f4</bpmn:incoming>
+      <bpmn:outgoing>P12_f5</bpmn:outgoing>
+      <bpmn:outgoing>P12_f7</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P12_batch_ok_act" name="Marcar failed (retry+1) ou descartar vetor obsoleto">
+      <bpmn:incoming>P12_f5</bpmn:incoming>
+      <bpmn:outgoing>P12_f6</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P12_batch_ok_stop" name="Vetor inválido ou obsoleto não persistido">
+      <bpmn:incoming>P12_f6</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P12_hnsw_sync" name="Persistir vetor, espelhar HNSW (model, dim, metric) e gravar checkpoint">
+      <bpmn:incoming>P12_f7</bpmn:incoming>
+      <bpmn:outgoing>P12_f9</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P12_hnsw_sync_err" attachedToRef="P12_hnsw_sync" cancelActivity="true">
+      <bpmn:outgoing>P12_f8</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P12_hnsw_sync_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P12_hnsw_sync_stop" name="Erro observável de escrita ou checkpoint">
+      <bpmn:incoming>P12_f8</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P12_end" name="Vetores persistidos e HNSW sincronizado">
+      <bpmn:incoming>P12_f9</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P12_meili_start" name="Worker meili-indexer (independente de embedding-drain)">
+      <bpmn:outgoing>P12_f10</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P12_meili" name="Sincronizar espelho Meilisearch em polling full/incremental (opcional)">
+      <bpmn:incoming>P12_f10</bpmn:incoming>
+      <bpmn:outgoing>P12_f12</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P12_meili_err" attachedToRef="P12_meili" cancelActivity="true">
+      <bpmn:outgoing>P12_f11</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P12_meili_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P12_meili_stop" name="Recusa de operação no Meilisearch">
+      <bpmn:incoming>P12_f11</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P12_meili_end" name="Espelho Meilisearch sincronizado">
+      <bpmn:incoming>P12_f12</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P12_query_start" name="Warmup HNSW e consulta híbrida/vetorial">
+      <bpmn:outgoing>P12_f13</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P12_warmup" name="Restaurar checkpoint HNSW (model, dim, metric) com backfill V-08 ou replay SQLite">
+      <bpmn:incoming>P12_f13</bpmn:incoming>
+      <bpmn:outgoing>P12_f14</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P12_candidates" name="Alargar candidatos HNSW (ou scan linear) e re-pontuar no SQLite">
+      <bpmn:incoming>P12_f14</bpmn:incoming>
+      <bpmn:outgoing>P12_f15</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P12_rrf_mmr" name="Fundir BM25 e semântica via RRF e diversificar com MMR opcional">
+      <bpmn:incoming>P12_f15</bpmn:incoming>
+      <bpmn:outgoing>P12_f16</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P12_neural_gate" name="Reranker neural ONNX dispensado ou implementado?" gatewayDirection="Diverging" default="P12_f17">
+      <bpmn:incoming>P12_f16</bpmn:incoming>
+      <bpmn:outgoing>P12_f17</bpmn:outgoing>
+      <bpmn:outgoing>P12_f19</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P12_neural_gate_act" name="Recusar pontuação fabricada (NEURAL_SCORING_IMPLEMENTED=false)">
+      <bpmn:incoming>P12_f17</bpmn:incoming>
+      <bpmn:outgoing>P12_f18</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P12_neural_gate_stop" name="Erro explícito; busca mantém rerank heurístico">
+      <bpmn:incoming>P12_f18</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P12_query_end" name="Ranking híbrido ou diversificado devolvido">
+      <bpmn:incoming>P12_f19</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P12_wasm_start" name="Chamada pura engram-wasm (sem SQLite nem I/O)">
+      <bpmn:outgoing>P12_f20</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P12_wasm" name="Calcular BM25, TF-IDF, grafo, RRF ou entidades em engram-wasm">
+      <bpmn:incoming>P12_f20</bpmn:incoming>
+      <bpmn:outgoing>P12_f21</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P12_wasm_end" name="Resultado calculado ou fallback seguro em JSON inválido">
+      <bpmn:incoming>P12_f21</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="P12_f0" sourceRef="P12_start" targetRef="P12_provider" />
+    <bpmn:sequenceFlow id="P12_f1" sourceRef="P12_provider_err" targetRef="P12_provider_stop" name="Feature, modelo ou chave ausente" />
+    <bpmn:sequenceFlow id="P12_f2" sourceRef="P12_provider" targetRef="P12_hygiene" />
+    <bpmn:sequenceFlow id="P12_f3" sourceRef="P12_hygiene" targetRef="P12_drain" />
+    <bpmn:sequenceFlow id="P12_f4" sourceRef="P12_drain" targetRef="P12_batch_ok" />
+    <bpmn:sequenceFlow id="P12_f5" sourceRef="P12_batch_ok" targetRef="P12_batch_ok_act" name="Não" />
+    <bpmn:sequenceFlow id="P12_f6" sourceRef="P12_batch_ok_act" targetRef="P12_batch_ok_stop" />
+    <bpmn:sequenceFlow id="P12_f7" sourceRef="P12_batch_ok" targetRef="P12_hnsw_sync" name="Sim" />
+    <bpmn:sequenceFlow id="P12_f8" sourceRef="P12_hnsw_sync_err" targetRef="P12_hnsw_sync_stop" name="Falha de escrita ou checkpoint" />
+    <bpmn:sequenceFlow id="P12_f9" sourceRef="P12_hnsw_sync" targetRef="P12_end" />
+    <bpmn:sequenceFlow id="P12_f10" sourceRef="P12_meili_start" targetRef="P12_meili" />
+    <bpmn:sequenceFlow id="P12_f11" sourceRef="P12_meili_err" targetRef="P12_meili_stop" name="Grafo ou filtro avançado não suportado" />
+    <bpmn:sequenceFlow id="P12_f12" sourceRef="P12_meili" targetRef="P12_meili_end" />
+    <bpmn:sequenceFlow id="P12_f13" sourceRef="P12_query_start" targetRef="P12_warmup" />
+    <bpmn:sequenceFlow id="P12_f14" sourceRef="P12_warmup" targetRef="P12_candidates" />
+    <bpmn:sequenceFlow id="P12_f15" sourceRef="P12_candidates" targetRef="P12_rrf_mmr" />
+    <bpmn:sequenceFlow id="P12_f16" sourceRef="P12_rrf_mmr" targetRef="P12_neural_gate" />
+    <bpmn:sequenceFlow id="P12_f17" sourceRef="P12_neural_gate" targetRef="P12_neural_gate_act" name="Não" />
+    <bpmn:sequenceFlow id="P12_f18" sourceRef="P12_neural_gate_act" targetRef="P12_neural_gate_stop" />
+    <bpmn:sequenceFlow id="P12_f19" sourceRef="P12_neural_gate" targetRef="P12_query_end" name="Sim" />
+    <bpmn:sequenceFlow id="P12_f20" sourceRef="P12_wasm_start" targetRef="P12_wasm" />
+    <bpmn:sequenceFlow id="P12_f21" sourceRef="P12_wasm" targetRef="P12_wasm_end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_P12" name="P12 | ATUAL • Embeddings, HNSW, fusão híbrida, Meilisearch e WASM">
+    <bpmndi:BPMNPlane id="Plane_P12" bpmnElement="P12">
+      <bpmndi:BPMNShape id="DI_P12_start" bpmnElement="P12_start">
+        <dc:Bounds x="238" y="29" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="23" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_provider" bpmnElement="P12_provider">
+        <dc:Bounds x="122" y="130" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_provider_err" bpmnElement="P12_provider_err">
+        <dc:Bounds x="371" y="148" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_provider_stop" bpmnElement="P12_provider_stop">
+        <dc:Bounds x="768" y="147" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="141" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_hygiene" bpmnElement="P12_hygiene">
+        <dc:Bounds x="122" y="248" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_drain" bpmnElement="P12_drain">
+        <dc:Bounds x="122" y="366" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_batch_ok" bpmnElement="P12_batch_ok" isMarkerVisible="true">
+        <dc:Bounds x="231" y="494" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="495" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_batch_ok_act" bpmnElement="P12_batch_ok_act">
+        <dc:Bounds x="450" y="484" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_batch_ok_stop" bpmnElement="P12_batch_ok_stop">
+        <dc:Bounds x="768" y="501" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="495" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_hnsw_sync" bpmnElement="P12_hnsw_sync">
+        <dc:Bounds x="122" y="602" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_hnsw_sync_err" bpmnElement="P12_hnsw_sync_err">
+        <dc:Bounds x="371" y="620" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_hnsw_sync_stop" bpmnElement="P12_hnsw_sync_stop">
+        <dc:Bounds x="768" y="619" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="613" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_end" bpmnElement="P12_end">
+        <dc:Bounds x="238" y="737" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="731" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_meili_start" bpmnElement="P12_meili_start">
+        <dc:Bounds x="238" y="851" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="845" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_meili" bpmnElement="P12_meili">
+        <dc:Bounds x="122" y="952" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_meili_err" bpmnElement="P12_meili_err">
+        <dc:Bounds x="371" y="970" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_meili_stop" bpmnElement="P12_meili_stop">
+        <dc:Bounds x="768" y="969" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="963" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_meili_end" bpmnElement="P12_meili_end">
+        <dc:Bounds x="238" y="1087" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1081" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_query_start" bpmnElement="P12_query_start">
+        <dc:Bounds x="238" y="1201" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1195" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_warmup" bpmnElement="P12_warmup">
+        <dc:Bounds x="122" y="1302" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_candidates" bpmnElement="P12_candidates">
+        <dc:Bounds x="122" y="1420" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_rrf_mmr" bpmnElement="P12_rrf_mmr">
+        <dc:Bounds x="122" y="1538" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_neural_gate" bpmnElement="P12_neural_gate" isMarkerVisible="true">
+        <dc:Bounds x="231" y="1666" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="1667" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_neural_gate_act" bpmnElement="P12_neural_gate_act">
+        <dc:Bounds x="450" y="1656" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_neural_gate_stop" bpmnElement="P12_neural_gate_stop">
+        <dc:Bounds x="768" y="1673" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1667" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_query_end" bpmnElement="P12_query_end">
+        <dc:Bounds x="238" y="1791" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1785" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_wasm_start" bpmnElement="P12_wasm_start">
+        <dc:Bounds x="238" y="1905" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1899" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_wasm" bpmnElement="P12_wasm">
+        <dc:Bounds x="122" y="2006" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P12_wasm_end" bpmnElement="P12_wasm_end">
+        <dc:Bounds x="238" y="2141" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2135" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_P12_f0" bpmnElement="P12_f0">
+        <di:waypoint x="254" y="61" />
+        <di:waypoint x="254" y="130" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P12_f1" bpmnElement="P12_f1">
+        <di:waypoint x="401" y="163" />
+        <di:waypoint x="768" y="163" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="133" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P12_f2" bpmnElement="P12_f2">
+        <di:waypoint x="254" y="196" />
+        <di:waypoint x="254" y="248" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P12_f3" bpmnElement="P12_f3">
+        <di:waypoint x="254" y="314" />
+        <di:waypoint x="254" y="366" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P12_f4" bpmnElement="P12_f4">
+        <di:waypoint x="254" y="432" />
+        <di:waypoint x="254" y="494" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P12_f5" bpmnElement="P12_f5">
+        <di:waypoint x="277" y="517" />
+        <di:waypoint x="450" y="517" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="487" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P12_f6" bpmnElement="P12_f6">
+        <di:waypoint x="714" y="517" />
+        <di:waypoint x="768" y="517" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P12_f7" bpmnElement="P12_f7">
+        <di:waypoint x="254" y="540" />
+        <di:waypoint x="254" y="602" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="559" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P12_f8" bpmnElement="P12_f8">
+        <di:waypoint x="401" y="635" />
+        <di:waypoint x="768" y="635" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="605" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P12_f9" bpmnElement="P12_f9">
+        <di:waypoint x="254" y="668" />
+        <di:waypoint x="254" y="737" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P12_f10" bpmnElement="P12_f10">
+        <di:waypoint x="254" y="883" />
+        <di:waypoint x="254" y="952" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P12_f11" bpmnElement="P12_f11">
+        <di:waypoint x="401" y="985" />
+        <di:waypoint x="768" y="985" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="955" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P12_f12" bpmnElement="P12_f12">
+        <di:waypoint x="254" y="1018" />
+        <di:waypoint x="254" y="1087" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P12_f13" bpmnElement="P12_f13">
+        <di:waypoint x="254" y="1233" />
+        <di:waypoint x="254" y="1302" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P12_f14" bpmnElement="P12_f14">
+        <di:waypoint x="254" y="1368" />
+        <di:waypoint x="254" y="1420" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P12_f15" bpmnElement="P12_f15">
+        <di:waypoint x="254" y="1486" />
+        <di:waypoint x="254" y="1538" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P12_f16" bpmnElement="P12_f16">
+        <di:waypoint x="254" y="1604" />
+        <di:waypoint x="254" y="1666" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P12_f17" bpmnElement="P12_f17">
+        <di:waypoint x="277" y="1689" />
+        <di:waypoint x="450" y="1689" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="1659" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P12_f18" bpmnElement="P12_f18">
+        <di:waypoint x="714" y="1689" />
+        <di:waypoint x="768" y="1689" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P12_f19" bpmnElement="P12_f19">
+        <di:waypoint x="254" y="1712" />
+        <di:waypoint x="254" y="1791" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="1739" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P12_f20" bpmnElement="P12_f20">
+        <di:waypoint x="254" y="1937" />
+        <di:waypoint x="254" y="2006" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P12_f21" bpmnElement="P12_f21">
+        <di:waypoint x="254" y="2072" />
+        <di:waypoint x="254" y="2141" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

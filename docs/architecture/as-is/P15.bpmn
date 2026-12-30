@@ -1,0 +1,506 @@
+<?xml version='1.0' encoding='utf-8'?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Defs_P15" targetNamespace="https://aiconnai.com/engram/bpmn/P15" exporter="Engram | BPMN 2.0.2">
+  <bpmn:process id="P15" name="P15 | ATUAL • Hooks, fila FIFO e handoff de sessão" isExecutable="false">
+    <bpmn:documentation>AS-IS • O processo modela separadamente cada evento de hook e cada operação de contexto/handoff/harness_*: (1) initialize (SessionStart) exige resolve_hook_workspace e drena até 50 FIFO via DELETE RETURNING; (2) tools/call OK (PostToolUse) exige resolve_hook_workspace e reforça até 50 IDs do workspace; (3) Stop (StopHandler, src/hooks/stop.rs) apenas registra log redigido e retorna Continue, sem guarda de escrita implícita; (4) SessionEnd no servidor padrão registra SessionEndHandler::policy_summary_only (server.rs:371-373, session_end.rs:80-85,112-115), que desabilita auto_inject_next_session, emite resumo de política e retorna imediatamente sem truncar notes nem enfileirar; (5) SessionEndHandler::new (auto_inject_next_session=true, usado em testes/configuração explícita) trunca notes em 8 KiB UTF-8, enfileira idempotentemente por sessão (payload &lt;= 64 KiB) e oferece manutenção de fila; (6) montagem de contexto (resolve_context_workspace_scope -&gt; memory_build_context depth 1..=3); (7) ProjectContextEngine (scan_project &lt;= 1 MiB, scan_parents=false padrão); (8) session_land/build_session_handoff (remove &lt;private&gt;, Checkpoint opcional), handlers harness_* e CLI wake_up. Evidência por elemento em ../rastreabilidade.md.</bpmn:documentation>
+    <bpmn:startEvent id="P15_start" name="MCP initialize (hook SessionStart)">
+      <bpmn:outgoing>P15_f0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:exclusiveGateway id="P15_hook_gate" name="Escrita implícita e workspace permitidos?" gatewayDirection="Diverging" default="P15_f1">
+      <bpmn:incoming>P15_f0</bpmn:incoming>
+      <bpmn:outgoing>P15_f1</bpmn:outgoing>
+      <bpmn:outgoing>P15_f3</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P15_hook_gate_act" name="Suprimir SessionStart em read_only ou escopo negado">
+      <bpmn:incoming>P15_f1</bpmn:incoming>
+      <bpmn:outgoing>P15_f2</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P15_hook_gate_stop" name="Hook suprimido sem drenar fila">
+      <bpmn:incoming>P15_f2</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P15_drain" name="SessionStart drena até 50 FIFO (DELETE RETURNING) e conta backlog">
+      <bpmn:incoming>P15_f3</bpmn:incoming>
+      <bpmn:outgoing>P15_f4</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P15_end" name="Injeções pendentes entregues (at-most-once)">
+      <bpmn:incoming>P15_f4</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P15_post_start" name="MCP tools/call OK (hook PostToolUse)">
+      <bpmn:outgoing>P15_f5</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:exclusiveGateway id="P15_post_gate" name="Escrita implícita e workspace permitidos?" gatewayDirection="Diverging" default="P15_f6">
+      <bpmn:incoming>P15_f5</bpmn:incoming>
+      <bpmn:outgoing>P15_f6</bpmn:outgoing>
+      <bpmn:outgoing>P15_f8</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P15_post_gate_act" name="Suprimir PostToolUse em read_only ou erro de tool">
+      <bpmn:incoming>P15_f6</bpmn:incoming>
+      <bpmn:outgoing>P15_f7</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P15_post_gate_stop" name="Hook suprimido sem reforço">
+      <bpmn:incoming>P15_f7</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P15_post_tool" name="PostToolUse reforça IDs do workspace (teto 50)">
+      <bpmn:incoming>P15_f8</bpmn:incoming>
+      <bpmn:outgoing>P15_f9</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P15_post_end" name="Reforço de política concluído">
+      <bpmn:incoming>P15_f9</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P15_stop_start" name="Evento Stop (StopHandler)">
+      <bpmn:outgoing>P15_f10</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P15_stop_hook" name="StopHandler registra log redigido e retorna Continue (sem guarda de escrita)">
+      <bpmn:incoming>P15_f10</bpmn:incoming>
+      <bpmn:outgoing>P15_f11</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P15_stop_end" name="Continue retornado">
+      <bpmn:incoming>P15_f11</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P15_end_pol_start" name="SessionEnd padrão do servidor (policy_summary_only)">
+      <bpmn:outgoing>P15_f12</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P15_pol_summary" name="Emitir resumo de política e retornar (auto_inject_next_session=false)">
+      <bpmn:incoming>P15_f12</bpmn:incoming>
+      <bpmn:outgoing>P15_f13</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P15_end_pol_end" name="Resumo emitido sem enfileirar injeção">
+      <bpmn:incoming>P15_f13</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P15_end_hook_start" name="SessionEndHandler::new (auto_inject=true) ou manutenção da fila">
+      <bpmn:outgoing>P15_f14</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P15_enqueue" name="SessionEnd::new trunca notes (8 KiB) e enfileira 1x por sessão">
+      <bpmn:incoming>P15_f14</bpmn:incoming>
+      <bpmn:outgoing>P15_f16</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P15_enqueue_err" attachedToRef="P15_enqueue" cancelActivity="true">
+      <bpmn:outgoing>P15_f15</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P15_enqueue_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P15_enqueue_stop" name="Rejeitado sem enfileirar">
+      <bpmn:incoming>P15_f15</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P15_queue_maint" name="Contar fila (null se falhar) ou limpar vencidos">
+      <bpmn:incoming>P15_f16</bpmn:incoming>
+      <bpmn:outgoing>P15_f17</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P15_end_hook_end" name="Injeção enfileirada ou fila mantida">
+      <bpmn:incoming>P15_f17</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P15_ctx_start" name="Montagem de contexto / prompt">
+      <bpmn:outgoing>P15_f18</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:exclusiveGateway id="P15_scope" name="Escopo de workspace autorizado?" gatewayDirection="Diverging" default="P15_f19">
+      <bpmn:incoming>P15_f18</bpmn:incoming>
+      <bpmn:outgoing>P15_f19</bpmn:outgoing>
+      <bpmn:outgoing>P15_f21</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P15_scope_act" name="Recusar conflito de filtros ou workspace negado">
+      <bpmn:incoming>P15_f19</bpmn:incoming>
+      <bpmn:outgoing>P15_f20</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P15_scope_stop" name="Parâmetro ou permissão negada">
+      <bpmn:incoming>P15_f20</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P15_assemble" name="Buscar e expandir depth 1..=3 confinado no orçamento">
+      <bpmn:incoming>P15_f21</bpmn:incoming>
+      <bpmn:outgoing>P15_f23</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P15_assemble_err" attachedToRef="P15_assemble" cancelActivity="true">
+      <bpmn:outgoing>P15_f22</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P15_assemble_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P15_assemble_stop" name="Erro na montagem de contexto">
+      <bpmn:incoming>P15_f22</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P15_ctx_end" name="Contexto ou prompt montado">
+      <bpmn:incoming>P15_f23</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P15_proj_start" name="Varredura de instruções do projeto (scan_project)">
+      <bpmn:outgoing>P15_f24</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P15_project" name="Escanear instruções (&lt;= 1 MiB, scan_parents=false) com path redigido">
+      <bpmn:incoming>P15_f24</bpmn:incoming>
+      <bpmn:outgoing>P15_f25</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P15_proj_end" name="Arquivos de instrução listados">
+      <bpmn:incoming>P15_f25</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P15_hand_start" name="Handoff de sessão, harness_* ou CLI wake_up">
+      <bpmn:outgoing>P15_f26</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P15_handoff" name="Montar handoff, remover &lt;private&gt; e anexar eventos">
+      <bpmn:incoming>P15_f26</bpmn:incoming>
+      <bpmn:outgoing>P15_f27</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P15_persist" name="Gravar Checkpoint se persist=true (ou avisar); harness_* e wake_up">
+      <bpmn:incoming>P15_f27</bpmn:incoming>
+      <bpmn:outgoing>P15_f28</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P15_hand_end" name="Handoff, registro harness_* ou wake_up entregue">
+      <bpmn:incoming>P15_f28</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="P15_f0" sourceRef="P15_start" targetRef="P15_hook_gate" />
+    <bpmn:sequenceFlow id="P15_f1" sourceRef="P15_hook_gate" targetRef="P15_hook_gate_act" name="Não" />
+    <bpmn:sequenceFlow id="P15_f2" sourceRef="P15_hook_gate_act" targetRef="P15_hook_gate_stop" />
+    <bpmn:sequenceFlow id="P15_f3" sourceRef="P15_hook_gate" targetRef="P15_drain" name="Sim" />
+    <bpmn:sequenceFlow id="P15_f4" sourceRef="P15_drain" targetRef="P15_end" />
+    <bpmn:sequenceFlow id="P15_f5" sourceRef="P15_post_start" targetRef="P15_post_gate" />
+    <bpmn:sequenceFlow id="P15_f6" sourceRef="P15_post_gate" targetRef="P15_post_gate_act" name="Não" />
+    <bpmn:sequenceFlow id="P15_f7" sourceRef="P15_post_gate_act" targetRef="P15_post_gate_stop" />
+    <bpmn:sequenceFlow id="P15_f8" sourceRef="P15_post_gate" targetRef="P15_post_tool" name="Sim" />
+    <bpmn:sequenceFlow id="P15_f9" sourceRef="P15_post_tool" targetRef="P15_post_end" />
+    <bpmn:sequenceFlow id="P15_f10" sourceRef="P15_stop_start" targetRef="P15_stop_hook" />
+    <bpmn:sequenceFlow id="P15_f11" sourceRef="P15_stop_hook" targetRef="P15_stop_end" />
+    <bpmn:sequenceFlow id="P15_f12" sourceRef="P15_end_pol_start" targetRef="P15_pol_summary" />
+    <bpmn:sequenceFlow id="P15_f13" sourceRef="P15_pol_summary" targetRef="P15_end_pol_end" />
+    <bpmn:sequenceFlow id="P15_f14" sourceRef="P15_end_hook_start" targetRef="P15_enqueue" />
+    <bpmn:sequenceFlow id="P15_f15" sourceRef="P15_enqueue_err" targetRef="P15_enqueue_stop" name="Payload &gt; 64 KiB" />
+    <bpmn:sequenceFlow id="P15_f16" sourceRef="P15_enqueue" targetRef="P15_queue_maint" />
+    <bpmn:sequenceFlow id="P15_f17" sourceRef="P15_queue_maint" targetRef="P15_end_hook_end" />
+    <bpmn:sequenceFlow id="P15_f18" sourceRef="P15_ctx_start" targetRef="P15_scope" />
+    <bpmn:sequenceFlow id="P15_f19" sourceRef="P15_scope" targetRef="P15_scope_act" name="Não" />
+    <bpmn:sequenceFlow id="P15_f20" sourceRef="P15_scope_act" targetRef="P15_scope_stop" />
+    <bpmn:sequenceFlow id="P15_f21" sourceRef="P15_scope" targetRef="P15_assemble" name="Sim" />
+    <bpmn:sequenceFlow id="P15_f22" sourceRef="P15_assemble_err" targetRef="P15_assemble_stop" name="Query ou busca inválida" />
+    <bpmn:sequenceFlow id="P15_f23" sourceRef="P15_assemble" targetRef="P15_ctx_end" />
+    <bpmn:sequenceFlow id="P15_f24" sourceRef="P15_proj_start" targetRef="P15_project" />
+    <bpmn:sequenceFlow id="P15_f25" sourceRef="P15_project" targetRef="P15_proj_end" />
+    <bpmn:sequenceFlow id="P15_f26" sourceRef="P15_hand_start" targetRef="P15_handoff" />
+    <bpmn:sequenceFlow id="P15_f27" sourceRef="P15_handoff" targetRef="P15_persist" />
+    <bpmn:sequenceFlow id="P15_f28" sourceRef="P15_persist" targetRef="P15_hand_end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_P15" name="P15 | ATUAL • Hooks, fila FIFO e handoff de sessão">
+    <bpmndi:BPMNPlane id="Plane_P15" bpmnElement="P15">
+      <bpmndi:BPMNShape id="DI_P15_start" bpmnElement="P15_start">
+        <dc:Bounds x="238" y="29" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="23" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_hook_gate" bpmnElement="P15_hook_gate" isMarkerVisible="true">
+        <dc:Bounds x="231" y="140" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="141" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_hook_gate_act" bpmnElement="P15_hook_gate_act">
+        <dc:Bounds x="450" y="130" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_hook_gate_stop" bpmnElement="P15_hook_gate_stop">
+        <dc:Bounds x="768" y="147" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="141" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_drain" bpmnElement="P15_drain">
+        <dc:Bounds x="122" y="248" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_end" bpmnElement="P15_end">
+        <dc:Bounds x="238" y="383" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="377" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_post_start" bpmnElement="P15_post_start">
+        <dc:Bounds x="238" y="497" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="491" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_post_gate" bpmnElement="P15_post_gate" isMarkerVisible="true">
+        <dc:Bounds x="231" y="608" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="609" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_post_gate_act" bpmnElement="P15_post_gate_act">
+        <dc:Bounds x="450" y="598" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_post_gate_stop" bpmnElement="P15_post_gate_stop">
+        <dc:Bounds x="768" y="615" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="609" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_post_tool" bpmnElement="P15_post_tool">
+        <dc:Bounds x="122" y="716" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_post_end" bpmnElement="P15_post_end">
+        <dc:Bounds x="238" y="851" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="845" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_stop_start" bpmnElement="P15_stop_start">
+        <dc:Bounds x="238" y="965" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="959" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_stop_hook" bpmnElement="P15_stop_hook">
+        <dc:Bounds x="122" y="1066" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_stop_end" bpmnElement="P15_stop_end">
+        <dc:Bounds x="238" y="1201" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1195" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_end_pol_start" bpmnElement="P15_end_pol_start">
+        <dc:Bounds x="238" y="1315" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1309" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_pol_summary" bpmnElement="P15_pol_summary">
+        <dc:Bounds x="122" y="1416" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_end_pol_end" bpmnElement="P15_end_pol_end">
+        <dc:Bounds x="238" y="1551" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1545" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_end_hook_start" bpmnElement="P15_end_hook_start">
+        <dc:Bounds x="238" y="1665" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1659" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_enqueue" bpmnElement="P15_enqueue">
+        <dc:Bounds x="122" y="1766" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_enqueue_err" bpmnElement="P15_enqueue_err">
+        <dc:Bounds x="371" y="1784" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_enqueue_stop" bpmnElement="P15_enqueue_stop">
+        <dc:Bounds x="768" y="1783" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1777" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_queue_maint" bpmnElement="P15_queue_maint">
+        <dc:Bounds x="122" y="1884" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_end_hook_end" bpmnElement="P15_end_hook_end">
+        <dc:Bounds x="238" y="2019" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2013" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_ctx_start" bpmnElement="P15_ctx_start">
+        <dc:Bounds x="238" y="2133" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2127" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_scope" bpmnElement="P15_scope" isMarkerVisible="true">
+        <dc:Bounds x="231" y="2244" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="2245" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_scope_act" bpmnElement="P15_scope_act">
+        <dc:Bounds x="450" y="2234" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_scope_stop" bpmnElement="P15_scope_stop">
+        <dc:Bounds x="768" y="2251" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="2245" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_assemble" bpmnElement="P15_assemble">
+        <dc:Bounds x="122" y="2352" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_assemble_err" bpmnElement="P15_assemble_err">
+        <dc:Bounds x="371" y="2370" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_assemble_stop" bpmnElement="P15_assemble_stop">
+        <dc:Bounds x="768" y="2369" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="2363" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_ctx_end" bpmnElement="P15_ctx_end">
+        <dc:Bounds x="238" y="2487" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2481" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_proj_start" bpmnElement="P15_proj_start">
+        <dc:Bounds x="238" y="2601" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2595" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_project" bpmnElement="P15_project">
+        <dc:Bounds x="122" y="2702" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_proj_end" bpmnElement="P15_proj_end">
+        <dc:Bounds x="238" y="2837" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2831" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_hand_start" bpmnElement="P15_hand_start">
+        <dc:Bounds x="238" y="2951" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2945" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_handoff" bpmnElement="P15_handoff">
+        <dc:Bounds x="122" y="3052" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_persist" bpmnElement="P15_persist">
+        <dc:Bounds x="122" y="3170" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P15_hand_end" bpmnElement="P15_hand_end">
+        <dc:Bounds x="238" y="3305" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="3299" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_P15_f0" bpmnElement="P15_f0">
+        <di:waypoint x="254" y="61" />
+        <di:waypoint x="254" y="140" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f1" bpmnElement="P15_f1">
+        <di:waypoint x="277" y="163" />
+        <di:waypoint x="450" y="163" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="133" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f2" bpmnElement="P15_f2">
+        <di:waypoint x="714" y="163" />
+        <di:waypoint x="768" y="163" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f3" bpmnElement="P15_f3">
+        <di:waypoint x="254" y="186" />
+        <di:waypoint x="254" y="248" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="205" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f4" bpmnElement="P15_f4">
+        <di:waypoint x="254" y="314" />
+        <di:waypoint x="254" y="383" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f5" bpmnElement="P15_f5">
+        <di:waypoint x="254" y="529" />
+        <di:waypoint x="254" y="608" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f6" bpmnElement="P15_f6">
+        <di:waypoint x="277" y="631" />
+        <di:waypoint x="450" y="631" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="601" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f7" bpmnElement="P15_f7">
+        <di:waypoint x="714" y="631" />
+        <di:waypoint x="768" y="631" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f8" bpmnElement="P15_f8">
+        <di:waypoint x="254" y="654" />
+        <di:waypoint x="254" y="716" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="673" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f9" bpmnElement="P15_f9">
+        <di:waypoint x="254" y="782" />
+        <di:waypoint x="254" y="851" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f10" bpmnElement="P15_f10">
+        <di:waypoint x="254" y="997" />
+        <di:waypoint x="254" y="1066" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f11" bpmnElement="P15_f11">
+        <di:waypoint x="254" y="1132" />
+        <di:waypoint x="254" y="1201" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f12" bpmnElement="P15_f12">
+        <di:waypoint x="254" y="1347" />
+        <di:waypoint x="254" y="1416" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f13" bpmnElement="P15_f13">
+        <di:waypoint x="254" y="1482" />
+        <di:waypoint x="254" y="1551" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f14" bpmnElement="P15_f14">
+        <di:waypoint x="254" y="1697" />
+        <di:waypoint x="254" y="1766" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f15" bpmnElement="P15_f15">
+        <di:waypoint x="401" y="1799" />
+        <di:waypoint x="768" y="1799" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="1769" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f16" bpmnElement="P15_f16">
+        <di:waypoint x="254" y="1832" />
+        <di:waypoint x="254" y="1884" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f17" bpmnElement="P15_f17">
+        <di:waypoint x="254" y="1950" />
+        <di:waypoint x="254" y="2019" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f18" bpmnElement="P15_f18">
+        <di:waypoint x="254" y="2165" />
+        <di:waypoint x="254" y="2244" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f19" bpmnElement="P15_f19">
+        <di:waypoint x="277" y="2267" />
+        <di:waypoint x="450" y="2267" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="2237" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f20" bpmnElement="P15_f20">
+        <di:waypoint x="714" y="2267" />
+        <di:waypoint x="768" y="2267" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f21" bpmnElement="P15_f21">
+        <di:waypoint x="254" y="2290" />
+        <di:waypoint x="254" y="2352" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="2309" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f22" bpmnElement="P15_f22">
+        <di:waypoint x="401" y="2385" />
+        <di:waypoint x="768" y="2385" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="2355" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f23" bpmnElement="P15_f23">
+        <di:waypoint x="254" y="2418" />
+        <di:waypoint x="254" y="2487" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f24" bpmnElement="P15_f24">
+        <di:waypoint x="254" y="2633" />
+        <di:waypoint x="254" y="2702" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f25" bpmnElement="P15_f25">
+        <di:waypoint x="254" y="2768" />
+        <di:waypoint x="254" y="2837" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f26" bpmnElement="P15_f26">
+        <di:waypoint x="254" y="2983" />
+        <di:waypoint x="254" y="3052" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f27" bpmnElement="P15_f27">
+        <di:waypoint x="254" y="3118" />
+        <di:waypoint x="254" y="3170" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P15_f28" bpmnElement="P15_f28">
+        <di:waypoint x="254" y="3236" />
+        <di:waypoint x="254" y="3305" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

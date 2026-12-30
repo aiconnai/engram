@@ -1,0 +1,365 @@
+<?xml version='1.0' encoding='utf-8'?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Defs_P14" targetNamespace="https://aiconnai.com/engram/bpmn/P14" exporter="Engram | BPMN 2.0.2">
+  <bpmn:process id="P14" name="P14 | ATUAL • Ingestão documental, worker PDF e pipeline multimodal" isExecutable="false">
+    <bpmn:documentation>AS-IS • Cinco fluxos independentes modelam cada política real de ingestão e mídia sem agrupar guardas inexistentes: (1) ingestão documental (MD/PDF) recusa artefatos SQLite ativos, valida formato e chunk_size/overlap (PDF impõe teto rígido de 10 MiB; Markdown aceita max_file_size configurável pelo chamador em document_ingest.rs:17,40), extrai Markdown via pulldown-cmark ou despacha PDF ao subprocesso engram-pdf-worker com env_clear(), LLVM_PROFILE_FILE=/dev/null, semáforo MAX_CONCURRENT_PDF_WORKERS = 4 e timeout de 5 s, fatia por caracteres UTF-8 (Decisão #152) e deduplica por chunk_hash; sessões usam dual-limiter (10 mensagens ou 8000 caracteres); (2) o worker engram-pdf-worker aplica cap::Cap (512 MiB) e rlimit (falhando fechado no macOS e em não-Unix), impõe 64 MiB/stream no lopdf, valida /MediaBox e limita saída a 200 páginas e 2 MiB; (3) rotas com validate_media_path + read_media_file_bounded (&lt;= 50 MiB): memory_describe_image, memory_search_by_image (única elevada a maintenance quando ENGRAM_MEDIA_BASE_DIR não está definida) e memory_ingest_media (lê até 50 MiB antes de distinguir imagem, áudio ou vídeo, calcula SHA-256/dHash e faz upsert em media_assets); (4) rotas com validate_media_path sem teto de 50 MiB: memory_transcribe_audio (WhisperTranscriber usa std::fs::read) e memory_process_video (ffprobe/ffmpeg via run_bounded com kill de grupo e FramesDir 0700); (5) rotas fora de validate_media_path: memory_upload_image (recusa apenas artefato SQLite ativo e usa ImageStorage::upload_from_file/std::fs::read) e memory_capture_screenshot (recebe app_name e aciona screencapture direto no macOS). Evidência por elemento em ../rastreabilidade.md.</bpmn:documentation>
+    <bpmn:startEvent id="P14_start" name="Ingestão documental ou de sessão">
+      <bpmn:outgoing>P14_f0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:exclusiveGateway id="P14_doc_guard" name="Não-SQLite, formato e limites (PDF 10 MiB / MD max_file_size) OK?" gatewayDirection="Diverging" default="P14_f1">
+      <bpmn:incoming>P14_f0</bpmn:incoming>
+      <bpmn:outgoing>P14_f1</bpmn:outgoing>
+      <bpmn:outgoing>P14_f2</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="P14_doc_guard_stop" name="Ingestão recusada">
+      <bpmn:incoming>P14_f1</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P14_chunk" name="Extrair MD/PDF (semáforo 4) e fatiar em chars">
+      <bpmn:incoming>P14_f2</bpmn:incoming>
+      <bpmn:outgoing>P14_f3</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P14_end" name="Chunks ou sessão persistidos">
+      <bpmn:incoming>P14_f3</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P14_worker_start" name="Subprocesso engram-pdf-worker">
+      <bpmn:outgoing>P14_f4</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:exclusiveGateway id="P14_rlimit" name="rlimit (512 MiB/CPU/FSIZE) OK?" gatewayDirection="Diverging" default="P14_f5">
+      <bpmn:incoming>P14_f4</bpmn:incoming>
+      <bpmn:outgoing>P14_f5</bpmn:outgoing>
+      <bpmn:outgoing>P14_f6</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="P14_rlimit_stop" name="Worker abortado (fail-closed)">
+      <bpmn:incoming>P14_f5</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P14_pdf_parse" name="Validar /MediaBox e extrair (64 MiB/stream)">
+      <bpmn:incoming>P14_f6</bpmn:incoming>
+      <bpmn:outgoing>P14_f8</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P14_pdf_parse_err" attachedToRef="P14_pdf_parse" cancelActivity="true">
+      <bpmn:outgoing>P14_f7</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P14_pdf_parse_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P14_pdf_parse_stop" name="Erro tipado ao supervisor">
+      <bpmn:incoming>P14_f7</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P14_worker_end" name="Seções JSON escritas em stdout">
+      <bpmn:incoming>P14_f8</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P14_media_start" name="Leitura limitada &lt;= 50 MiB (describe/search_by_image/ingest_media)">
+      <bpmn:outgoing>P14_f9</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:exclusiveGateway id="P14_media_guard" name="Não-SQLite, BASE_DIR (se set) e &lt;= 50 MiB?" gatewayDirection="Diverging" default="P14_f10">
+      <bpmn:incoming>P14_f9</bpmn:incoming>
+      <bpmn:outgoing>P14_f10</bpmn:outgoing>
+      <bpmn:outgoing>P14_f11</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="P14_media_guard_stop" name="Mídia recusada">
+      <bpmn:incoming>P14_f10</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P14_media_proc" name="Ler &lt;= 50 MiB (imagem/áudio/vídeo no ingest); visão/CLIP conforme rota">
+      <bpmn:incoming>P14_f11</bpmn:incoming>
+      <bpmn:outgoing>P14_f12</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P14_media_store" name="Calcular SHA-256/dHash e gravar media_assets (se ingest_media)">
+      <bpmn:incoming>P14_f12</bpmn:incoming>
+      <bpmn:outgoing>P14_f13</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P14_media_end" name="Descrição, busca ou ativo media_assets concluído">
+      <bpmn:incoming>P14_f13</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P14_av_start" name="Transcrição de áudio (Whisper) ou vídeo (ffmpeg)">
+      <bpmn:outgoing>P14_f14</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:exclusiveGateway id="P14_av_guard" name="Não-SQLite e BASE_DIR (se set; sem teto 50 MiB)?" gatewayDirection="Diverging" default="P14_f15">
+      <bpmn:incoming>P14_f14</bpmn:incoming>
+      <bpmn:outgoing>P14_f15</bpmn:outgoing>
+      <bpmn:outgoing>P14_f16</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="P14_av_guard_stop" name="Áudio ou vídeo recusado">
+      <bpmn:incoming>P14_f15</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P14_av_proc" name="Whisper (std::fs::read) ou ffprobe/ffmpeg (run_bounded + FramesDir 0700)">
+      <bpmn:incoming>P14_f16</bpmn:incoming>
+      <bpmn:outgoing>P14_f17</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P14_av_end" name="Transcrição ou keyframes concluídos">
+      <bpmn:incoming>P14_f17</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P14_up_start" name="Upload de imagem (memory_upload_image) ou captura (screencapture)">
+      <bpmn:outgoing>P14_f18</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P14_up_proc" name="Upload: só recusa SQLite ativo + fs::read (sem BASE_DIR); captura: app_name direto">
+      <bpmn:incoming>P14_f18</bpmn:incoming>
+      <bpmn:outgoing>P14_f19</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P14_up_end" name="Upload ou captura concluída">
+      <bpmn:incoming>P14_f19</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="P14_f0" sourceRef="P14_start" targetRef="P14_doc_guard" />
+    <bpmn:sequenceFlow id="P14_f1" sourceRef="P14_doc_guard" targetRef="P14_doc_guard_stop" name="Não" />
+    <bpmn:sequenceFlow id="P14_f2" sourceRef="P14_doc_guard" targetRef="P14_chunk" name="Sim" />
+    <bpmn:sequenceFlow id="P14_f3" sourceRef="P14_chunk" targetRef="P14_end" />
+    <bpmn:sequenceFlow id="P14_f4" sourceRef="P14_worker_start" targetRef="P14_rlimit" />
+    <bpmn:sequenceFlow id="P14_f5" sourceRef="P14_rlimit" targetRef="P14_rlimit_stop" name="Não" />
+    <bpmn:sequenceFlow id="P14_f6" sourceRef="P14_rlimit" targetRef="P14_pdf_parse" name="Sim" />
+    <bpmn:sequenceFlow id="P14_f7" sourceRef="P14_pdf_parse_err" targetRef="P14_pdf_parse_stop" name="Malformado, bomba ou limite" />
+    <bpmn:sequenceFlow id="P14_f8" sourceRef="P14_pdf_parse" targetRef="P14_worker_end" />
+    <bpmn:sequenceFlow id="P14_f9" sourceRef="P14_media_start" targetRef="P14_media_guard" />
+    <bpmn:sequenceFlow id="P14_f10" sourceRef="P14_media_guard" targetRef="P14_media_guard_stop" name="Não" />
+    <bpmn:sequenceFlow id="P14_f11" sourceRef="P14_media_guard" targetRef="P14_media_proc" name="Sim" />
+    <bpmn:sequenceFlow id="P14_f12" sourceRef="P14_media_proc" targetRef="P14_media_store" />
+    <bpmn:sequenceFlow id="P14_f13" sourceRef="P14_media_store" targetRef="P14_media_end" />
+    <bpmn:sequenceFlow id="P14_f14" sourceRef="P14_av_start" targetRef="P14_av_guard" />
+    <bpmn:sequenceFlow id="P14_f15" sourceRef="P14_av_guard" targetRef="P14_av_guard_stop" name="Não" />
+    <bpmn:sequenceFlow id="P14_f16" sourceRef="P14_av_guard" targetRef="P14_av_proc" name="Sim" />
+    <bpmn:sequenceFlow id="P14_f17" sourceRef="P14_av_proc" targetRef="P14_av_end" />
+    <bpmn:sequenceFlow id="P14_f18" sourceRef="P14_up_start" targetRef="P14_up_proc" />
+    <bpmn:sequenceFlow id="P14_f19" sourceRef="P14_up_proc" targetRef="P14_up_end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_P14" name="P14 | ATUAL • Ingestão documental, worker PDF e pipeline multimodal">
+    <bpmndi:BPMNPlane id="Plane_P14" bpmnElement="P14">
+      <bpmndi:BPMNShape id="DI_P14_start" bpmnElement="P14_start">
+        <dc:Bounds x="238" y="29" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="23" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P14_doc_guard" bpmnElement="P14_doc_guard" isMarkerVisible="true">
+        <dc:Bounds x="231" y="140" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="141" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P14_doc_guard_stop" bpmnElement="P14_doc_guard_stop">
+        <dc:Bounds x="768" y="147" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="141" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P14_chunk" bpmnElement="P14_chunk">
+        <dc:Bounds x="122" y="248" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P14_end" bpmnElement="P14_end">
+        <dc:Bounds x="238" y="383" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="377" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P14_worker_start" bpmnElement="P14_worker_start">
+        <dc:Bounds x="238" y="497" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="491" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P14_rlimit" bpmnElement="P14_rlimit" isMarkerVisible="true">
+        <dc:Bounds x="231" y="608" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="609" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P14_rlimit_stop" bpmnElement="P14_rlimit_stop">
+        <dc:Bounds x="768" y="615" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="609" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P14_pdf_parse" bpmnElement="P14_pdf_parse">
+        <dc:Bounds x="122" y="716" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P14_pdf_parse_err" bpmnElement="P14_pdf_parse_err">
+        <dc:Bounds x="371" y="734" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P14_pdf_parse_stop" bpmnElement="P14_pdf_parse_stop">
+        <dc:Bounds x="768" y="733" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="727" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P14_worker_end" bpmnElement="P14_worker_end">
+        <dc:Bounds x="238" y="851" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="845" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P14_media_start" bpmnElement="P14_media_start">
+        <dc:Bounds x="238" y="965" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="959" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P14_media_guard" bpmnElement="P14_media_guard" isMarkerVisible="true">
+        <dc:Bounds x="231" y="1076" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="1077" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P14_media_guard_stop" bpmnElement="P14_media_guard_stop">
+        <dc:Bounds x="768" y="1083" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1077" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P14_media_proc" bpmnElement="P14_media_proc">
+        <dc:Bounds x="122" y="1184" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P14_media_store" bpmnElement="P14_media_store">
+        <dc:Bounds x="122" y="1302" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P14_media_end" bpmnElement="P14_media_end">
+        <dc:Bounds x="238" y="1437" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1431" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P14_av_start" bpmnElement="P14_av_start">
+        <dc:Bounds x="238" y="1551" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1545" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P14_av_guard" bpmnElement="P14_av_guard" isMarkerVisible="true">
+        <dc:Bounds x="231" y="1662" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="1663" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P14_av_guard_stop" bpmnElement="P14_av_guard_stop">
+        <dc:Bounds x="768" y="1669" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1663" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P14_av_proc" bpmnElement="P14_av_proc">
+        <dc:Bounds x="122" y="1770" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P14_av_end" bpmnElement="P14_av_end">
+        <dc:Bounds x="238" y="1905" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1899" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P14_up_start" bpmnElement="P14_up_start">
+        <dc:Bounds x="238" y="2019" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2013" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P14_up_proc" bpmnElement="P14_up_proc">
+        <dc:Bounds x="122" y="2120" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P14_up_end" bpmnElement="P14_up_end">
+        <dc:Bounds x="238" y="2255" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2249" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_P14_f0" bpmnElement="P14_f0">
+        <di:waypoint x="254" y="61" />
+        <di:waypoint x="254" y="140" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P14_f1" bpmnElement="P14_f1">
+        <di:waypoint x="277" y="163" />
+        <di:waypoint x="768" y="163" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="450" y="133" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P14_f2" bpmnElement="P14_f2">
+        <di:waypoint x="254" y="186" />
+        <di:waypoint x="254" y="248" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="205" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P14_f3" bpmnElement="P14_f3">
+        <di:waypoint x="254" y="314" />
+        <di:waypoint x="254" y="383" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P14_f4" bpmnElement="P14_f4">
+        <di:waypoint x="254" y="529" />
+        <di:waypoint x="254" y="608" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P14_f5" bpmnElement="P14_f5">
+        <di:waypoint x="277" y="631" />
+        <di:waypoint x="768" y="631" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="450" y="601" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P14_f6" bpmnElement="P14_f6">
+        <di:waypoint x="254" y="654" />
+        <di:waypoint x="254" y="716" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="673" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P14_f7" bpmnElement="P14_f7">
+        <di:waypoint x="401" y="749" />
+        <di:waypoint x="768" y="749" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="719" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P14_f8" bpmnElement="P14_f8">
+        <di:waypoint x="254" y="782" />
+        <di:waypoint x="254" y="851" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P14_f9" bpmnElement="P14_f9">
+        <di:waypoint x="254" y="997" />
+        <di:waypoint x="254" y="1076" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P14_f10" bpmnElement="P14_f10">
+        <di:waypoint x="277" y="1099" />
+        <di:waypoint x="768" y="1099" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="450" y="1069" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P14_f11" bpmnElement="P14_f11">
+        <di:waypoint x="254" y="1122" />
+        <di:waypoint x="254" y="1184" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="1141" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P14_f12" bpmnElement="P14_f12">
+        <di:waypoint x="254" y="1250" />
+        <di:waypoint x="254" y="1302" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P14_f13" bpmnElement="P14_f13">
+        <di:waypoint x="254" y="1368" />
+        <di:waypoint x="254" y="1437" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P14_f14" bpmnElement="P14_f14">
+        <di:waypoint x="254" y="1583" />
+        <di:waypoint x="254" y="1662" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P14_f15" bpmnElement="P14_f15">
+        <di:waypoint x="277" y="1685" />
+        <di:waypoint x="768" y="1685" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="450" y="1655" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P14_f16" bpmnElement="P14_f16">
+        <di:waypoint x="254" y="1708" />
+        <di:waypoint x="254" y="1770" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="1727" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P14_f17" bpmnElement="P14_f17">
+        <di:waypoint x="254" y="1836" />
+        <di:waypoint x="254" y="1905" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P14_f18" bpmnElement="P14_f18">
+        <di:waypoint x="254" y="2051" />
+        <di:waypoint x="254" y="2120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P14_f19" bpmnElement="P14_f19">
+        <di:waypoint x="254" y="2186" />
+        <di:waypoint x="254" y="2255" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

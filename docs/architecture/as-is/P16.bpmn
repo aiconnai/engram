@@ -1,0 +1,733 @@
+<?xml version='1.0' encoding='utf-8'?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Defs_P16" targetNamespace="https://aiconnai.com/engram/bpmn/P16" exporter="Engram | BPMN 2.0.2">
+  <bpmn:process id="P16" name="P16 | ATUAL • Dream Phase, consolidação, jardinagem e qualidade" isExecutable="false">
+    <bpmn:documentation>AS-IS • Nove fluxos independentes modelam a manutenção cognitiva sem encadear operações distintas nem atribuir dream_locks a rotas que não o adquirem: (1) run_once_all (scheduler do servidor ou segunda etapa live de dream_run_now sem workspace) adquire dream_locks (falhando fechado se ocupado/TTL inválido), executa OfflineConsolidator::consolidate_with_strategy com SavepointGuard (arquivando via archive_memory_if_active e gravando dream_runs); quando dream_run_now recebe dry_run=true sem workspace, usa run_once_all_dry_run (somente leitura, sem adquirir dream_locks); (2) dream_run_now, dream_consolidation_status (com contagem de coactivation_edges isolada por workspace), dream_insights, dream_create, dream_list e dream_candidates_list autorizam o workspace efetivo (sem aceitar filters.workspace como substituto no dispatcher) e dream_run_now aciona DreamPipeline::run_workspace ou DreamPipeline::run_all diretamente sem dream_locks, com estágio de otimização de grafo isolado por workspace via weaken_unused_in_workspace e limpeza de crossrefs órfãos ligada ao workspace; (3) memory_consolidate_batch é report-only (B-1: devolve applied=false, dry_run=true e grava propostas em consolidation_runs), enquanto auto_consolidate opera sob máquina de estados serializada (Stopped/Running/Draining/ShutDown) sob hierarquia estrita de locks (sem join() sob mutex de ciclo de vida, liberando Storage antes do sinal de término e reconciliando drenos concorrentes no disable e no BackgroundSupervisor::shutdown_and_drain); (4) context_quality detecta conflitos (sem inflar access_count) e duplicatas no mesmo workspace e pontua qualidade/trust; (5) MemoryGardener planeja fora do bloqueio, revalida snapshot no BEGIN IMMEDIATE (Conflict se houve escrita concorrente), publica delta/tombstones, limpa cache/HNSW e restringe garden_undo ao relatório/workspace; (6) dream_create / dream_eval_run geram dream_candidates pending com proveniência ou executam 6 fixtures locais; (7) memory_agent_writeback valida evidência e devolve envelope dry-run (padrão) ou cria candidato pending (confirm=true) sem escrita canônica; (8) dream_candidate_review avalia candidatos pending/accepted/edited para accepted, edited, rejected ou archived (REVIEW_DECISIONS) sem exigir confirm=true nem executar aplicação; (9) dream_candidate_apply exige primeiro confirm=true ou dry_run=true (antes de consultar SQLite), depois checa idempotência (retornando already_applied se estado já for applied), depois valida estado accepted/edited e IDs/cardinalidade de alvos no planejamento (create/ignore dispensam alvo); se dry_run=true devolve o plano sem consultar atividade do alvo nem escrever, e se confirm=true executa em transação onde expire valida alvo ativo via ensure_expirable_target, create/merge enfileiram embedding e supersede enfileira embedding apenas quando cria novo sucessor (podendo reutilizar superseded_by_memory_id existente sem enfileirar). Evidência por elemento em ../rastreabilidade.md.</bpmn:documentation>
+    <bpmn:startEvent id="P16_start" name="Scheduler run_once_all ou 2ª etapa live de dream_run_now (sem ws)">
+      <bpmn:outgoing>P16_f0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:exclusiveGateway id="P16_lock" name="Lock dream_locks adquirido?" gatewayDirection="Diverging" default="P16_f1">
+      <bpmn:incoming>P16_f0</bpmn:incoming>
+      <bpmn:outgoing>P16_f1</bpmn:outgoing>
+      <bpmn:outgoing>P16_f3</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P16_lock_act" name="Abortar passada sem processar workspaces">
+      <bpmn:incoming>P16_f1</bpmn:incoming>
+      <bpmn:outgoing>P16_f2</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P16_lock_stop" name="Lock ocupado ou TTL inválido">
+      <bpmn:incoming>P16_f2</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P16_offline" name="Consolidar offline (SAVEPOINT), arquivar e gravar dream_runs (live)">
+      <bpmn:incoming>P16_f3</bpmn:incoming>
+      <bpmn:outgoing>P16_f5</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P16_offline_err" attachedToRef="P16_offline" cancelActivity="true">
+      <bpmn:outgoing>P16_f4</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P16_offline_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P16_offline_stop" name="Grupo revertido sem parcial">
+      <bpmn:incoming>P16_f4</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P16_end" name="Passada run_once_all concluída">
+      <bpmn:incoming>P16_f5</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P16_pipe_start" name="dream_run_now (DreamPipeline: 1 workspace ou all)">
+      <bpmn:outgoing>P16_f6</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P16_pipe" name="Executar DreamPipeline sem dream_locks (coactivation por workspace)">
+      <bpmn:incoming>P16_f6</bpmn:incoming>
+      <bpmn:outgoing>P16_f7</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P16_pipe_end" name="Relatório DreamPipeline devolvido (sem ws segue a run_once_all ou dry_run)">
+      <bpmn:incoming>P16_f7</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P16_batch_start" name="memory_consolidate_batch ou auto_consolidate">
+      <bpmn:outgoing>P16_f8</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P16_batch" name="Rodar batch report-only (B-1: applied=false); scheduler cooperativo drenado">
+      <bpmn:incoming>P16_f8</bpmn:incoming>
+      <bpmn:outgoing>P16_f9</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P16_batch_end" name="Propostas gravadas em consolidation_runs (sem aplicar em memories)">
+      <bpmn:incoming>P16_f9</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P16_qual_start" name="Auditoria de qualidade de contexto e conflitos">
+      <bpmn:outgoing>P16_f10</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P16_quality" name="Detectar conflitos/duplicatas no workspace e pontuar qualidade/trust">
+      <bpmn:incoming>P16_f10</bpmn:incoming>
+      <bpmn:outgoing>P16_f11</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P16_qual_end" name="Relatório de qualidade ou resolução concluído">
+      <bpmn:incoming>P16_f11</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P16_garden_start" name="Jardinagem (memory_garden ou garden_undo)">
+      <bpmn:outgoing>P16_f12</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:exclusiveGateway id="P16_garden_snap" name="Snapshot do workspace inalterado?" gatewayDirection="Diverging" default="P16_f13">
+      <bpmn:incoming>P16_f12</bpmn:incoming>
+      <bpmn:outgoing>P16_f13</bpmn:outgoing>
+      <bpmn:outgoing>P16_f15</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P16_garden_snap_act" name="Recusar plano obsoleto com Conflict">
+      <bpmn:incoming>P16_f13</bpmn:incoming>
+      <bpmn:outgoing>P16_f14</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P16_garden_snap_stop" name="Conflito; reexecutar jardinagem">
+      <bpmn:incoming>P16_f14</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P16_garden" name="Aplicar jardinagem, delta, limpar cache/HNSW ou garden_undo">
+      <bpmn:incoming>P16_f15</bpmn:incoming>
+      <bpmn:outgoing>P16_f17</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P16_garden_err" attachedToRef="P16_garden" cancelActivity="true">
+      <bpmn:outgoing>P16_f16</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P16_garden_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P16_garden_stop" name="Jardinagem revertida">
+      <bpmn:incoming>P16_f16</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P16_garden_end" name="Jardinagem ou undo concluído">
+      <bpmn:incoming>P16_f17</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P16_snap_start" name="Geração de candidatos ou avaliação (dream_create / dream_eval_run)">
+      <bpmn:outgoing>P16_f18</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P16_candidates" name="Gerar dream_candidates pending com proveniência ou rodar 6 evals">
+      <bpmn:incoming>P16_f18</bpmn:incoming>
+      <bpmn:outgoing>P16_f20</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P16_candidates_err" attachedToRef="P16_candidates" cancelActivity="true">
+      <bpmn:outgoing>P16_f19</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P16_candidates_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P16_candidates_stop" name="Job marcado como failed">
+      <bpmn:incoming>P16_f19</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P16_snap_end" name="Candidatos pending ou métricas de eval devolvidos">
+      <bpmn:incoming>P16_f20</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P16_wb_start" name="Proposta de agente (memory_agent_writeback)">
+      <bpmn:outgoing>P16_f21</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P16_writeback" name="Validar evidência; dry-run padrão ou gravar candidato pending (confirm=true)">
+      <bpmn:incoming>P16_f21</bpmn:incoming>
+      <bpmn:outgoing>P16_f23</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P16_writeback_err" attachedToRef="P16_writeback" cancelActivity="true">
+      <bpmn:outgoing>P16_f22</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P16_writeback_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P16_writeback_stop" name="Writeback recusado">
+      <bpmn:incoming>P16_f22</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P16_wb_end" name="Envelope dry-run ou candidato pending (sem escrita canônica)">
+      <bpmn:incoming>P16_f23</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P16_rev_start" name="Revisão de candidato (dream_candidate_review)">
+      <bpmn:outgoing>P16_f24</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P16_review" name="Avaliar candidato pending/accepted/edited -&gt; accepted/edited/rejected/archived (sem confirm)">
+      <bpmn:incoming>P16_f24</bpmn:incoming>
+      <bpmn:outgoing>P16_f26</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P16_review_err" attachedToRef="P16_review" cancelActivity="true">
+      <bpmn:outgoing>P16_f25</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P16_review_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P16_review_stop" name="Revisão recusada">
+      <bpmn:incoming>P16_f25</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P16_rev_end" name="Decisão de revisão registrada">
+      <bpmn:incoming>P16_f26</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P16_apply_start" name="Aplicação de candidato (dream_candidate_apply)">
+      <bpmn:outgoing>P16_f27</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:exclusiveGateway id="P16_confirm_gate" name="confirm=true ou dry_run=true?" gatewayDirection="Diverging" default="P16_f28">
+      <bpmn:incoming>P16_f27</bpmn:incoming>
+      <bpmn:outgoing>P16_f28</bpmn:outgoing>
+      <bpmn:outgoing>P16_f30</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P16_confirm_gate_act" name="Exigir confirm=true ou dry_run=true antes de abrir transação">
+      <bpmn:incoming>P16_f28</bpmn:incoming>
+      <bpmn:outgoing>P16_f29</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P16_confirm_gate_stop" name="Recusado antes de consultar candidato">
+      <bpmn:incoming>P16_f29</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:exclusiveGateway id="P16_idem" name="Estado já está applied?" gatewayDirection="Diverging">
+      <bpmn:incoming>P16_f30</bpmn:incoming>
+      <bpmn:outgoing>P16_f31</bpmn:outgoing>
+      <bpmn:outgoing>P16_f32</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="P16_idem_stop" name="Retornar already_applied (idempotente)">
+      <bpmn:incoming>P16_f31</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:exclusiveGateway id="P16_apply_gate" name="Estado accepted/edited e IDs/cardinalidade válidos para a ação (create/ignore dispensam)?" gatewayDirection="Diverging" default="P16_f33">
+      <bpmn:incoming>P16_f32</bpmn:incoming>
+      <bpmn:outgoing>P16_f33</bpmn:outgoing>
+      <bpmn:outgoing>P16_f35</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P16_apply_gate_act" name="Negar por estado não revisado ou alvos inválidos no plano">
+      <bpmn:incoming>P16_f33</bpmn:incoming>
+      <bpmn:outgoing>P16_f34</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P16_apply_gate_stop" name="Aplicação recusada sem escrita">
+      <bpmn:incoming>P16_f34</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:exclusiveGateway id="P16_dryrun_gate" name="dry_run=true?" gatewayDirection="Diverging">
+      <bpmn:incoming>P16_f35</bpmn:incoming>
+      <bpmn:outgoing>P16_f36</bpmn:outgoing>
+      <bpmn:outgoing>P16_f37</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="P16_dryrun_stop" name="Plano dry_run devolvido (sem checar atividade/sem escrita)">
+      <bpmn:incoming>P16_f36</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P16_apply" name="Executar ação em transação (expire checa alvo ativo; create/merge ou supersede com novo sucessor enfileiram embedding)">
+      <bpmn:incoming>P16_f37</bpmn:incoming>
+      <bpmn:outgoing>P16_f39</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P16_apply_err" attachedToRef="P16_apply" cancelActivity="true">
+      <bpmn:outgoing>P16_f38</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P16_apply_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P16_apply_stop" name="Aplicação revertida sem escrita">
+      <bpmn:incoming>P16_f38</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P16_apply_end" name="Candidato aplicado em transação">
+      <bpmn:incoming>P16_f39</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="P16_f0" sourceRef="P16_start" targetRef="P16_lock" />
+    <bpmn:sequenceFlow id="P16_f1" sourceRef="P16_lock" targetRef="P16_lock_act" name="Não" />
+    <bpmn:sequenceFlow id="P16_f2" sourceRef="P16_lock_act" targetRef="P16_lock_stop" />
+    <bpmn:sequenceFlow id="P16_f3" sourceRef="P16_lock" targetRef="P16_offline" name="Sim" />
+    <bpmn:sequenceFlow id="P16_f4" sourceRef="P16_offline_err" targetRef="P16_offline_stop" name="Entrada ou savepoint" />
+    <bpmn:sequenceFlow id="P16_f5" sourceRef="P16_offline" targetRef="P16_end" />
+    <bpmn:sequenceFlow id="P16_f6" sourceRef="P16_pipe_start" targetRef="P16_pipe" />
+    <bpmn:sequenceFlow id="P16_f7" sourceRef="P16_pipe" targetRef="P16_pipe_end" />
+    <bpmn:sequenceFlow id="P16_f8" sourceRef="P16_batch_start" targetRef="P16_batch" />
+    <bpmn:sequenceFlow id="P16_f9" sourceRef="P16_batch" targetRef="P16_batch_end" />
+    <bpmn:sequenceFlow id="P16_f10" sourceRef="P16_qual_start" targetRef="P16_quality" />
+    <bpmn:sequenceFlow id="P16_f11" sourceRef="P16_quality" targetRef="P16_qual_end" />
+    <bpmn:sequenceFlow id="P16_f12" sourceRef="P16_garden_start" targetRef="P16_garden_snap" />
+    <bpmn:sequenceFlow id="P16_f13" sourceRef="P16_garden_snap" targetRef="P16_garden_snap_act" name="Não" />
+    <bpmn:sequenceFlow id="P16_f14" sourceRef="P16_garden_snap_act" targetRef="P16_garden_snap_stop" />
+    <bpmn:sequenceFlow id="P16_f15" sourceRef="P16_garden_snap" targetRef="P16_garden" name="Sim" />
+    <bpmn:sequenceFlow id="P16_f16" sourceRef="P16_garden_err" targetRef="P16_garden_stop" name="Falha no evento ou topo" />
+    <bpmn:sequenceFlow id="P16_f17" sourceRef="P16_garden" targetRef="P16_garden_end" />
+    <bpmn:sequenceFlow id="P16_f18" sourceRef="P16_snap_start" targetRef="P16_candidates" />
+    <bpmn:sequenceFlow id="P16_f19" sourceRef="P16_candidates_err" targetRef="P16_candidates_stop" name="Config ou job inválido" />
+    <bpmn:sequenceFlow id="P16_f20" sourceRef="P16_candidates" targetRef="P16_snap_end" />
+    <bpmn:sequenceFlow id="P16_f21" sourceRef="P16_wb_start" targetRef="P16_writeback" />
+    <bpmn:sequenceFlow id="P16_f22" sourceRef="P16_writeback_err" targetRef="P16_writeback_stop" name="Sem evidência ou conflito" />
+    <bpmn:sequenceFlow id="P16_f23" sourceRef="P16_writeback" targetRef="P16_wb_end" />
+    <bpmn:sequenceFlow id="P16_f24" sourceRef="P16_rev_start" targetRef="P16_review" />
+    <bpmn:sequenceFlow id="P16_f25" sourceRef="P16_review_err" targetRef="P16_review_stop" name="Estado ou decisão inválida" />
+    <bpmn:sequenceFlow id="P16_f26" sourceRef="P16_review" targetRef="P16_rev_end" />
+    <bpmn:sequenceFlow id="P16_f27" sourceRef="P16_apply_start" targetRef="P16_confirm_gate" />
+    <bpmn:sequenceFlow id="P16_f28" sourceRef="P16_confirm_gate" targetRef="P16_confirm_gate_act" name="Não" />
+    <bpmn:sequenceFlow id="P16_f29" sourceRef="P16_confirm_gate_act" targetRef="P16_confirm_gate_stop" />
+    <bpmn:sequenceFlow id="P16_f30" sourceRef="P16_confirm_gate" targetRef="P16_idem" name="Sim" />
+    <bpmn:sequenceFlow id="P16_f31" sourceRef="P16_idem" targetRef="P16_idem_stop" name="Sim" />
+    <bpmn:sequenceFlow id="P16_f32" sourceRef="P16_idem" targetRef="P16_apply_gate" name="Não" />
+    <bpmn:sequenceFlow id="P16_f33" sourceRef="P16_apply_gate" targetRef="P16_apply_gate_act" name="Não" />
+    <bpmn:sequenceFlow id="P16_f34" sourceRef="P16_apply_gate_act" targetRef="P16_apply_gate_stop" />
+    <bpmn:sequenceFlow id="P16_f35" sourceRef="P16_apply_gate" targetRef="P16_dryrun_gate" name="Sim" />
+    <bpmn:sequenceFlow id="P16_f36" sourceRef="P16_dryrun_gate" targetRef="P16_dryrun_stop" name="Sim" />
+    <bpmn:sequenceFlow id="P16_f37" sourceRef="P16_dryrun_gate" targetRef="P16_apply" name="Não" />
+    <bpmn:sequenceFlow id="P16_f38" sourceRef="P16_apply_err" targetRef="P16_apply_stop" name="Alvo inativo (expire) ou erro na transação" />
+    <bpmn:sequenceFlow id="P16_f39" sourceRef="P16_apply" targetRef="P16_apply_end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_P16" name="P16 | ATUAL • Dream Phase, consolidação, jardinagem e qualidade">
+    <bpmndi:BPMNPlane id="Plane_P16" bpmnElement="P16">
+      <bpmndi:BPMNShape id="DI_P16_start" bpmnElement="P16_start">
+        <dc:Bounds x="238" y="29" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="23" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_lock" bpmnElement="P16_lock" isMarkerVisible="true">
+        <dc:Bounds x="231" y="140" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="141" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_lock_act" bpmnElement="P16_lock_act">
+        <dc:Bounds x="450" y="130" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_lock_stop" bpmnElement="P16_lock_stop">
+        <dc:Bounds x="768" y="147" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="141" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_offline" bpmnElement="P16_offline">
+        <dc:Bounds x="122" y="248" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_offline_err" bpmnElement="P16_offline_err">
+        <dc:Bounds x="371" y="266" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_offline_stop" bpmnElement="P16_offline_stop">
+        <dc:Bounds x="768" y="265" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="259" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_end" bpmnElement="P16_end">
+        <dc:Bounds x="238" y="383" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="377" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_pipe_start" bpmnElement="P16_pipe_start">
+        <dc:Bounds x="238" y="497" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="491" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_pipe" bpmnElement="P16_pipe">
+        <dc:Bounds x="122" y="598" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_pipe_end" bpmnElement="P16_pipe_end">
+        <dc:Bounds x="238" y="733" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="727" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_batch_start" bpmnElement="P16_batch_start">
+        <dc:Bounds x="238" y="847" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="841" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_batch" bpmnElement="P16_batch">
+        <dc:Bounds x="122" y="948" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_batch_end" bpmnElement="P16_batch_end">
+        <dc:Bounds x="238" y="1083" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1077" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_qual_start" bpmnElement="P16_qual_start">
+        <dc:Bounds x="238" y="1197" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1191" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_quality" bpmnElement="P16_quality">
+        <dc:Bounds x="122" y="1298" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_qual_end" bpmnElement="P16_qual_end">
+        <dc:Bounds x="238" y="1433" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1427" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_garden_start" bpmnElement="P16_garden_start">
+        <dc:Bounds x="238" y="1547" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1541" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_garden_snap" bpmnElement="P16_garden_snap" isMarkerVisible="true">
+        <dc:Bounds x="231" y="1658" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="1659" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_garden_snap_act" bpmnElement="P16_garden_snap_act">
+        <dc:Bounds x="450" y="1648" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_garden_snap_stop" bpmnElement="P16_garden_snap_stop">
+        <dc:Bounds x="768" y="1665" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1659" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_garden" bpmnElement="P16_garden">
+        <dc:Bounds x="122" y="1766" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_garden_err" bpmnElement="P16_garden_err">
+        <dc:Bounds x="371" y="1784" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_garden_stop" bpmnElement="P16_garden_stop">
+        <dc:Bounds x="768" y="1783" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1777" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_garden_end" bpmnElement="P16_garden_end">
+        <dc:Bounds x="238" y="1901" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1895" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_snap_start" bpmnElement="P16_snap_start">
+        <dc:Bounds x="238" y="2015" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2009" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_candidates" bpmnElement="P16_candidates">
+        <dc:Bounds x="122" y="2116" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_candidates_err" bpmnElement="P16_candidates_err">
+        <dc:Bounds x="371" y="2134" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_candidates_stop" bpmnElement="P16_candidates_stop">
+        <dc:Bounds x="768" y="2133" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="2127" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_snap_end" bpmnElement="P16_snap_end">
+        <dc:Bounds x="238" y="2251" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2245" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_wb_start" bpmnElement="P16_wb_start">
+        <dc:Bounds x="238" y="2365" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2359" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_writeback" bpmnElement="P16_writeback">
+        <dc:Bounds x="122" y="2466" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_writeback_err" bpmnElement="P16_writeback_err">
+        <dc:Bounds x="371" y="2484" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_writeback_stop" bpmnElement="P16_writeback_stop">
+        <dc:Bounds x="768" y="2483" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="2477" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_wb_end" bpmnElement="P16_wb_end">
+        <dc:Bounds x="238" y="2601" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2595" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_rev_start" bpmnElement="P16_rev_start">
+        <dc:Bounds x="238" y="2715" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2709" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_review" bpmnElement="P16_review">
+        <dc:Bounds x="122" y="2816" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_review_err" bpmnElement="P16_review_err">
+        <dc:Bounds x="371" y="2834" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_review_stop" bpmnElement="P16_review_stop">
+        <dc:Bounds x="768" y="2833" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="2827" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_rev_end" bpmnElement="P16_rev_end">
+        <dc:Bounds x="238" y="2951" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2945" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_apply_start" bpmnElement="P16_apply_start">
+        <dc:Bounds x="238" y="3065" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="3059" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_confirm_gate" bpmnElement="P16_confirm_gate" isMarkerVisible="true">
+        <dc:Bounds x="231" y="3176" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="3177" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_confirm_gate_act" bpmnElement="P16_confirm_gate_act">
+        <dc:Bounds x="450" y="3166" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_confirm_gate_stop" bpmnElement="P16_confirm_gate_stop">
+        <dc:Bounds x="768" y="3183" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="3177" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_idem" bpmnElement="P16_idem" isMarkerVisible="true">
+        <dc:Bounds x="231" y="3294" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="3295" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_idem_stop" bpmnElement="P16_idem_stop">
+        <dc:Bounds x="768" y="3301" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="3295" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_apply_gate" bpmnElement="P16_apply_gate" isMarkerVisible="true">
+        <dc:Bounds x="231" y="3412" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="3413" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_apply_gate_act" bpmnElement="P16_apply_gate_act">
+        <dc:Bounds x="450" y="3402" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_apply_gate_stop" bpmnElement="P16_apply_gate_stop">
+        <dc:Bounds x="768" y="3419" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="3413" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_dryrun_gate" bpmnElement="P16_dryrun_gate" isMarkerVisible="true">
+        <dc:Bounds x="231" y="3530" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="3531" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_dryrun_stop" bpmnElement="P16_dryrun_stop">
+        <dc:Bounds x="768" y="3537" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="3531" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_apply" bpmnElement="P16_apply">
+        <dc:Bounds x="122" y="3638" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_apply_err" bpmnElement="P16_apply_err">
+        <dc:Bounds x="371" y="3656" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_apply_stop" bpmnElement="P16_apply_stop">
+        <dc:Bounds x="768" y="3655" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="3649" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P16_apply_end" bpmnElement="P16_apply_end">
+        <dc:Bounds x="238" y="3773" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="3767" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_P16_f0" bpmnElement="P16_f0">
+        <di:waypoint x="254" y="61" />
+        <di:waypoint x="254" y="140" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f1" bpmnElement="P16_f1">
+        <di:waypoint x="277" y="163" />
+        <di:waypoint x="450" y="163" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="133" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f2" bpmnElement="P16_f2">
+        <di:waypoint x="714" y="163" />
+        <di:waypoint x="768" y="163" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f3" bpmnElement="P16_f3">
+        <di:waypoint x="254" y="186" />
+        <di:waypoint x="254" y="248" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="205" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f4" bpmnElement="P16_f4">
+        <di:waypoint x="401" y="281" />
+        <di:waypoint x="768" y="281" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="251" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f5" bpmnElement="P16_f5">
+        <di:waypoint x="254" y="314" />
+        <di:waypoint x="254" y="383" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f6" bpmnElement="P16_f6">
+        <di:waypoint x="254" y="529" />
+        <di:waypoint x="254" y="598" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f7" bpmnElement="P16_f7">
+        <di:waypoint x="254" y="664" />
+        <di:waypoint x="254" y="733" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f8" bpmnElement="P16_f8">
+        <di:waypoint x="254" y="879" />
+        <di:waypoint x="254" y="948" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f9" bpmnElement="P16_f9">
+        <di:waypoint x="254" y="1014" />
+        <di:waypoint x="254" y="1083" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f10" bpmnElement="P16_f10">
+        <di:waypoint x="254" y="1229" />
+        <di:waypoint x="254" y="1298" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f11" bpmnElement="P16_f11">
+        <di:waypoint x="254" y="1364" />
+        <di:waypoint x="254" y="1433" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f12" bpmnElement="P16_f12">
+        <di:waypoint x="254" y="1579" />
+        <di:waypoint x="254" y="1658" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f13" bpmnElement="P16_f13">
+        <di:waypoint x="277" y="1681" />
+        <di:waypoint x="450" y="1681" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="1651" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f14" bpmnElement="P16_f14">
+        <di:waypoint x="714" y="1681" />
+        <di:waypoint x="768" y="1681" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f15" bpmnElement="P16_f15">
+        <di:waypoint x="254" y="1704" />
+        <di:waypoint x="254" y="1766" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="1723" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f16" bpmnElement="P16_f16">
+        <di:waypoint x="401" y="1799" />
+        <di:waypoint x="768" y="1799" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="1769" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f17" bpmnElement="P16_f17">
+        <di:waypoint x="254" y="1832" />
+        <di:waypoint x="254" y="1901" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f18" bpmnElement="P16_f18">
+        <di:waypoint x="254" y="2047" />
+        <di:waypoint x="254" y="2116" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f19" bpmnElement="P16_f19">
+        <di:waypoint x="401" y="2149" />
+        <di:waypoint x="768" y="2149" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="2119" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f20" bpmnElement="P16_f20">
+        <di:waypoint x="254" y="2182" />
+        <di:waypoint x="254" y="2251" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f21" bpmnElement="P16_f21">
+        <di:waypoint x="254" y="2397" />
+        <di:waypoint x="254" y="2466" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f22" bpmnElement="P16_f22">
+        <di:waypoint x="401" y="2499" />
+        <di:waypoint x="768" y="2499" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="2469" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f23" bpmnElement="P16_f23">
+        <di:waypoint x="254" y="2532" />
+        <di:waypoint x="254" y="2601" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f24" bpmnElement="P16_f24">
+        <di:waypoint x="254" y="2747" />
+        <di:waypoint x="254" y="2816" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f25" bpmnElement="P16_f25">
+        <di:waypoint x="401" y="2849" />
+        <di:waypoint x="768" y="2849" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="2819" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f26" bpmnElement="P16_f26">
+        <di:waypoint x="254" y="2882" />
+        <di:waypoint x="254" y="2951" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f27" bpmnElement="P16_f27">
+        <di:waypoint x="254" y="3097" />
+        <di:waypoint x="254" y="3176" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f28" bpmnElement="P16_f28">
+        <di:waypoint x="277" y="3199" />
+        <di:waypoint x="450" y="3199" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="3169" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f29" bpmnElement="P16_f29">
+        <di:waypoint x="714" y="3199" />
+        <di:waypoint x="768" y="3199" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f30" bpmnElement="P16_f30">
+        <di:waypoint x="254" y="3222" />
+        <di:waypoint x="254" y="3294" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="3246" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f31" bpmnElement="P16_f31">
+        <di:waypoint x="277" y="3317" />
+        <di:waypoint x="768" y="3317" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="450" y="3287" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f32" bpmnElement="P16_f32">
+        <di:waypoint x="254" y="3340" />
+        <di:waypoint x="254" y="3412" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="3364" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f33" bpmnElement="P16_f33">
+        <di:waypoint x="277" y="3435" />
+        <di:waypoint x="450" y="3435" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="3405" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f34" bpmnElement="P16_f34">
+        <di:waypoint x="714" y="3435" />
+        <di:waypoint x="768" y="3435" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f35" bpmnElement="P16_f35">
+        <di:waypoint x="254" y="3458" />
+        <di:waypoint x="254" y="3530" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="3482" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f36" bpmnElement="P16_f36">
+        <di:waypoint x="277" y="3553" />
+        <di:waypoint x="768" y="3553" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="450" y="3523" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f37" bpmnElement="P16_f37">
+        <di:waypoint x="254" y="3576" />
+        <di:waypoint x="254" y="3638" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="3595" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f38" bpmnElement="P16_f38">
+        <di:waypoint x="401" y="3671" />
+        <di:waypoint x="768" y="3671" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="3641" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P16_f39" bpmnElement="P16_f39">
+        <di:waypoint x="254" y="3704" />
+        <di:waypoint x="254" y="3773" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>
