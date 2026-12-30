@@ -25,61 +25,50 @@ fn parse_hex_key(hex_str: &str) -> std::result::Result<[u8; 32], String> {
 
 // ── Path validation ───────────────────────────────────────────────────────────
 
-/// Validate a snapshot path against traversal and boundary constraints.
+/// Validate a snapshot path against traversal, final symlinks, and boundary constraints
+/// using the exact same [`resolve_snapshot_location`](crate::snapshot::fs_safe::resolve_snapshot_location)
+/// interpretation as descriptor-relative snapshot I/O.
 ///
-/// For new files (output paths), the parent directory is canonicalized.
-/// For existing files (input paths), the path itself is canonicalized.
-/// If `ENGRAM_SNAPSHOTS_DIR` is set, the resolved path must be inside it.
+/// When `ENGRAM_SNAPSHOTS_DIR` is set, relative paths resolve strictly beneath
+/// `ENGRAM_SNAPSHOTS_DIR` and absolute paths must reside within it.
 pub(crate) fn validate_snapshot_path(path: &str) -> Result<std::path::PathBuf, String> {
-    if path.is_empty() {
-        return Err("path must not be empty".to_string());
-    }
-    if path.contains('\0') {
-        return Err("path must not contain null bytes".to_string());
-    }
+    let base_dir = crate::snapshot::fs_safe::configured_snapshots_base_dir();
+    let loc = crate::snapshot::fs_safe::resolve_snapshot_location(
+        std::path::Path::new(path),
+        base_dir.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
 
-    let p = std::path::Path::new(path);
-
-    // Reject paths with any `..` component before attempting to resolve them.
-    // This catches traversal attempts even when the intermediate directories don't exist.
-    for component in p.components() {
-        if component == std::path::Component::ParentDir {
-            return Err(format!(
-                "path '{}' is outside the allowed snapshots directory",
-                path
-            ));
+    // Reject any symlink on the final component (including dangling symlinks where
+    // `exists()` is false) at the exact effective location.
+    if let Ok(meta) = std::fs::symlink_metadata(&loc.effective_path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("path '{}' must not be a symbolic link", path));
         }
     }
 
-    // Canonicalize: use the path itself if it exists, otherwise the parent.
-    let canonical = if p.exists() {
-        std::fs::canonicalize(p).map_err(|e| format!("cannot resolve path: {}", e))?
-    } else {
-        // parent() on a bare filename (e.g. "foo.egm") returns Some("") — treat as ".".
-        let parent = p
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        let canon_parent = std::fs::canonicalize(parent)
-            .map_err(|e| format!("cannot resolve parent directory: {}", e))?;
-        canon_parent.join(p.file_name().ok_or("path has no file name")?)
-    };
+    Ok(loc.effective_path)
+}
 
-    // If ENGRAM_SNAPSHOTS_DIR is set, enforce boundary.
-    if let Ok(base_str) = std::env::var("ENGRAM_SNAPSHOTS_DIR") {
-        if !base_str.is_empty() {
-            let base = std::fs::canonicalize(&base_str)
-                .map_err(|e| format!("ENGRAM_SNAPSHOTS_DIR cannot be resolved: {}", e))?;
-            if !canonical.starts_with(&base) {
-                return Err(format!(
-                    "path '{}' is outside the allowed snapshots directory",
-                    path
-                ));
-            }
-        }
+/// Strictly parse an optional 32-byte hex key parameter.
+///
+/// Only an omitted parameter (`None`) returns `Ok(None)`; any supplied value —
+/// including explicit JSON `null`, wrong types, or malformed hex strings —
+/// returns an explicit error instead of silently disabling encryption, signing,
+/// decryption, or signature verification.
+fn parse_optional_hex_key(
+    params: &Value,
+    field_name: &str,
+) -> std::result::Result<Option<[u8; 32]>, Value> {
+    match params.get(field_name) {
+        None => Ok(None),
+        Some(Value::String(hex)) => parse_hex_key(hex)
+            .map(Some)
+            .map_err(|e| json!({"error": format!("Invalid {field_name}: {e}")})),
+        Some(_) => Err(json!({
+            "error": format!("Invalid {field_name}: expected a 64-character hexadecimal string")
+        })),
     }
-
-    Ok(canonical)
 }
 
 // ── snapshot_create ───────────────────────────────────────────────────────────
@@ -96,21 +85,34 @@ pub fn snapshot_create(ctx: &HandlerContext, params: Value) -> Value {
         None => return json!({"error": "output_path is required"}),
     };
 
-    let validated_output_path = match validate_snapshot_path(&output_path) {
+    let base_dir = crate::snapshot::fs_safe::configured_snapshots_base_dir();
+    let raw_output_path = std::path::Path::new(&output_path);
+    let effective_output_path = match validate_snapshot_path(&output_path) {
         Ok(p) => p,
         Err(e) => return json!({"error": format!("Invalid output_path: {}", e)}),
     };
     if let Err(e) = ctx
         .storage
-        .refuse_active_sqlite_artifact(&validated_output_path)
+        .refuse_active_sqlite_artifact(&effective_output_path)
     {
         return json!({"error": e.to_string()});
     }
 
+    // Resolve and authorize effective workspace before exporting.
+    let workspace = match crate::mcp::permission::authorize_effective_workspace(
+        "snapshot_create",
+        &params,
+        ctx.principal.as_ref(),
+        "workspace",
+    ) {
+        Ok(ws) => ws,
+        Err(denial) => return denial,
+    };
+
     // Build the snapshot builder with optional filters
     let mut builder = SnapshotBuilder::new(ctx.storage.clone());
 
-    if let Some(ws) = params.get("workspace").and_then(|v| v.as_str()) {
+    if let Some(ws) = workspace.as_deref() {
         builder = builder.workspace(ws);
     }
 
@@ -146,24 +148,30 @@ pub fn snapshot_create(ctx: &HandlerContext, params: Value) -> Value {
         builder = builder.creator(creator);
     }
 
-    let path = validated_output_path.as_path();
+    // Parse optional keys strictly: non-string values are rejected instead of silently dropped.
+    let encrypt_key = match parse_optional_hex_key(&params, "encrypt_key") {
+        Ok(key) => key,
+        Err(err_json) => return err_json,
+    };
+    let sign_key = match parse_optional_hex_key(&params, "sign_key") {
+        Ok(key) => key,
+        Err(err_json) => return err_json,
+    };
 
-    // Parse optional keys
-    let encrypt_key_str = params.get("encrypt_key").and_then(|v| v.as_str());
-    let sign_key_str = params.get("sign_key").and_then(|v| v.as_str());
-
-    let manifest_result = if let Some(hex) = encrypt_key_str {
-        match parse_hex_key(hex) {
-            Ok(key) => builder.build_encrypted(path, &key),
-            Err(e) => return json!({"error": format!("Invalid encrypt_key: {}", e)}),
+    let manifest_result = match (encrypt_key.as_ref(), sign_key.as_ref()) {
+        (Some(enc), Some(sig)) => builder.build_encrypted_and_signed_confined(
+            raw_output_path,
+            base_dir.as_deref(),
+            enc,
+            sig,
+        ),
+        (Some(enc), None) => {
+            builder.build_encrypted_confined(raw_output_path, base_dir.as_deref(), enc)
         }
-    } else if let Some(hex) = sign_key_str {
-        match parse_hex_key(hex) {
-            Ok(key) => builder.build_signed(path, &key),
-            Err(e) => return json!({"error": format!("Invalid sign_key: {}", e)}),
+        (None, Some(sig)) => {
+            builder.build_signed_confined(raw_output_path, base_dir.as_deref(), sig)
         }
-    } else {
-        builder.build(path)
+        (None, None) => builder.build_confined(raw_output_path, base_dir.as_deref()),
     };
 
     match manifest_result {
@@ -202,11 +210,13 @@ pub fn snapshot_load(ctx: &HandlerContext, params: Value) -> Value {
         None => return json!({"error": "path is required"}),
     };
 
-    let validated_path = match validate_snapshot_path(&path_str) {
+    let base_dir = crate::snapshot::fs_safe::configured_snapshots_base_dir();
+    let raw_path = std::path::Path::new(&path_str);
+    let effective_path = match validate_snapshot_path(&path_str) {
         Ok(p) => p,
         Err(e) => return json!({"error": format!("Invalid path: {}", e)}),
     };
-    if let Err(e) = ctx.storage.refuse_active_sqlite_artifact(&validated_path) {
+    if let Err(e) = ctx.storage.refuse_active_sqlite_artifact(&effective_path) {
         return json!({"error": e.to_string()});
     }
 
@@ -220,52 +230,80 @@ pub fn snapshot_load(ctx: &HandlerContext, params: Value) -> Value {
         Err(e) => return json!({"error": format!("Invalid strategy: {}", e)}),
     };
 
-    let target_workspace = params
-        .get("target_workspace")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+    // Defense-in-depth at handler boundary: Isolate generates a fresh derived workspace
+    // name outside a restricted principal's fixed namespace, so refuse it directly.
+    if strategy == LoadStrategy::Isolate {
+        if let Some(p) = ctx.principal.as_ref() {
+            if !crate::mcp::permission::allows_all_workspaces(p) {
+                return crate::mcp::permission::workspace_claim_denied("snapshot_load", p);
+            }
+        }
+    }
 
-    let decrypt_key_bytes: Option<[u8; 32]> =
-        match params.get("decrypt_key").and_then(|v| v.as_str()) {
-            Some(hex) => match parse_hex_key(hex) {
-                Ok(key) => Some(key),
-                Err(e) => return json!({"error": format!("Invalid decrypt_key: {}", e)}),
-            },
-            None => None,
-        };
+    let target_workspace = match crate::mcp::permission::authorize_effective_workspace(
+        "snapshot_load",
+        &params,
+        ctx.principal.as_ref(),
+        "target_workspace",
+    ) {
+        Ok(ws) => ws,
+        Err(denial) => return denial,
+    };
 
-    let path = validated_path.as_path();
-    let result = SnapshotLoader::load(
+    let decrypt_key_bytes = match parse_optional_hex_key(&params, "decrypt_key") {
+        Ok(key) => key,
+        Err(err_json) => return err_json,
+    };
+
+    let verify_key_bytes = match parse_optional_hex_key(&params, "verify_key") {
+        Ok(key) => key,
+        Err(err_json) => return err_json,
+    };
+
+    let result = SnapshotLoader::load_confined_with_attestation_bytes(
         &ctx.storage,
-        path,
+        raw_path,
+        base_dir.as_deref(),
         strategy,
         target_workspace.as_deref(),
         decrypt_key_bytes.as_ref(),
-        None,
+        verify_key_bytes.as_ref(),
     );
 
     match result {
-        Ok(load_result) => {
+        Ok((load_result, attested_bytes)) => {
             #[cfg(feature = "attestation")]
-            {
+            if strategy != LoadStrategy::DryRun {
                 use crate::attestation::AttestationChain;
                 let chain = AttestationChain::new(ctx.storage.clone());
                 let snapshot_name = std::path::Path::new(&path_str)
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| path_str.clone());
-                if let Ok(archive_bytes) = std::fs::read(path) {
-                    if let Err(e) =
-                        chain.log_document(&archive_bytes, &snapshot_name, None, &[], None)
-                    {
+                // Attest the EXACT archive bytes read once and parsed by SnapshotLoader
+                // (never reopening the pathname or re-reading the file from disk).
+                match attested_bytes {
+                    Some(archive_bytes) => {
+                        if let Err(e) =
+                            chain.log_document(&archive_bytes, &snapshot_name, None, &[], None)
+                        {
+                            tracing::warn!(
+                                snapshot = %crate::observability::redact::opaque(&snapshot_name),
+                                error = %crate::observability::redact::redacted(&e),
+                                "Attestation hook (snapshot_load): failed to log document"
+                            );
+                        }
+                    }
+                    None => {
                         tracing::warn!(
                             snapshot = %crate::observability::redact::opaque(&snapshot_name),
-                            error = %crate::observability::redact::redacted(&e),
-                            "Attestation hook (snapshot_load): failed to log document"
+                            "Attestation hook (snapshot_load): skipped archive exceeding 100 MiB attestation ceiling"
                         );
                     }
                 }
             }
+            #[cfg(not(feature = "attestation"))]
+            let _ = attested_bytes;
             json!({
                 "strategy": load_result.strategy.to_string(),
                 "memories_loaded": load_result.memories_loaded,
@@ -293,15 +331,17 @@ pub fn snapshot_inspect(ctx: &HandlerContext, params: Value) -> Value {
         None => return json!({"error": "path is required"}),
     };
 
-    let validated_path = match validate_snapshot_path(&path_str) {
+    let base_dir = crate::snapshot::fs_safe::configured_snapshots_base_dir();
+    let raw_path = std::path::Path::new(&path_str);
+    let effective_path = match validate_snapshot_path(&path_str) {
         Ok(p) => p,
         Err(e) => return json!({"error": format!("Invalid path: {}", e)}),
     };
-    if let Err(e) = ctx.storage.refuse_active_sqlite_artifact(&validated_path) {
+    if let Err(e) = ctx.storage.refuse_active_sqlite_artifact(&effective_path) {
         return json!({"error": e.to_string()});
     }
 
-    match SnapshotLoader::inspect(validated_path.as_path()) {
+    match SnapshotLoader::inspect_confined(Some(&ctx.storage), raw_path, base_dir.as_deref()) {
         Ok(info) => {
             let manifest = &info.manifest;
             json!({
@@ -398,5 +438,226 @@ mod tests {
             "expected ok for path within base dir, got {:?}",
             result
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_confined_snapshot_rejects_dangling_and_subdir_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let _g = ENV_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().expect("tempdir");
+        let base = root.path().join("base");
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&base).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+
+        let dangling = base.join("dangling.egm");
+        symlink(outside.join("escaped.egm"), &dangling).unwrap();
+        let sub_link = base.join("sub");
+        symlink(&outside, &sub_link).unwrap();
+
+        let storage = crate::storage::Storage::open_in_memory().unwrap();
+        let builder = crate::snapshot::SnapshotBuilder::new(storage.clone());
+
+        assert!(
+            builder.build_confined(&dangling, Some(&base)).is_err(),
+            "confined build must reject dangling final symlink"
+        );
+        assert!(!outside.join("escaped.egm").exists());
+
+        assert!(
+            builder
+                .build_confined(&sub_link.join("nested.egm"), Some(&base))
+                .is_err(),
+            "confined build must reject intermediate symlinked subdirectory"
+        );
+        assert!(!outside.join("nested.egm").exists());
+
+        let valid_outside = outside.join("valid.egm");
+        builder.build(&valid_outside).unwrap();
+        assert!(
+            crate::snapshot::SnapshotLoader::inspect_confined(
+                Some(&storage),
+                &sub_link.join("valid.egm"),
+                Some(&base),
+            )
+            .is_err(),
+            "confined inspect must reject intermediate symlinked subdirectory"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn test_relative_confined_snapshot_path_uses_base_dir_not_cwd() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().expect("tempdir");
+        let base = root.path().join("snaps");
+        std::fs::create_dir_all(base.join("nested")).unwrap();
+        let canon_base = std::fs::canonicalize(&base).unwrap();
+
+        std::env::set_var("ENGRAM_SNAPSHOTS_DIR", base.to_str().unwrap());
+        let validated = validate_snapshot_path("nested/demo.egm")
+            .expect("relative path under ENGRAM_SNAPSHOTS_DIR");
+        assert_eq!(
+            validated,
+            canon_base.join("nested/demo.egm"),
+            "validation must interpret relative paths beneath ENGRAM_SNAPSHOTS_DIR, not CWD"
+        );
+
+        // End-to-end build, inspect, and load using the SAME relative path under
+        // ENGRAM_SNAPSHOTS_DIR must target `<base>/nested/demo.egm` (never `<cwd>/...`
+        // or `<base>/<base>/...`).
+        let src = crate::storage::Storage::open_in_memory().unwrap();
+        src.with_connection(|conn| {
+            crate::storage::queries::create_memory(
+                conn,
+                &crate::types::CreateMemoryInput {
+                    content: "confined relative memory".to_string(),
+                    workspace: Some("rel_ws".to_string()),
+                    ..Default::default()
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let rel_path = std::path::Path::new("nested/demo.egm");
+        crate::snapshot::SnapshotBuilder::new(src)
+            .build_confined(rel_path, Some(&base))
+            .expect("confined relative build");
+        assert!(
+            canon_base.join("nested/demo.egm").exists(),
+            "archive must be created beneath ENGRAM_SNAPSHOTS_DIR"
+        );
+        assert!(
+            !std::path::Path::new("nested/demo.egm").exists(),
+            "archive must NOT be written relative to process CWD"
+        );
+
+        let info = crate::snapshot::SnapshotLoader::inspect_confined(None, rel_path, Some(&base))
+            .expect("confined relative inspect");
+        assert_eq!(info.manifest.memory_count, 1);
+
+        let dst = crate::storage::Storage::open_in_memory().unwrap();
+        let loaded = crate::snapshot::SnapshotLoader::load_confined(
+            &dst,
+            rel_path,
+            Some(&base),
+            crate::snapshot::LoadStrategy::Merge,
+            Some("rel_ws"),
+            None,
+            None,
+        )
+        .expect("confined relative load");
+        assert_eq!(loaded.memories_loaded, 1);
+        std::env::remove_var("ENGRAM_SNAPSHOTS_DIR");
+    }
+
+    #[test]
+    fn test_snapshot_load_handler_blocks_isolate_for_restricted_principal() {
+        use parking_lot::{Mutex, RwLock};
+        use std::sync::Arc;
+
+        let _g = ENV_LOCK.lock().unwrap();
+        std::env::remove_var("ENGRAM_SNAPSHOTS_DIR");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let snap_path = dir.path().join("iso.egm");
+
+        let src = crate::storage::Storage::open_in_memory().unwrap();
+        src.with_connection(|conn| {
+            crate::storage::queries::create_memory(
+                conn,
+                &crate::types::CreateMemoryInput {
+                    content: "isolate check".to_string(),
+                    workspace: Some("ws_a".to_string()),
+                    ..Default::default()
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        crate::snapshot::SnapshotBuilder::new(src)
+            .workspace("ws_a")
+            .build(&snap_path)
+            .unwrap();
+
+        let dst = crate::storage::Storage::open_in_memory().unwrap();
+        let mut auth = crate::auth::AuthContext::system();
+        auth.namespace = Some("ws_a".to_string());
+        let ctx = super::HandlerContext {
+            storage: dst,
+            embedder: crate::embedding::create_embedder(&crate::types::EmbeddingConfig::default())
+                .unwrap(),
+            fuzzy_engine: Arc::new(Mutex::new(crate::search::FuzzyEngine::new())),
+            search_config: crate::search::SearchConfig::default(),
+            realtime: None,
+            embedding_cache: Arc::new(crate::embedding::EmbeddingCache::default()),
+            search_cache: Arc::new(crate::search::SearchResultCache::new(
+                crate::search::AdaptiveCacheConfig::default(),
+            )),
+            hnsw_index: Arc::new(RwLock::new(crate::search::HnswIndex::new(
+                crate::search::HnswConfig::new(128, crate::search::VectorMetric::Cosine),
+            ))),
+            #[cfg(feature = "meilisearch")]
+            meili: None,
+            #[cfg(feature = "meilisearch")]
+            meili_indexer: None,
+            #[cfg(feature = "meilisearch")]
+            meili_sync_interval: 60,
+            #[cfg(feature = "langfuse")]
+            langfuse_runtime: Arc::new(tokio::runtime::Runtime::new().unwrap()),
+            progress_reporter: None,
+            principal: Some(crate::auth::TransportPrincipal::StoredToken(auth)),
+        };
+
+        // Direct handler invocation (bypassing MCP dispatcher) must still refuse Isolate
+        // for a restricted principal even when target_workspace matches its allowed namespace.
+        let resp = super::snapshot_load(
+            &ctx,
+            serde_json::json!({
+                "path": snap_path.to_string_lossy(),
+                "strategy": "isolate",
+                "target_workspace": "ws_a",
+            }),
+        );
+        assert_eq!(
+            resp["error"]["code"], "permission_denied",
+            "direct snapshot_load handler must refuse Isolate for restricted principal: {resp}"
+        );
+    }
+
+    #[test]
+    fn test_snapshots_dir_preserves_whitespace_and_fails_closed_on_whitespace_only() {
+        let _g = ENV_LOCK.lock().unwrap();
+
+        // Non-empty whitespace-only ENGRAM_SNAPSHOTS_DIR must NOT trim to None
+        // and silently disable confinement; it must fail closed.
+        std::env::set_var("ENGRAM_SNAPSHOTS_DIR", "   ");
+        assert_eq!(
+            crate::snapshot::fs_safe::configured_snapshots_base_dir(),
+            Some(std::path::PathBuf::from("   ")),
+            "whitespace-only ENGRAM_SNAPSHOTS_DIR must stay Some and fail closed"
+        );
+        let ws_err = validate_snapshot_path("snap.egm")
+            .expect_err("whitespace-only ENGRAM_SNAPSHOTS_DIR must fail closed");
+        assert!(
+            ws_err.contains("ENGRAM_SNAPSHOTS_DIR cannot be resolved"),
+            "unexpected error: {ws_err}"
+        );
+
+        // Legitimate directory name containing leading and trailing spaces must
+        // be preserved verbatim without trimming to a different directory.
+        let root = tempfile::tempdir().expect("tempdir");
+        let spaced = root.path().join(" snaps ");
+        std::fs::create_dir(&spaced).expect("create spaced dir");
+        std::env::set_var("ENGRAM_SNAPSHOTS_DIR", &spaced);
+        let resolved = validate_snapshot_path("ok.egm")
+            .expect("directory name with leading/trailing spaces must work verbatim");
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(&spaced).unwrap().join("ok.egm")
+        );
+
+        std::env::remove_var("ENGRAM_SNAPSHOTS_DIR");
     }
 }

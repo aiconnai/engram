@@ -179,4 +179,111 @@ mod policy_integration_tests {
             })
             .unwrap();
     }
+
+    #[test]
+    fn create_memory_rejects_empty_and_whitespace_content() {
+        let storage = Storage::open_in_memory().unwrap();
+
+        for empty in ["", " ", "\n\t  \r\n", "\u{2003}\u{00A0}\u{3000}"] {
+            let err = storage
+                .with_transaction(|conn| create_memory(conn, &policy_test_memory_input(empty)))
+                .expect_err("empty or whitespace content must be rejected (Invariant #1)");
+            assert!(
+                matches!(err, EngramError::InvalidInput(_)),
+                "expected InvalidInput for {empty:?}, got: {err:?}"
+            );
+        }
+
+        let count: i64 = storage
+            .with_connection(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))
+                    .map_err(EngramError::Database)
+            })
+            .unwrap();
+        assert_eq!(
+            count, 0,
+            "rejected creates must leave zero rows in memories"
+        );
+    }
+
+    #[test]
+    fn update_memory_rejects_empty_and_whitespace_content() {
+        let storage = Storage::open_in_memory().unwrap();
+        let id = storage
+            .with_transaction(|conn| {
+                create_memory(conn, &policy_test_memory_input("valid original content"))
+            })
+            .unwrap()
+            .id;
+
+        for empty in ["", "   \n\t", "\u{00A0}\u{2003}"] {
+            let err = storage
+                .with_transaction(|conn| {
+                    update_memory(
+                        conn,
+                        id,
+                        &UpdateMemoryInput {
+                            content: Some(empty.to_string()),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .expect_err("update_memory must reject empty/whitespace content");
+            assert!(matches!(err, EngramError::InvalidInput(_)));
+        }
+    }
+
+    #[test]
+    fn create_memory_rolls_back_partial_writes_on_caught_error_inside_outer_transaction() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .with_transaction(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER abort_memory_version_insert
+                     BEFORE INSERT ON memory_versions
+                     WHEN NEW.content LIKE '%boom%'
+                     BEGIN
+                         SELECT RAISE(ABORT, 'simulated version failure');
+                     END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Simulate batch/archive loop that catches per-item create_memory error and returns Ok(()).
+        storage
+            .with_transaction(|conn| {
+                let good = create_memory(conn, &policy_test_memory_input("healthy row"))?;
+                assert!(good.id > 0);
+                let err = create_memory(conn, &policy_test_memory_input("partial boom row"))
+                    .expect_err("trigger must abort version insert");
+                assert!(err.to_string().contains("simulated version failure"));
+                Ok(())
+            })
+            .unwrap();
+
+        let (mem_count, boom_rows, queue_count): (i64, i64, i64) = storage
+            .with_connection(|conn| {
+                let total: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))?;
+                let boom: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM memories WHERE content LIKE '%boom%'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let q: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM embedding_queue", [], |r| r.get(0))?;
+                Ok((total, boom, q))
+            })
+            .unwrap();
+        assert_eq!(mem_count, 1, "only healthy row must commit");
+        assert_eq!(
+            boom_rows, 0,
+            "failed create_memory must leave zero partial rows"
+        );
+        assert_eq!(
+            queue_count, 0,
+            "defer_embedding=true; no orphaned queue rows"
+        );
+    }
 }

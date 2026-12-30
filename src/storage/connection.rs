@@ -135,6 +135,9 @@ static DATABASE_OPEN_LOCK: Mutex<()> = Mutex::new(());
 pub struct Storage {
     config: StorageConfig,
     conn: Arc<Mutex<Connection>>,
+    // Declared AFTER `conn` so SQLite closes its descriptor before the
+    // process-wide active-artifact registration is removed on drop (Invariant #27).
+    _active_db: Arc<Option<super::active_artifacts::ActiveDbRegistration>>,
 }
 
 /// Connection pool for concurrent access
@@ -142,20 +145,30 @@ pub struct StoragePool {
     config: StorageConfig,
     pool: Vec<Arc<Mutex<Connection>>>,
     next: std::sync::atomic::AtomicUsize,
+    // Declared AFTER `pool` so every pooled connection closes before unregistering.
+    _active_db: Option<super::active_artifacts::ActiveDbRegistration>,
 }
 
 impl Storage {
     /// Open or create a database with the given configuration
     pub fn open(config: StorageConfig) -> Result<Self> {
+        let active_db = super::active_artifacts::register_active_database(&config.db_path);
         let conn = Self::create_connection(&config)?;
 
         // Run migrations
         run_migrations(&conn)?;
         Self::reassert_sqlite_artifact_permissions_for_config(&config)?;
 
+        let conn_arc = Arc::new(Mutex::new(conn));
+        if let Some(ref reg) = active_db {
+            reg.attach_connection(&conn_arc);
+            reg.refresh_inodes();
+        }
+
         Ok(Self {
             config,
-            conn: Arc::new(Mutex::new(conn)),
+            conn: conn_arc,
+            _active_db: Arc::new(active_db),
         })
     }
 
@@ -264,8 +277,19 @@ impl Storage {
         Ok(())
     }
 
-    /// Get a reference to the connection (for single-threaded use)
+    /// Get a reference to the connection (for single-threaded use).
+    ///
+    /// Because `MutexGuard<'_, Connection>` implements `DerefMut`, safe Rust
+    /// callers can extract raw ownership of the underlying on-disk `Connection`
+    /// (for example via `std::mem::replace`) and keep it alive after `Storage`
+    /// drops. Conservatively mark the active database as having an escaped
+    /// handle for the process lifetime (Invariant #27); scoped
+    /// [`Storage::with_connection`] and [`Storage::with_transaction`] calls
+    /// continue to unregister cleanly on drop.
     pub fn connection(&self) -> parking_lot::MutexGuard<'_, Connection> {
+        if let Some(ref reg) = *self._active_db {
+            reg.mark_escaped_handle();
+        }
         self.conn.lock()
     }
 
@@ -639,6 +663,7 @@ fn ensure_filesystem_database_supported() -> Result<()> {
 impl StoragePool {
     /// Create a connection pool with the specified size
     pub fn new(config: StorageConfig, pool_size: usize) -> Result<Self> {
+        let active_db = super::active_artifacts::register_active_database(&config.db_path);
         let pool_size = if config.db_path == ":memory:" {
             1
         } else {
@@ -648,7 +673,11 @@ impl StoragePool {
 
         for _ in 0..pool_size {
             let conn = Storage::create_connection(&config)?;
-            pool.push(Arc::new(Mutex::new(conn)));
+            let conn_arc = Arc::new(Mutex::new(conn));
+            if let Some(ref reg) = active_db {
+                reg.attach_connection(&conn_arc);
+            }
+            pool.push(conn_arc);
         }
 
         // Run migrations on first connection
@@ -657,16 +686,28 @@ impl StoragePool {
             run_migrations(&conn)?;
         }
         Storage::reassert_sqlite_artifact_permissions_for_config(&config)?;
+        if let Some(ref reg) = active_db {
+            reg.refresh_inodes();
+        }
 
         Ok(Self {
             config,
             pool,
             next: std::sync::atomic::AtomicUsize::new(0),
+            _active_db: active_db,
         })
     }
 
-    /// Get a connection from the pool (round-robin)
+    /// Get a connection from the pool (round-robin).
+    ///
+    /// Because callers can retain the returned `Arc<Mutex<Connection>>` past
+    /// pool destruction or extract raw ownership via `Arc::try_unwrap` +
+    /// `Mutex::into_inner`, this conservatively marks the database as having an
+    /// escaped handle for the process lifetime (Invariant #27).
     pub fn get(&self) -> Arc<Mutex<Connection>> {
+        if let Some(ref reg) = self._active_db {
+            reg.mark_escaped_handle();
+        }
         let idx = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % self.pool.len();
         self.pool[idx].clone()
     }
@@ -690,8 +731,11 @@ impl StoragePool {
     fn with_connection_dyn(&self, f: &mut dyn FnMut(&Connection) -> Result<()>) -> Result<()> {
         crate::observability::record_storage_operation();
         let (result, writes_occurred) = {
-            let conn_arc = self.get();
-            let conn = conn_arc.lock();
+            // Borrow internally without calling `self.get()` so scoped pool usage
+            // does not mark an escaped connection handle.
+            let idx =
+                self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % self.pool.len();
+            let conn = self.pool[idx].lock();
             let before = connection_total_changes(&conn);
             let res = f(&conn);
             let after = connection_total_changes(&conn);
@@ -715,6 +759,7 @@ impl Clone for Storage {
         Self {
             config: self.config.clone(),
             conn: self.conn.clone(),
+            _active_db: self._active_db.clone(),
         }
     }
 }

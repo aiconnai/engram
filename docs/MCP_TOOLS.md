@@ -4889,7 +4889,7 @@ Update the capabilities list of a registered agent.
 
 ### `snapshot_create`
 
-Create a portable .egm snapshot of memories filtered by workspace, tags, date range, or importance. Optionally encrypt with AES-256-GCM or sign with Ed25519.
+Create a portable .egm snapshot of memories filtered by workspace, tags, date range, or importance. Optionally encrypt with AES-256-GCM and/or sign with Ed25519.
 
 - Tier: `advanced`
 - Group: `feature.snapshot`
@@ -4925,6 +4925,7 @@ Load a .egm snapshot into the memory store. Strategies: merge (skip duplicates),
 | `strategy` | `string` | yes | Load strategy Allowed: `merge`, `replace`, `isolate`, `dry_run`. |
 | `target_workspace` | `string` | no | Target workspace (defaults to snapshot's workspace) |
 | `decrypt_key` | `string` | no | Hex-encoded 32-byte AES key for encrypted snapshots |
+| `verify_key` | `string` | no | Hex-encoded 32-byte Ed25519 public key (required for signed snapshots) |
 
 ### `snapshot_inspect`
 

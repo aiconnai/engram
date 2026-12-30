@@ -210,6 +210,160 @@ fn second_in_process_open_does_not_drop_the_first_handles_locks() {
     assert_writes_survive_foreign_open_close(&storage, &db_path);
 }
 
+#[cfg(feature = "snapshot")]
+#[test]
+fn public_snapshot_inspect_refuses_active_database_and_shm_without_dropping_locks() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("memory.db");
+    let storage = open_with_probe_table(&db_path);
+    insert_probe(&storage, "create-wal-and-shm");
+
+    let wal_path = std::path::PathBuf::from(format!("{}-wal", db_path.display()));
+    let shm_path = std::path::PathBuf::from(format!("{}-shm", db_path.display()));
+    assert!(wal_path.exists(), "WAL fixture must exist");
+    assert!(shm_path.exists(), "SHM fixture must exist");
+
+    let symlink_alias = dir.path().join("alias.egm");
+    std::os::unix::fs::symlink(&db_path, &symlink_alias).expect("symlink alias");
+    let hardlink_alias = dir.path().join("hard_alias.egm");
+    std::fs::hard_link(&db_path, &hardlink_alias).expect("hardlink alias");
+
+    // Public `SnapshotLoader::inspect(&Path)` takes no `&Storage`, yet must refuse
+    // every live SQLite artifact and alias BEFORE opening a descriptor (Invariant #27).
+    for target in [
+        &db_path,
+        &shm_path,
+        &wal_path,
+        &symlink_alias,
+        &hardlink_alias,
+    ] {
+        let err = engram::snapshot::SnapshotLoader::inspect(target)
+            .expect_err("public SnapshotLoader::inspect must refuse active SQLite artifact");
+        assert!(
+            err.to_string().contains("active Engram database"),
+            "expected active-database refusal for {}, got: {err}",
+            target.display()
+        );
+        // Verify POSIX locks held by SQLite survived intact (no WAL deletion on foreign open/close).
+        assert_writes_survive_foreign_open_close(&storage, &db_path);
+    }
+}
+
+#[cfg(feature = "snapshot")]
+#[test]
+fn checked_out_storage_pool_connection_remains_protected_after_pool_drop() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("pooled.db");
+    let pool = engram::storage::StoragePool::new(file_config(&db_path), 1).expect("open pool");
+    pool.with_connection(|conn| {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS g1_probe (value TEXT NOT NULL);
+             INSERT INTO g1_probe (value) VALUES ('pool-seed');",
+        )?;
+        Ok(())
+    })
+    .expect("seed pooled probe table");
+
+    // Check out a connection handle, DROP the owning StoragePool, and extract
+    // the raw `rusqlite::Connection` via `Arc::try_unwrap` + `Mutex::into_inner`
+    // (dropping the Arc strong count to 0 while SQLite stays live!).
+    let checked_out_arc = pool.get();
+    drop(pool);
+    let raw_conn = std::sync::Arc::try_unwrap(checked_out_arc)
+        .expect("sole Arc owner after StoragePool drop")
+        .into_inner();
+
+    let shm_path = std::path::PathBuf::from(format!("{}-shm", db_path.display()));
+    assert!(shm_path.exists(), "pooled SHM fixture must exist");
+
+    for target in [&db_path, &shm_path] {
+        let err = engram::snapshot::SnapshotLoader::inspect(target).expect_err(
+            "public SnapshotLoader::inspect must still refuse DB/SHM after Arc::try_unwrap extraction",
+        );
+        assert!(
+            err.to_string().contains("active Engram database"),
+            "expected active-database refusal for {}, got: {err}",
+            target.display()
+        );
+    }
+
+    // Foreign process open/close + subsequent commit via extracted raw Connection must survive.
+    run_child(&db_path, "touch");
+    raw_conn
+        .execute("INSERT INTO g1_probe (value) VALUES ('after-inspect')", [])
+        .expect("commit via extracted raw Connection");
+    assert_eq!(
+        count_in_fresh_process(&db_path),
+        2,
+        "commit after public inspect on extracted pooled Connection must survive foreign open/close"
+    );
+    assert!(
+        std::path::Path::new(&format!("{}-wal", db_path.display())).exists(),
+        "live WAL for extracted pooled Connection must survive"
+    );
+    drop(raw_conn);
+}
+
+#[cfg(feature = "snapshot")]
+#[test]
+fn extracted_storage_connection_via_mem_replace_remains_protected_after_storage_drop() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("single_escaped.db");
+    let storage = Storage::open(file_config(&db_path)).expect("open storage");
+    storage
+        .with_connection(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS g1_probe (value TEXT NOT NULL);
+                 INSERT INTO g1_probe (value) VALUES ('storage-seed');",
+            )?;
+            Ok(())
+        })
+        .expect("seed storage probe table");
+
+    // Extract the live on-disk `rusqlite::Connection` in safe Rust via
+    // `Storage::connection()` (`DerefMut` on `MutexGuard<'_, Connection>`) +
+    // `std::mem::replace`, then drop `Storage` so its `ActiveDbRegistration`
+    // drops while the original on-disk connection remains open.
+    let extracted_conn = {
+        let mut guard = storage.connection();
+        std::mem::replace(
+            &mut *guard,
+            rusqlite::Connection::open_in_memory().expect("replacement in-memory conn"),
+        )
+    };
+    drop(storage);
+
+    let shm_path = std::path::PathBuf::from(format!("{}-shm", db_path.display()));
+    assert!(shm_path.exists(), "storage SHM fixture must exist");
+
+    for target in [&db_path, &shm_path] {
+        let err = engram::snapshot::SnapshotLoader::inspect(target).expect_err(
+            "public SnapshotLoader::inspect must still refuse DB/SHM after Storage::connection() extraction",
+        );
+        assert!(
+            err.to_string().contains("active Engram database"),
+            "expected active-database refusal for {}, got: {err}",
+            target.display()
+        );
+    }
+
+    // Foreign process open/close + subsequent commit via extracted Connection must survive.
+    run_child(&db_path, "touch");
+    extracted_conn
+        .execute("INSERT INTO g1_probe (value) VALUES ('after-inspect')", [])
+        .expect("commit via extracted Storage Connection");
+    assert_eq!(
+        count_in_fresh_process(&db_path),
+        2,
+        "commit after public inspect on extracted Storage Connection must survive foreign open/close"
+    );
+    assert!(
+        std::path::Path::new(&format!("{}-wal", db_path.display())).exists(),
+        "live WAL for extracted Storage Connection must survive"
+    );
+    drop(extracted_conn);
+}
+
 // ── MCP tools that take caller-controlled paths ─────────────────────────────
 
 mod mcp_paths {

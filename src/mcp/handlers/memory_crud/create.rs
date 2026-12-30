@@ -312,10 +312,31 @@ fn find_semantic_match(
 pub fn memory_create(ctx: &HandlerContext, params: Value) -> Value {
     let agent = crate::mcp::permission::extract_agent_id(&params, ctx.principal.as_ref())
         .map(str::to_owned);
-    let input: CreateMemoryInput = match serde_json::from_value(params) {
+    let authorized_workspace = match crate::mcp::permission::authorize_defaulted_workspace(
+        "memory_create",
+        &params,
+        ctx.principal.as_ref(),
+        "workspace",
+    ) {
+        Ok(ws) => Some(ws),
+        Err(denial) => {
+            if ctx.principal.is_some() {
+                return denial;
+            }
+            None
+        }
+    };
+    let mut input: CreateMemoryInput = match serde_json::from_value(params) {
         Ok(i) => i,
         Err(e) => return ToolError::invalid_params(e.to_string()).into_value(),
     };
+    if let Some(ws) = authorized_workspace {
+        input.workspace = Some(ws);
+    }
+    if input.content.trim().is_empty() {
+        return ToolError::invalid_params("Memory content cannot be empty or whitespace-only")
+            .into_value();
+    }
 
     let semantic = match find_semantic_match(ctx, agent.as_deref(), &input) {
         Ok(candidate) => candidate,
@@ -406,10 +427,28 @@ pub fn context_seed(ctx: &HandlerContext, params: Value) -> Value {
         facts: Vec<ContextSeedFact>,
     }
 
-    let input: ContextSeedInput = match serde_json::from_value(params) {
+    let authorized_workspace = match crate::mcp::permission::authorize_defaulted_workspace(
+        "context_seed",
+        &params,
+        ctx.principal.as_ref(),
+        "workspace",
+    ) {
+        Ok(ws) => Some(ws),
+        Err(denial) => {
+            if ctx.principal.is_some() {
+                return denial;
+            }
+            None
+        }
+    };
+
+    let mut input: ContextSeedInput = match serde_json::from_value(params) {
         Ok(i) => i,
         Err(e) => return json!({"error": e.to_string()}),
     };
+    if let Some(ws) = authorized_workspace {
+        input.workspace = Some(ws);
+    }
 
     if input.facts.is_empty() {
         return json!({"error": "facts must have at least 1 item"});
@@ -638,10 +677,15 @@ pub fn memory_create_daily(ctx: &HandlerContext, params: Value) -> Value {
         .and_then(|v| v.as_i64())
         .unwrap_or(86400);
 
-    let workspace = params
-        .get("workspace")
-        .and_then(|v| v.as_str())
-        .map(String::from);
+    let workspace = match crate::mcp::permission::authorize_defaulted_workspace(
+        "memory_create_daily",
+        &params,
+        ctx.principal.as_ref(),
+        "workspace",
+    ) {
+        Ok(ws) => Some(ws),
+        Err(denial) => return denial,
+    };
 
     let input = CreateMemoryInput {
         content,
@@ -664,7 +708,7 @@ pub fn memory_create_daily(ctx: &HandlerContext, params: Value) -> Value {
     };
 
     ctx.storage
-        .with_connection(|conn| {
+        .with_transaction(|conn| {
             let memory = create_memory(conn, &input)?;
             Ok(json!(memory))
         })
@@ -712,10 +756,15 @@ pub fn memory_create_episodic(ctx: &HandlerContext, params: Value) -> Value {
         .get("importance")
         .and_then(|v| v.as_f64())
         .map(|f| f as f32);
-    let workspace = params
-        .get("workspace")
-        .and_then(|v| v.as_str())
-        .map(String::from);
+    let workspace = match crate::mcp::permission::authorize_defaulted_workspace(
+        "memory_create_episodic",
+        &params,
+        ctx.principal.as_ref(),
+        "workspace",
+    ) {
+        Ok(ws) => Some(ws),
+        Err(denial) => return denial,
+    };
 
     let input = CreateMemoryInput {
         content,
@@ -776,10 +825,15 @@ pub fn memory_create_procedural(ctx: &HandlerContext, params: Value) -> Value {
         .get("importance")
         .and_then(|v| v.as_f64())
         .map(|f| f as f32);
-    let workspace = params
-        .get("workspace")
-        .and_then(|v| v.as_str())
-        .map(String::from);
+    let workspace = match crate::mcp::permission::authorize_defaulted_workspace(
+        "memory_create_procedural",
+        &params,
+        ctx.principal.as_ref(),
+        "workspace",
+    ) {
+        Ok(ws) => Some(ws),
+        Err(denial) => return denial,
+    };
 
     let input = CreateMemoryInput {
         content,
@@ -820,11 +874,20 @@ pub fn memory_create_section(ctx: &HandlerContext, params: Value) -> Value {
     let content = params.get("content").and_then(|v| v.as_str()).unwrap_or("");
     let parent_id = params.get("parent_id").and_then(|v| v.as_i64());
     let level = params.get("level").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
-    let workspace = params.get("workspace").and_then(|v| v.as_str());
+    let workspace = match crate::mcp::permission::authorize_defaulted_workspace(
+        "memory_create_section",
+        &params,
+        ctx.principal.as_ref(),
+        "workspace",
+    ) {
+        Ok(ws) => ws,
+        Err(denial) => return denial,
+    };
 
     ctx.storage
         .with_connection(|conn| {
-            let memory = create_section_memory(conn, title, content, parent_id, level, workspace)?;
+            let memory =
+                create_section_memory(conn, title, content, parent_id, level, Some(&workspace))?;
             Ok(json!(memory))
         })
         .unwrap_or_else(|e| ToolError::from(e).into_value())

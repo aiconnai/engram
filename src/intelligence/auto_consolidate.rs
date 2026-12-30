@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
@@ -305,11 +305,13 @@ pub fn run_consolidation(
 
     if action_budget > 0 && policy.summarize_age_days > 0 {
         use crate::search::utility::UtilityTracker;
-        let cutoff = Utc::now() - Duration::days(policy.summarize_age_days);
+        let cutoff =
+            crate::storage::queries::cutoff_days_ago(Utc::now(), policy.summarize_age_days)?;
+        let list_limit = i64::try_from(action_budget.saturating_mul(10)).unwrap_or(i64::MAX);
         let candidates: Vec<crate::types::Memory> = storage.with_connection(|conn| {
             let opts = ListOptions {
                 workspace: Some(workspace.to_string()),
-                limit: Some((action_budget * 10) as i64),
+                limit: Some(list_limit),
                 ..Default::default()
             };
             let memories = list_memories(conn, &opts)?;

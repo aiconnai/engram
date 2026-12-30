@@ -34,55 +34,50 @@ impl From<LangfuseError> for EngramError {
 /// Validate a Langfuse base URL to prevent SSRF attacks.
 ///
 /// Rules:
-/// - Must use `https://` (unless `ENGRAM_ALLOW_HTTP_INTEGRATIONS=1` is set)
-/// - Must not target loopback addresses (`127.0.0.1`, `::1`, `localhost`)
-/// - Must not target link-local addresses (`169.254.x.x`)
+/// - Must parse as a valid URL with `https://` (or `http://` only when `ENGRAM_ALLOW_HTTP_INTEGRATIONS=1`)
+/// - Must not embed userinfo (`user:pass@`), query string, or fragment
+/// - Must not target loopback (`127.0.0.0/8`, `::1`, `localhost`, `*.localhost`),
+///   private/internal RFC1918/ULA/CGNAT ranges, link-local/cloud metadata
+///   (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, `metadata.google.internal`),
+///   IPv4-mapped/IPv4-compatible/NAT64 IPv6 equivalents, or unspecified/multicast/broadcast addresses.
 pub fn validate_base_url(url: &str) -> Result<()> {
     let allow_http = std::env::var("ENGRAM_ALLOW_HTTP_INTEGRATIONS")
         .map(|v| v == "1")
         .unwrap_or(false);
 
-    if !allow_http && !url.starts_with("https://") {
+    validate_base_url_with_policy(url, allow_http)
+}
+
+fn validate_base_url_with_policy(url: &str, allow_http: bool) -> Result<()> {
+    crate::http_client::validate_outbound_url(
+        url,
+        crate::http_client::DestinationPolicy::PublicOnly,
+        allow_http,
+        "LANGFUSE_BASE_URL",
+    )
+    .map(|_| ())
+}
+
+pub(crate) fn validate_trace_id(raw: &str) -> Result<&str> {
+    let id = raw.trim();
+    if id.is_empty() || id.len() > 128 {
         return Err(EngramError::InvalidInput(
-            "LANGFUSE_BASE_URL must use https:// scheme".to_string(),
+            "trace_id must be a non-empty identifier up to 128 characters".to_string(),
         ));
     }
-
-    // Extract the host portion for IP/hostname checks.
-    // Strip scheme prefix (http:// or https://).
-    let after_scheme = url.find("://").map(|i| &url[i + 3..]).unwrap_or(url);
-
-    // Take only up to the first '/' or end of string (removes path).
-    let host_port = after_scheme.split('/').next().unwrap_or(after_scheme);
-
-    // Strip port if present (handle [::1]:8080 too).
-    let host = if host_port.starts_with('[') {
-        // IPv6 bracketed: [::1] or [::1]:port
-        host_port
-            .trim_start_matches('[')
-            .split(']')
-            .next()
-            .unwrap_or(host_port)
-    } else {
-        // IPv4 or hostname: 127.0.0.1:8080 or localhost:3000
-        host_port.split(':').next().unwrap_or(host_port)
-    };
-
-    // Reject loopback.
-    if host == "localhost" || host == "127.0.0.1" || host == "::1" {
-        return Err(EngramError::InvalidInput(format!(
-            "LANGFUSE_BASE_URL must not target loopback address: {host}"
-        )));
-    }
-
-    // Reject link-local (169.254.0.0/16).
-    if host.starts_with("169.254.") {
+    if id == "."
+        || id == ".."
+        || id.contains("..")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
         return Err(EngramError::InvalidInput(
-            "LANGFUSE_BASE_URL must not target link-local address (169.254.x.x)".to_string(),
+            "trace_id may contain only ASCII letters, digits, '.', '-', and '_' without '.' or '..' segments"
+                .to_string(),
         ));
     }
-
-    Ok(())
+    Ok(id)
 }
 
 /// Langfuse configuration
@@ -94,24 +89,53 @@ pub struct LangfuseConfig {
 }
 
 impl LangfuseConfig {
-    /// Create config from environment variables.
+    /// Fallible configuration loader from environment variables.
     ///
-    /// Returns `None` if required keys are missing.
-    /// Panics if `LANGFUSE_BASE_URL` is set to an unsafe value (loopback, link-local, or non-https).
-    /// Use `ENGRAM_ALLOW_HTTP_INTEGRATIONS=1` to permit `http://` in development only.
-    pub fn from_env() -> Option<Self> {
-        let public_key = std::env::var("LANGFUSE_PUBLIC_KEY").ok()?;
-        let secret_key = std::env::var("LANGFUSE_SECRET_KEY").ok()?;
+    /// Returns `Ok(None)` when required credentials are unset, or `Err` when
+    /// `LANGFUSE_BASE_URL` fails SSRF validation. Never panics.
+    pub(crate) fn try_from_env() -> Result<Option<Self>> {
+        let Some(public_key) = std::env::var("LANGFUSE_PUBLIC_KEY").ok() else {
+            return Ok(None);
+        };
+        let Some(secret_key) = std::env::var("LANGFUSE_SECRET_KEY").ok() else {
+            return Ok(None);
+        };
         let base_url = std::env::var("LANGFUSE_BASE_URL")
             .unwrap_or_else(|_| "https://cloud.langfuse.com".to_string());
 
-        validate_base_url(&base_url).expect("LANGFUSE_BASE_URL failed security validation");
+        Self::try_from_parts(public_key, secret_key, base_url).map(Some)
+    }
 
-        Some(Self {
+    pub(crate) fn try_from_parts(
+        public_key: String,
+        secret_key: String,
+        base_url: String,
+    ) -> Result<Self> {
+        validate_base_url(&base_url)?;
+        Ok(Self {
             public_key,
             secret_key,
             base_url,
         })
+    }
+
+    /// Create config from environment variables.
+    ///
+    /// Returns `None` if required keys are missing or `LANGFUSE_BASE_URL`
+    /// fails security validation (logging a warning rather than panicking).
+    /// Use `ENGRAM_ALLOW_HTTP_INTEGRATIONS=1` to permit `http://` in development only.
+    pub fn from_env() -> Option<Self> {
+        match Self::try_from_env() {
+            Ok(config) => config,
+            Err(e) => {
+                tracing::warn!(
+                    target = "engram::integrations::langfuse",
+                    error = %crate::observability::redact::redacted(&e),
+                    "Ignoring invalid LANGFUSE_BASE_URL configuration"
+                );
+                None
+            }
+        }
     }
 }
 
@@ -221,33 +245,82 @@ pub enum PatternType {
     WorkflowPattern,
 }
 
+const MAX_LANGFUSE_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LANGFUSE_ERROR_BODY_BYTES: usize = 64 * 1024;
+
 /// Langfuse API client
 pub struct LangfuseClient {
-    client: reqwest::Client,
+    /// Fallible validated client (`Ok` only when `config.base_url` passed SSRF checks and
+    /// `try_validated_client` succeeded with `Policy::none()`, DNS resolver, and timeouts).
+    client: std::result::Result<reqwest::Client, String>,
     config: LangfuseConfig,
 }
 
 impl LangfuseClient {
-    /// Create a new Langfuse client
-    pub fn new(config: LangfuseConfig) -> Self {
-        Self {
-            client: crate::http_client::loopback_safe_client(),
+    /// Fallible constructor enforcing SSRF validation, connection-time DNS checking,
+    /// `redirect::Policy::none()`, and bounded timeouts with zero insecure fallback.
+    pub(crate) fn try_new(config: LangfuseConfig) -> Result<Self> {
+        validate_base_url(&config.base_url)?;
+        let client = crate::http_client::try_validated_client(
+            crate::http_client::DestinationPolicy::PublicOnly,
+            None,
+        )?;
+        Ok(Self {
+            client: Ok(client),
             config,
-        }
+        })
+    }
+
+    /// Create a new Langfuse client.
+    ///
+    /// Enforces `validate_base_url` and fail-closed client construction (redirects disabled,
+    /// DNS-validated, bounded timeouts). If validation or client construction fails, all
+    /// requests fail closed with `LangfuseError::ConnectionError` without opening a socket.
+    pub fn new(config: LangfuseConfig) -> Self {
+        let client = match validate_base_url(&config.base_url) {
+            Ok(()) => crate::http_client::try_validated_client(
+                crate::http_client::DestinationPolicy::PublicOnly,
+                None,
+            )
+            .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        Self { client, config }
     }
 
     /// Create client from environment variables
     pub fn from_env() -> Option<Self> {
-        LangfuseConfig::from_env().map(Self::new)
+        LangfuseConfig::from_env().and_then(|cfg| Self::try_new(cfg).ok())
+    }
+
+    fn validated_client(&self) -> Result<&reqwest::Client> {
+        self.client
+            .as_ref()
+            .map_err(|e| LangfuseError::ConnectionError(e.clone()).into())
+    }
+
+    fn build_endpoint_url(&self, segments: &[&str]) -> Result<reqwest::Url> {
+        let mut url = reqwest::Url::parse(self.config.base_url.trim_end_matches('/'))
+            .map_err(|e| EngramError::InvalidInput(format!("Invalid LANGFUSE_BASE_URL: {e}")))?;
+        {
+            let mut path = url.path_segments_mut().map_err(|_| {
+                EngramError::InvalidInput("LANGFUSE_BASE_URL cannot be a base URL".to_string())
+            })?;
+            path.pop_if_empty();
+            for seg in segments {
+                path.push(seg);
+            }
+        }
+        Ok(url)
     }
 
     /// Test connection to Langfuse
     pub async fn test_connection(&self) -> Result<bool> {
-        let url = format!("{}/api/public/health", self.config.base_url);
+        let client = self.validated_client()?;
+        let url = self.build_endpoint_url(&["api", "public", "health"])?;
 
-        let response = self
-            .client
-            .get(&url)
+        let response = client
+            .get(url)
             .send()
             .await
             .map_err(|e| LangfuseError::ConnectionError(e.to_string()))?;
@@ -257,15 +330,16 @@ impl LangfuseClient {
 
     /// Fetch traces since a given timestamp
     pub async fn fetch_traces(&self, since: DateTime<Utc>, limit: usize) -> Result<Vec<Trace>> {
-        let url = format!("{}/api/public/traces", self.config.base_url);
+        let client = self.validated_client()?;
+        let url = self.build_endpoint_url(&["api", "public", "traces"])?;
+        let bounded_limit = limit.clamp(1, 1000);
 
-        let response = self
-            .client
-            .get(&url)
+        let response = client
+            .get(url)
             .basic_auth(&self.config.public_key, Some(&self.config.secret_key))
             .query(&[
                 ("fromTimestamp", since.to_rfc3339()),
-                ("limit", limit.to_string()),
+                ("limit", bounded_limit.to_string()),
             ])
             .send()
             .await
@@ -281,7 +355,7 @@ impl LangfuseClient {
 
         if !response.status().is_success() {
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
+            let body = read_error_body(response).await;
             return Err(LangfuseError::ApiError(format!("Status {}: {}", status, body)).into());
         }
 
@@ -290,9 +364,11 @@ impl LangfuseClient {
             data: Vec<Trace>,
         }
 
-        let trace_response: TraceResponse = response
-            .json()
-            .await
+        let raw =
+            crate::http_client::read_response_body_bounded(response, MAX_LANGFUSE_RESPONSE_BYTES)
+                .await
+                .map_err(|e| LangfuseError::ApiError(e.to_string()))?;
+        let trace_response: TraceResponse = serde_json::from_slice(&raw)
             .map_err(|e| LangfuseError::ApiError(format!("Failed to parse response: {}", e)))?;
 
         Ok(trace_response.data)
@@ -300,11 +376,12 @@ impl LangfuseClient {
 
     /// Fetch generations for a specific trace
     pub async fn fetch_generations(&self, trace_id: &str) -> Result<Vec<TraceGeneration>> {
-        let url = format!("{}/api/public/observations", self.config.base_url);
+        let client = self.validated_client()?;
+        let trace_id = validate_trace_id(trace_id)?;
+        let url = self.build_endpoint_url(&["api", "public", "observations"])?;
 
-        let response = self
-            .client
-            .get(&url)
+        let response = client
+            .get(url)
             .basic_auth(&self.config.public_key, Some(&self.config.secret_key))
             .query(&[("traceId", trace_id), ("type", "GENERATION")])
             .send()
@@ -313,7 +390,7 @@ impl LangfuseClient {
 
         if !response.status().is_success() {
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
+            let body = read_error_body(response).await;
             return Err(LangfuseError::ApiError(format!("Status {}: {}", status, body)).into());
         }
 
@@ -322,9 +399,11 @@ impl LangfuseClient {
             data: Vec<TraceGeneration>,
         }
 
-        let gen_response: GenerationResponse = response
-            .json()
-            .await
+        let raw =
+            crate::http_client::read_response_body_bounded(response, MAX_LANGFUSE_RESPONSE_BYTES)
+                .await
+                .map_err(|e| LangfuseError::ApiError(e.to_string()))?;
+        let gen_response: GenerationResponse = serde_json::from_slice(&raw)
             .map_err(|e| LangfuseError::ApiError(format!("Failed to parse response: {}", e)))?;
 
         Ok(gen_response.data)
@@ -332,11 +411,12 @@ impl LangfuseClient {
 
     /// Fetch a single trace by ID
     pub async fn fetch_trace(&self, trace_id: &str) -> Result<Option<Trace>> {
-        let url = format!("{}/api/public/traces/{}", self.config.base_url, trace_id);
+        let client = self.validated_client()?;
+        let trace_id = validate_trace_id(trace_id)?;
+        let url = self.build_endpoint_url(&["api", "public", "traces", trace_id])?;
 
-        let response = self
-            .client
-            .get(&url)
+        let response = client
+            .get(url)
             .basic_auth(&self.config.public_key, Some(&self.config.secret_key))
             .send()
             .await
@@ -348,16 +428,27 @@ impl LangfuseClient {
 
         if !response.status().is_success() {
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
+            let body = read_error_body(response).await;
             return Err(LangfuseError::ApiError(format!("Status {}: {}", status, body)).into());
         }
 
-        let trace: Trace = response
-            .json()
-            .await
+        let raw =
+            crate::http_client::read_response_body_bounded(response, MAX_LANGFUSE_RESPONSE_BYTES)
+                .await
+                .map_err(|e| LangfuseError::ApiError(e.to_string()))?;
+        let trace: Trace = serde_json::from_slice(&raw)
             .map_err(|e| LangfuseError::ApiError(format!("Failed to parse response: {}", e)))?;
 
         Ok(Some(trace))
+    }
+}
+
+async fn read_error_body(response: reqwest::Response) -> String {
+    match crate::http_client::read_response_body_bounded(response, MAX_LANGFUSE_ERROR_BODY_BYTES)
+        .await
+    {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).chars().take(1000).collect(),
+        Err(e) => format!("<error body unavailable: {e}>"),
     }
 }
 
@@ -576,6 +667,75 @@ mod tests {
     fn test_validate_base_url_accepts_custom_https() {
         let result = validate_base_url("https://api.langfuse.com");
         assert!(result.is_ok(), "custom https URL must be accepted");
+    }
+
+    #[test]
+    fn test_validate_base_url_blocks_ssrf_bypass_variants() {
+        let blocked = [
+            "https://127.0.0.2/api",
+            "https://127.255.255.254/api",
+            "https://[::ffff:127.0.0.1]/api",
+            "https://[::ffff:169.254.169.254]/latest/meta-data",
+            "https://[fe80::1]/api",
+            "https://[fd00:ec2::254]/latest/meta-data",
+            "https://10.0.0.1/api",
+            "https://172.16.0.1/api",
+            "https://192.168.1.1/api",
+            "https://100.64.0.1/api",
+            "https://0.0.0.0/api",
+            "https://2130706433/api",
+            "https://sub.localhost/api",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://user:pass@cloud.langfuse.com",
+            "https://cloud.langfuse.com?redirect=http://127.0.0.1",
+            "file:///etc/passwd",
+        ];
+        for url in blocked {
+            assert!(
+                validate_base_url(url).is_err(),
+                "expected SSRF URL to be rejected: {url}"
+            );
+        }
+        // Even with allow_http = true, non-http(s) schemes and private/metadata hosts remain blocked.
+        assert!(validate_base_url_with_policy("file:///etc/passwd", true).is_err());
+        assert!(validate_base_url_with_policy("http://127.0.0.2", true).is_err());
+        assert!(validate_base_url_with_policy("http://cloud.langfuse.com", true).is_ok());
+    }
+
+    #[test]
+    fn test_try_from_parts_returns_err_without_panicking() {
+        let err = LangfuseConfig::try_from_parts(
+            "pk-test".to_string(),
+            "sk-test".to_string(),
+            "https://127.0.0.2".to_string(),
+        )
+        .expect_err("unsafe base_url must return Err rather than panicking");
+        assert!(matches!(err, EngramError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn test_langfuse_client_new_fails_closed_on_invalid_config() {
+        let client = LangfuseClient::new(LangfuseConfig {
+            public_key: "pk".to_string(),
+            secret_key: "sk".to_string(),
+            base_url: "https://127.0.0.1".to_string(),
+        });
+        assert!(client.test_connection().await.is_err());
+        assert!(client.fetch_trace("trace-1").await.is_err());
+    }
+
+    #[test]
+    fn test_validate_trace_id_rejects_path_traversal_and_dots() {
+        assert_eq!(
+            validate_trace_id("trace_123-abc.1").unwrap(),
+            "trace_123-abc.1"
+        );
+        for bad in ["", ".", "..", "../admin", "a/b", "id?x=1", "id#frag"] {
+            assert!(
+                validate_trace_id(bad).is_err(),
+                "expected invalid trace_id to be rejected: {bad:?}"
+            );
+        }
     }
 
     // ── existing tests ────────────────────────────────────────────────────────

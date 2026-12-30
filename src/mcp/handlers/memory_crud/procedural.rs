@@ -22,7 +22,15 @@ pub fn memory_get_timeline(ctx: &HandlerContext, params: Value) -> Value {
                 .ok()
                 .map(|dt| dt.with_timezone(&chrono::Utc))
         });
-    let workspace = params.get("workspace").and_then(|v| v.as_str());
+    let workspace = match crate::mcp::permission::authorize_effective_workspace(
+        "memory_get_timeline",
+        &params,
+        ctx.principal.as_ref(),
+        "workspace",
+    ) {
+        Ok(ws) => ws,
+        Err(denial) => return denial,
+    };
     let tags: Option<Vec<String>> = params.get("tags").and_then(|v| v.as_array()).map(|arr| {
         arr.iter()
             .filter_map(|v| v.as_str().map(String::from))
@@ -36,7 +44,7 @@ pub fn memory_get_timeline(ctx: &HandlerContext, params: Value) -> Value {
                 conn,
                 start_time,
                 end_time,
-                workspace,
+                workspace.as_deref(),
                 tags.as_deref(),
                 limit,
             )?;
@@ -49,7 +57,15 @@ pub fn memory_get_procedures(ctx: &HandlerContext, params: Value) -> Value {
     use crate::storage::queries::get_procedural_memories;
 
     let trigger_pattern = params.get("trigger_pattern").and_then(|v| v.as_str());
-    let workspace = params.get("workspace").and_then(|v| v.as_str());
+    let workspace = match crate::mcp::permission::authorize_effective_workspace(
+        "memory_get_procedures",
+        &params,
+        ctx.principal.as_ref(),
+        "workspace",
+    ) {
+        Ok(ws) => ws,
+        Err(denial) => return denial,
+    };
     let min_success_rate = params
         .get("min_success_rate")
         .and_then(|v| v.as_f64())
@@ -58,8 +74,13 @@ pub fn memory_get_procedures(ctx: &HandlerContext, params: Value) -> Value {
 
     ctx.storage
         .with_connection(|conn| {
-            let memories =
-                get_procedural_memories(conn, trigger_pattern, workspace, min_success_rate, limit)?;
+            let memories = get_procedural_memories(
+                conn,
+                trigger_pattern,
+                workspace.as_deref(),
+                min_success_rate,
+                limit,
+            )?;
             Ok(json!(memories))
         })
         .unwrap_or_else(|e| json!({"error": e.to_string()}))

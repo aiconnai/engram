@@ -204,7 +204,7 @@ impl DreamPipeline {
 
         // 3. Stage 3: Knowledge Graph Topology Optimization
         let edges_pruned = if config.enable_graph_optimization {
-            Self::stage_graph_optimization(storage, config, &mut details)?
+            Self::stage_graph_optimization(storage, workspace, config, &mut details)?
         } else {
             0
         };
@@ -481,6 +481,7 @@ impl DreamPipeline {
 
     fn stage_graph_optimization(
         storage: &Storage,
+        workspace: &str,
         config: &DreamPipelineConfig,
         details: &mut Vec<String>,
     ) -> Result<usize> {
@@ -491,15 +492,23 @@ impl DreamPipeline {
         });
 
         let pruned = if !config.dry_run {
+            let min_age_days = u32::try_from(config.graph_prune_min_age_days).map_err(|_| {
+                crate::error::EngramError::InvalidInput(format!(
+                    "graph_prune_min_age_days must be non-negative and fit u32, got {}",
+                    config.graph_prune_min_age_days
+                ))
+            })?;
             storage.with_transaction(|conn| {
                 let count =
-                    tracker.weaken_unused(conn, 0.1, config.graph_prune_min_age_days as u32)?;
-                // Remove any orphaned cross references whose source or target memories no longer exist
+                    tracker.weaken_unused_in_workspace(conn, workspace, 0.1, min_age_days)?;
+                // Remove orphaned cross-references attached to `workspace` whose other endpoint no longer exists.
                 conn.execute(
-                    "DELETE FROM crossrefs 
-                     WHERE from_id NOT IN (SELECT id FROM memories)
-                        OR to_id NOT IN (SELECT id FROM memories)",
-                    [],
+                    "DELETE FROM crossrefs
+                     WHERE (from_id NOT IN (SELECT id FROM memories)
+                            AND to_id IN (SELECT id FROM memories WHERE workspace = ?1))
+                        OR (to_id NOT IN (SELECT id FROM memories)
+                            AND from_id IN (SELECT id FROM memories WHERE workspace = ?1))",
+                    params![workspace],
                 )?;
                 Ok(count)
             })?
@@ -750,6 +759,93 @@ mod tests {
         assert_eq!(extract_procedural_lesson("ẞ fix: é"), None); // < 20 bytes
         assert!(
             extract_procedural_lesson("\u{202e}\u{200d} lesson: \u{0}ééé tail tail tail").is_some()
+        );
+    }
+
+    #[test]
+    fn dream_pipeline_graph_optimization_is_scoped_per_workspace_and_decays_once_in_run_all() {
+        let storage = Storage::open_in_memory().expect("storage");
+        let (a1, a2, b1, b2) = storage
+            .with_transaction(|conn| {
+                let mk = |content: &str, ws: &str| {
+                    create_memory(
+                        conn,
+                        &CreateMemoryInput {
+                            content: content.to_string(),
+                            workspace: Some(ws.to_string()),
+                            ..Default::default()
+                        },
+                    )
+                    .map(|m| m.id)
+                };
+                let a1 = mk("workspace alpha first", "ws_alpha")?;
+                let a2 = mk("workspace alpha second", "ws_alpha")?;
+                let b1 = mk("workspace beta first", "ws_beta")?;
+                let b2 = mk("workspace beta second", "ws_beta")?;
+                let old_ts = "2020-01-01T00:00:00.000Z";
+                conn.execute(
+                    "INSERT INTO coactivation_edges (from_id, to_id, strength, coactivation_count, last_coactivated)
+                     VALUES (?1, ?2, 1.0, 1, ?3), (?4, ?5, 1.0, 1, ?3)",
+                    params![a1.min(a2), a1.max(a2), old_ts, b1.min(b2), b1.max(b2)],
+                )?;
+                Ok((a1.min(a2), a1.max(a2), b1.min(b2), b1.max(b2)))
+            })
+            .expect("seed");
+
+        let config = DreamPipelineConfig {
+            enable_procedural_distillation: false,
+            enable_deduplication: false,
+            enable_graph_optimization: true,
+            enable_thematic_digest: false,
+            graph_prune_min_age_days: 1,
+            dry_run: false,
+            ..Default::default()
+        };
+
+        // 1. Running for ws_alpha must NOT touch ws_beta
+        DreamPipeline::run_workspace(&storage, "ws_alpha", &config).expect("run ws_alpha");
+        let (sa, sb): (f64, f64) = storage
+            .with_connection(|conn| {
+                let sa = conn.query_row(
+                    "SELECT strength FROM coactivation_edges WHERE from_id=?1 AND to_id=?2",
+                    params![a1, a2],
+                    |r| r.get(0),
+                )?;
+                let sb = conn.query_row(
+                    "SELECT strength FROM coactivation_edges WHERE from_id=?1 AND to_id=?2",
+                    params![b1, b2],
+                    |r| r.get(0),
+                )?;
+                Ok((sa, sb))
+            })
+            .expect("query after single workspace");
+        assert!((sa - 0.9).abs() < 1e-6, "ws_alpha should decay once: {sa}");
+        assert!((sb - 1.0).abs() < 1e-6, "ws_beta must be untouched: {sb}");
+
+        // 2. run_all must decay each workspace exactly once (not N times)
+        DreamPipeline::run_all(&storage, &config).expect("run_all");
+        let (sa2, sb2): (f64, f64) = storage
+            .with_connection(|conn| {
+                let sa = conn.query_row(
+                    "SELECT strength FROM coactivation_edges WHERE from_id=?1 AND to_id=?2",
+                    params![a1, a2],
+                    |r| r.get(0),
+                )?;
+                let sb = conn.query_row(
+                    "SELECT strength FROM coactivation_edges WHERE from_id=?1 AND to_id=?2",
+                    params![b1, b2],
+                    |r| r.get(0),
+                )?;
+                Ok((sa, sb))
+            })
+            .expect("query after run_all");
+        assert!(
+            (sa2 - 0.81).abs() < 1e-6,
+            "ws_alpha should decay once more (0.9 * 0.9 = 0.81), got {sa2}"
+        );
+        assert!(
+            (sb2 - 0.9).abs() < 1e-6,
+            "ws_beta should decay once (1.0 * 0.9 = 0.9), got {sb2}"
         );
     }
 }

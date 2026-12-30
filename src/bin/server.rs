@@ -861,10 +861,16 @@ impl BackgroundSupervisor {
     }
 
     fn shutdown_and_drain(&mut self, timeout: std::time::Duration) -> ShutdownDrainReport {
+        let deadline = std::time::Instant::now() + timeout;
         self.token.initiate();
+        // Signal the on-demand auto-consolidator concurrently with supervised
+        // workers (non-blocking zero-timeout kick) so a slow worker cannot starve
+        // an otherwise idle consolidator out of finishing before the deadline.
+        let _ = engram::mcp::handlers::auto_consolidate::shutdown_auto_consolidator_scheduler(
+            std::time::Duration::ZERO,
+        );
         let total = self.workers.len();
         if total > 0 {
-            let deadline = std::time::Instant::now() + timeout;
             let (lock, cvar) = &*self.done_notify;
             let mut completed = lock.lock().unwrap_or_else(|e| e.into_inner());
             while *completed < total {
@@ -884,6 +890,17 @@ impl BackgroundSupervisor {
         }
 
         let mut has_live_local_writer = false;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if !engram::mcp::handlers::auto_consolidate::shutdown_auto_consolidator_scheduler(remaining)
+        {
+            tracing::warn!(
+                worker = "auto-consolidator",
+                mutates_local_storage = true,
+                "On-demand auto-consolidator scheduler did not finish before shutdown deadline"
+            );
+            has_live_local_writer = true;
+        }
+
         for worker in self.workers.drain(..) {
             if worker.done.load(std::sync::atomic::Ordering::SeqCst) {
                 if worker.handle.join().is_err() {

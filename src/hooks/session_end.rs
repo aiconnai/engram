@@ -400,4 +400,57 @@ mod tests {
         assert!(!outcome.contains("do not persist this as policy"));
         assert!(outcome.contains("hidden_facts_written"));
     }
+
+    #[test]
+    fn policy_summary_only_emits_summary_without_enqueueing_pending_injection() {
+        let storage = Storage::open_in_memory().unwrap();
+        let handler = SessionEndHandler::policy_summary_only(storage.clone());
+        let mut c = ctx("sess-policy-only", "ws-policy");
+        c.metadata.insert(
+            "notes".to_string(),
+            serde_json::json!("private session handoff note"),
+        );
+
+        let result = handler
+            .handle(LifecycleHook::SessionEnd, &c)
+            .expect("handle policy_summary_only");
+        assert!(matches!(result, HookResult::Continue));
+
+        let queued = storage
+            .with_connection(|conn| pending_count(conn, "ws-policy"))
+            .unwrap();
+        assert_eq!(
+            queued, 0,
+            "policy_summary_only must not enqueue rows into pending_injections"
+        );
+
+        let (count, params_json, outcome): (i64, String, String) = storage
+            .with_connection(|conn| {
+                let row = conn.query_row(
+                    "SELECT COUNT(*), COALESCE(MAX(params), '{}'), COALESCE(MAX(outcome), '{}')
+                     FROM enrichment_events
+                     WHERE event_type = 'memory_policy_session_end'
+                       AND memory_id IS NULL
+                       AND workspace = 'ws-policy'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                Ok(row)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+        let parsed_params: serde_json::Value = serde_json::from_str(&params_json).unwrap();
+        assert_eq!(parsed_params["has_notes"], true);
+        assert!(
+            !params_json.contains("private session handoff note"),
+            "params must not leak raw session notes"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&outcome).unwrap();
+        assert_eq!(parsed["queued_next_session_payload"], false);
+        assert_eq!(parsed["hidden_facts_written"], false);
+        assert!(
+            !outcome.contains("private session handoff note"),
+            "outcome must not leak raw session notes"
+        );
+    }
 }

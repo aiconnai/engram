@@ -121,13 +121,13 @@ hooks = []
 dream-phase = []
 
 # Ollama local embedding backend
-ollama = []
+ollama = ["http-client"]
 
 # Cohere embedding backend
-cohere = []
+cohere = ["http-client"]
 
 # Voyage AI embedding backend
-voyage = []
+voyage = ["http-client"]
 
 # Local sentence-transformer embedding backend
 local-embeddings = ["onnx-embed"]
@@ -162,7 +162,7 @@ advanced-graph = []
 # Autonomous agent: full agentic loop combining all advanced capabilities
 autonomous-agent = ["compression", "agentic-evolution", "advanced-graph"]
 
-snapshot = ["dep:zip", "dep:aes-gcm", "dep:ed25519-dalek"]
+snapshot = ["dep:zip", "dep:aes-gcm", "dep:ed25519-dalek", "dep:zeroize"]
 
 attestation = ["dep:ed25519-dalek"]
 

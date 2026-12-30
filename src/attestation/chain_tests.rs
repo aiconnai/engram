@@ -681,3 +681,74 @@ fn test_legacy_v1_record_verification_and_mixed_chain() {
         other => panic!("expected Valid chain for mixed v1/v2 records, got {other:?}"),
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn test_read_bounded_for_attestation_rejects_symlinks_fifos_and_active_sqlite() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let regular = dir.path().join("regular.bin");
+    std::fs::write(&regular, b"attested payload").expect("write regular");
+
+    let ok = super::read_bounded_for_attestation(&regular, None).expect("regular file allowed");
+    assert_eq!(ok, b"attested payload");
+
+    let link = dir.path().join("link.bin");
+    symlink(&regular, &link).expect("symlink");
+    assert!(
+        super::read_bounded_for_attestation(&link, None).is_err(),
+        "read_bounded_for_attestation must reject symlinks"
+    );
+
+    let hard = dir.path().join("hard.bin");
+    std::fs::hard_link(&regular, &hard).expect("hard link regular");
+    assert!(
+        super::read_bounded_for_attestation(&hard, None).is_err(),
+        "read_bounded_for_attestation must reject hardlinks on read"
+    );
+
+    let fifo = dir.path().join("pipe.fifo");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed");
+    assert!(
+        super::read_bounded_for_attestation(&fifo, None).is_err(),
+        "read_bounded_for_attestation must reject FIFOs non-blockingly"
+    );
+
+    // Storage-aware and process-wide active SQLite artifact guard must refuse live DB & hardlinks.
+    let db_path = dir.path().join("live.db");
+    let storage = crate::storage::Storage::open(crate::types::StorageConfig {
+        db_path: db_path.to_string_lossy().to_string(),
+        storage_mode: crate::types::StorageMode::Local,
+        cloud_uri: None,
+        encrypt_cloud: false,
+        confidence_half_life_days: 30.0,
+        auto_sync: false,
+        sync_debounce_ms: 5000,
+    })
+    .expect("open disk storage");
+    // Check single-link active DB BEFORE creating any hardlink so the `storage=None`
+    // test proves isolated process-wide registry refusal (independent of `nlink > 1`).
+    let single_link_err = super::read_bounded_for_attestation(&db_path, None)
+        .expect_err("read_bounded_for_attestation must refuse active SQLite DB via process-wide registry with storage=None");
+    assert!(
+        single_link_err
+            .to_string()
+            .contains("active Engram database"),
+        "expected active-database refusal with storage=None, got: {single_link_err}"
+    );
+    assert!(
+        super::read_bounded_for_attestation(&db_path, Some(&storage)).is_err(),
+        "read_bounded_for_attestation must refuse active SQLite DB with explicit storage"
+    );
+    let db_hard = dir.path().join("live_hard.bin");
+    std::fs::hard_link(&db_path, &db_hard).expect("hard link active db");
+    assert!(
+        super::read_bounded_for_attestation(&db_hard, Some(&storage)).is_err(),
+        "read_bounded_for_attestation must refuse hardlink to active SQLite DB"
+    );
+}

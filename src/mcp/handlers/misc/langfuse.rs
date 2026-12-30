@@ -5,8 +5,13 @@ use serde_json::{json, Value};
 use crate::mcp::handlers::HandlerContext;
 
 #[cfg(feature = "langfuse")]
+fn public_key_prefix(public_key: &str) -> String {
+    public_key.chars().take(8).collect()
+}
+
+#[cfg(feature = "langfuse")]
 pub fn langfuse_connect(ctx: &HandlerContext, params: Value) -> Value {
-    use crate::integrations::langfuse::{LangfuseClient, LangfuseConfig};
+    use crate::integrations::langfuse::{validate_base_url, LangfuseClient, LangfuseConfig};
 
     let public_key = params
         .get("public_key")
@@ -26,6 +31,13 @@ pub fn langfuse_connect(ctx: &HandlerContext, params: Value) -> Value {
         .unwrap_or("https://cloud.langfuse.com")
         .to_string();
 
+    if let Err(e) = validate_base_url(&base_url) {
+        return json!({
+            "status": "error",
+            "error": e.to_string()
+        });
+    }
+
     let (public_key, secret_key) = match (public_key, secret_key) {
         (Some(pk), Some(sk)) => (pk, sk),
         _ => {
@@ -41,7 +53,15 @@ pub fn langfuse_connect(ctx: &HandlerContext, params: Value) -> Value {
         base_url: base_url.clone(),
     };
 
-    let client = LangfuseClient::new(config);
+    let client = match LangfuseClient::try_new(config) {
+        Ok(c) => c,
+        Err(e) => {
+            return json!({
+                "status": "error",
+                "error": e.to_string()
+            });
+        }
+    };
 
     let connected = ctx
         .langfuse_runtime
@@ -51,7 +71,7 @@ pub fn langfuse_connect(ctx: &HandlerContext, params: Value) -> Value {
         Ok(true) => json!({
             "status": "connected",
             "base_url": base_url,
-            "public_key_prefix": &public_key[..8.min(public_key.len())]
+            "public_key_prefix": public_key_prefix(&public_key)
         }),
         Ok(false) => json!({
             "status": "failed",
@@ -70,11 +90,16 @@ pub fn langfuse_sync(ctx: &HandlerContext, params: Value) -> Value {
     use crate::storage::queries::{upsert_sync_task, SyncTask};
     use chrono::{Duration, Utc};
 
-    let config = match LangfuseConfig::from_env() {
-        Some(c) => c,
-        None => {
+    let config = match LangfuseConfig::try_from_env() {
+        Ok(Some(c)) => c,
+        Ok(None) => {
             return json!({
                 "error": "Langfuse not configured. Call langfuse_connect first or set environment variables."
+            });
+        }
+        Err(e) => {
+            return json!({
+                "error": format!("Invalid Langfuse configuration: {e}")
             });
         }
     };
@@ -86,17 +111,32 @@ pub fn langfuse_sync(ctx: &HandlerContext, params: Value) -> Value {
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or_else(|| Utc::now() - Duration::hours(24));
 
-    let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+    let limit = params
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(100)
+        .clamp(1, 1000);
 
-    let workspace = params
-        .get("workspace")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+    let workspace = match crate::mcp::permission::authorize_effective_workspace(
+        "langfuse_sync",
+        &params,
+        ctx.principal.as_ref(),
+        "workspace",
+    ) {
+        Ok(ws) => ws,
+        Err(denial) => return denial,
+    };
 
     let dry_run = params
         .get("dry_run")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+
+    let client = match LangfuseClient::try_new(config) {
+        Ok(c) => c,
+        Err(e) => return json!({"error": e.to_string()}),
+    };
 
     let task_id = uuid::Uuid::new_v4().to_string();
     let started_at = Utc::now().to_rfc3339();
@@ -119,8 +159,6 @@ pub fn langfuse_sync(ctx: &HandlerContext, params: Value) -> Value {
     {
         return json!({"error": format!("Failed to create sync task: {}", e)});
     }
-
-    let client = LangfuseClient::new(config);
 
     let result = ctx
         .langfuse_runtime
@@ -191,7 +229,7 @@ pub fn langfuse_sync(ctx: &HandlerContext, params: Value) -> Value {
 
                 match ctx
                     .storage
-                    .with_connection(|conn| create_memory(conn, &input))
+                    .with_transaction(|conn| create_memory(conn, &input))
                 {
                     Ok(_) => memories_created += 1,
                     Err(e) => errors.push(format!("Trace {}: {}", trace.id, e)),
@@ -276,11 +314,16 @@ pub fn langfuse_extract_patterns(ctx: &HandlerContext, params: Value) -> Value {
     use crate::integrations::langfuse::{extract_patterns, LangfuseClient, LangfuseConfig};
     use chrono::{Duration, Utc};
 
-    let config = match LangfuseConfig::from_env() {
-        Some(c) => c,
-        None => {
+    let config = match LangfuseConfig::try_from_env() {
+        Ok(Some(c)) => c,
+        Ok(None) => {
             return json!({
                 "error": "Langfuse not configured. Set LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY environment variables."
+            });
+        }
+        Err(e) => {
+            return json!({
+                "error": format!("Invalid Langfuse configuration: {e}")
             });
         }
     };
@@ -292,14 +335,22 @@ pub fn langfuse_extract_patterns(ctx: &HandlerContext, params: Value) -> Value {
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or_else(|| Utc::now() - Duration::days(7));
 
-    let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+    let limit = params
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(50)
+        .clamp(1, 1000);
 
     let min_confidence = params
         .get("min_confidence")
         .and_then(|v| v.as_f64())
         .unwrap_or(0.7);
 
-    let client = LangfuseClient::new(config);
+    let client = match LangfuseClient::try_new(config) {
+        Ok(c) => c,
+        Err(e) => return json!({"error": e.to_string()}),
+    };
 
     let result = ctx
         .langfuse_runtime
@@ -330,7 +381,10 @@ pub fn memory_from_trace(ctx: &HandlerContext, params: Value) -> Value {
     use crate::types::{CreateMemoryInput, MemoryType};
 
     let trace_id = match params.get("trace_id").and_then(|v| v.as_str()) {
-        Some(id) => id,
+        Some(id) => match crate::integrations::langfuse::validate_trace_id(id) {
+            Ok(valid) => valid,
+            Err(e) => return json!({"error": e.to_string()}),
+        },
         None => return json!({"error": "trace_id is required"}),
     };
 
@@ -347,26 +401,39 @@ pub fn memory_from_trace(ctx: &HandlerContext, params: Value) -> Value {
         _ => MemoryType::Episodic,
     };
 
-    let workspace = params
-        .get("workspace")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+    let workspace = match crate::mcp::permission::authorize_effective_workspace(
+        "memory_from_trace",
+        &params,
+        ctx.principal.as_ref(),
+        "workspace",
+    ) {
+        Ok(ws) => ws,
+        Err(denial) => return denial,
+    };
 
     let extra_tags: Vec<String> = params
         .get("tags")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
 
-    let config = match LangfuseConfig::from_env() {
-        Some(c) => c,
-        None => {
+    let config = match LangfuseConfig::try_from_env() {
+        Ok(Some(c)) => c,
+        Ok(None) => {
             return json!({
                 "error": "Langfuse not configured. Set environment variables."
             });
         }
+        Err(e) => {
+            return json!({
+                "error": format!("Invalid Langfuse configuration: {e}")
+            });
+        }
     };
 
-    let client = LangfuseClient::new(config);
+    let client = match LangfuseClient::try_new(config) {
+        Ok(c) => c,
+        Err(e) => return json!({"error": e.to_string()}),
+    };
 
     let trace_result = ctx
         .langfuse_runtime
@@ -392,7 +459,7 @@ pub fn memory_from_trace(ctx: &HandlerContext, params: Value) -> Value {
             };
 
             ctx.storage
-                .with_connection(|conn| {
+                .with_transaction(|conn| {
                     let memory = create_memory(conn, &input)?;
                     Ok(json!({
                         "id": memory.id,
@@ -465,5 +532,63 @@ mod tests {
         let langfuse = langfuse_sync_status(&ctx, json!({"task_id": langfuse_id}));
         assert_eq!(langfuse["task_id"], langfuse_id);
         assert_eq!(langfuse["status"], "running");
+    }
+
+    #[test]
+    fn langfuse_connect_rejects_ssrf_base_url_before_network() {
+        let ctx = HandlerContext {
+            storage: crate::Storage::open_in_memory().unwrap(),
+            embedder: crate::embedding::create_embedder(&crate::types::EmbeddingConfig::default())
+                .unwrap(),
+            fuzzy_engine: Arc::new(Mutex::new(crate::search::FuzzyEngine::new())),
+            search_config: crate::search::SearchConfig::default(),
+            realtime: None,
+            embedding_cache: Arc::new(crate::embedding::EmbeddingCache::default()),
+            search_cache: Arc::new(crate::search::SearchResultCache::new(
+                crate::search::AdaptiveCacheConfig::default(),
+            )),
+            hnsw_index: Arc::new(RwLock::new(crate::search::HnswIndex::new(
+                crate::search::HnswConfig::new(128, crate::search::VectorMetric::Cosine),
+            ))),
+            #[cfg(feature = "meilisearch")]
+            meili: None,
+            #[cfg(feature = "meilisearch")]
+            meili_indexer: None,
+            #[cfg(feature = "meilisearch")]
+            meili_sync_interval: 60,
+            langfuse_runtime: Arc::new(
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap(),
+            ),
+            progress_reporter: None,
+            principal: None,
+        };
+
+        for bad_url in [
+            "http://169.254.169.254/latest/meta-data",
+            "https://127.0.0.2",
+            "https://[::ffff:169.254.169.254]",
+        ] {
+            let resp = langfuse_connect(
+                &ctx,
+                json!({
+                    "public_key": "pk-test-key",
+                    "secret_key": "sk-test-key",
+                    "base_url": bad_url
+                }),
+            );
+            assert_eq!(
+                resp["status"], "error",
+                "expected SSRF rejection for {bad_url}: {resp}"
+            );
+            assert!(resp.get("error").and_then(|v| v.as_str()).is_some());
+        }
+    }
+
+    #[test]
+    fn langfuse_public_key_prefix_handles_multibyte_utf8() {
+        assert_eq!(public_key_prefix("🔑áéíóú12345"), "🔑áéíóú12");
+        assert_eq!(public_key_prefix("short"), "short");
     }
 }

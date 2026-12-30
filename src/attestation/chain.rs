@@ -34,7 +34,198 @@ pub const CURRENT_HASH_VERSION: i32 = 2;
 
 /// Maximum allowed document size (100 MB). Documents larger than this would
 /// block the thread synchronously during SHA-256 hashing.
-const MAX_DOCUMENT_BYTES: usize = 100 * 1024 * 1024;
+pub(crate) const MAX_DOCUMENT_BYTES: usize = 100 * 1024 * 1024;
+
+/// Read a regular file for attestation while enforcing `MAX_DOCUMENT_BYTES`
+/// before allocating unbounded memory, refusing active SQLite artifacts when
+/// `storage` is provided.
+///
+/// On Linux/macOS, traverses to the parent directory with `O_DIRECTORY | O_NOFOLLOW`,
+/// inspects the leaf via `statat(SYMLINK_NOFOLLOW)` (rejecting symlinks, special
+/// files, multi-link hardlinks, and active SQLite inodes before opening), opens
+/// with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`, and re-verifies `fstat`
+/// regular-file status, `nlink == 1`, and `(dev, ino)` identity on the opened
+/// descriptor. Callers that already opened and consumed a file (such as snapshot
+/// loading or document ingestion) attest those exact consumed bytes directly
+/// instead of reopening a pathname. On non-Linux/macOS targets this helper falls
+/// back to `symlink_metadata` + `File::open` with weaker concurrent-swap guarantees.
+#[allow(clippy::unnecessary_cast, dead_code)]
+pub(crate) fn read_bounded_for_attestation(
+    path: &std::path::Path,
+    storage: Option<&Storage>,
+) -> Result<Vec<u8>> {
+    use std::io::Read;
+
+    let raw_guard = crate::storage::active_artifacts::acquire_raw_path_guard(path)?;
+    if let Some(s) = storage {
+        s.refuse_active_sqlite_artifact(path)?;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{self as rfs, AtFlags, FileType, Mode, OFlags};
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        use std::path::{Component, Path};
+
+        let protected = crate::storage::active_artifacts::collect_active_protected_inodes(storage);
+
+        let file_name = path.file_name().ok_or_else(|| {
+            EngramError::InvalidInput("attestation path has no file name".to_string())
+        })?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let canon_parent = std::fs::canonicalize(parent)?;
+
+        let root_fd = rfs::openat(
+            rfs::CWD,
+            c"/",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?;
+        let mut dir = std::fs::File::from(root_fd);
+        for component in canon_parent.components() {
+            match component {
+                Component::RootDir => {}
+                Component::Normal(name) => {
+                    let cname = CString::new(name.as_bytes()).map_err(|_| {
+                        EngramError::InvalidInput("attestation path contains null byte".to_string())
+                    })?;
+                    let next = rfs::openat(
+                        &dir,
+                        &cname,
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .map_err(std::io::Error::from)?;
+                    dir = std::fs::File::from(next);
+                }
+                _ => {
+                    return Err(EngramError::InvalidInput(
+                        "attestation parent contains non-normal component".to_string(),
+                    ));
+                }
+            }
+        }
+
+        let leaf_cname = CString::new(file_name.as_bytes()).map_err(|_| {
+            EngramError::InvalidInput("attestation file name contains null byte".to_string())
+        })?;
+        let st = rfs::statat(&dir, &leaf_cname, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(std::io::Error::from)?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            return Err(EngramError::InvalidInput(
+                "attestation target must be a regular file (not a symlink or special file)"
+                    .to_string(),
+            ));
+        }
+        if st.st_nlink > 1 {
+            return Err(EngramError::InvalidInput(
+                "attestation target must not have multiple hard links".to_string(),
+            ));
+        }
+        if protected.contains(&(st.st_dev as u64, st.st_ino as u64)) {
+            return Err(EngramError::InvalidInput(
+                "refusing to attest active Engram SQLite artifact".to_string(),
+            ));
+        }
+
+        let owned_fd = rfs::openat(
+            &dir,
+            &leaf_cname,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?;
+        let file = std::fs::File::from(owned_fd);
+        let meta = file.metadata()?;
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.dev() != st.st_dev as u64
+            || meta.ino() != st.st_ino as u64
+            || protected.contains(&(meta.dev(), meta.ino()))
+        {
+            return Err(EngramError::InvalidInput(
+                "attestation target changed or is not a regular file".to_string(),
+            ));
+        }
+        let guarded = crate::storage::active_artifacts::GuardedFile::new(file, raw_guard);
+        let limit = (MAX_DOCUMENT_BYTES as u64) + 1;
+        let mut bytes = Vec::new();
+        guarded.take(limit).read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_DOCUMENT_BYTES {
+            return Err(EngramError::InvalidInput(format!(
+                "document too large for attestation (max {} bytes)",
+                MAX_DOCUMENT_BYTES
+            )));
+        }
+        Ok(bytes)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let pre_meta = std::fs::symlink_metadata(path)?;
+        if !pre_meta.file_type().is_file() {
+            return Err(EngramError::InvalidInput(
+                "attestation target must be a regular file (not a symlink or special file)"
+                    .to_string(),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let protected =
+                crate::storage::active_artifacts::collect_active_protected_inodes(storage);
+            if pre_meta.nlink() != 1 {
+                return Err(EngramError::InvalidInput(
+                    "attestation target must not have multiple hard links".to_string(),
+                ));
+            }
+            if protected.contains(&(pre_meta.dev(), pre_meta.ino())) {
+                return Err(EngramError::InvalidInput(
+                    "refusing to attest active Engram SQLite artifact".to_string(),
+                ));
+            }
+        }
+        let file = std::fs::File::open(path)?;
+        let opened = file.metadata()?;
+        if !opened.is_file() {
+            return Err(EngramError::InvalidInput(
+                "attestation target must be a regular file".to_string(),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let protected =
+                crate::storage::active_artifacts::collect_active_protected_inodes(storage);
+            if opened.nlink() != 1
+                || opened.dev() != pre_meta.dev()
+                || opened.ino() != pre_meta.ino()
+                || protected.contains(&(opened.dev(), opened.ino()))
+            {
+                return Err(EngramError::InvalidInput(
+                    "attestation target changed or is not a regular file".to_string(),
+                ));
+            }
+        }
+        let guarded = crate::storage::active_artifacts::GuardedFile::new(file, raw_guard);
+        let limit = (MAX_DOCUMENT_BYTES as u64) + 1;
+        let mut bytes = Vec::new();
+        guarded.take(limit).read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_DOCUMENT_BYTES {
+            return Err(EngramError::InvalidInput(format!(
+                "document too large for attestation (max {} bytes)",
+                MAX_DOCUMENT_BYTES
+            )));
+        }
+        Ok(bytes)
+    }
+}
 
 /// Maximum number of memory IDs per attestation record. Larger slices cause
 /// unbounded JSON serialization.
