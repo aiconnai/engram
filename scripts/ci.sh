@@ -124,6 +124,8 @@ echo "==> [5/7] Fast offline Python contract tests (blocking; mirror the require
   python3 -m unittest scripts/test_quality_candidate_consume.py
   python3 -m unittest scripts/test_check_sdk_contract_alignment.py
   python3 scripts/check-sdk-contract-alignment.py --only typescript
+  python3 -m unittest scripts/test_bench_paired_ab.py
+  python3 -m unittest scripts/test_bench_interleaved.py
 )
 
 echo "==> [6/7] WASM crate"

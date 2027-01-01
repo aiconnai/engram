@@ -182,6 +182,8 @@ jobs:
           python3 -m unittest scripts/test_quality_candidate_consume.py
           python3 -m unittest scripts/test_check_sdk_contract_alignment.py
           python3 scripts/check-sdk-contract-alignment.py --only typescript
+          python3 -m unittest scripts/test_bench_paired_ab.py
+          python3 -m unittest scripts/test_bench_interleaved.py
       # Mandatory offline harness lane (H2). Fail-closed: zero tests, skipped/not-run checks, a deleted
       # component or a missing jsonschema fail this required job. It also runs from sensors.sh (quick
       # and full) and scripts/ci.sh; doctor.sh fails if this step disappears. jsonschema makes the

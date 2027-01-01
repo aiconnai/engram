@@ -212,3 +212,129 @@ Each benchmark constructs its own dataset to control for variance:
 3. Add function-level doc comments to each `bench_*` function
 4. Run it: `cargo bench --bench your_bench`
 5. Add the baseline results to this file
+
+## Paired search measurements on Linux
+
+Use two **trusted, prebuilt** Criterion executables on one idle runner with the
+pinned toolchain. Build each revision with `cargo bench --locked --bench search
+--no-run --message-format=json` and keep the reported executables in separate
+target directories. Preserve the build logs and the output of `rustc -Vv`.
+Use the same CPU flags, lockfile and benchmark sources. To measure an earlier
+revision with phase tracing, apply only the benchmark instrumentation to it.
+
+Set `A` and `B` to the absolute executable paths and `OUT` to a directory outside
+both checkouts. Each command needs a fresh destination. Start with the control.
+
+```bash
+python3 -m unittest scripts/test_bench_paired_ab.py scripts/test_bench_interleaved.py
+python3 scripts/bench-paired-ab.py --mode aa --bin-a "$A" --output-dir "$OUT/control" --phases
+python3 scripts/bench-paired-ab.py --bin-a "$A" --bin-b "$B" --output-dir "$OUT/paired" --phases
+```
+
+- The default runs ten pairs in alternating AB and BA order. Use identical
+  binaries for A/A and distinct binaries for A/B. Use the same options for
+  both runs. Optional `--sha256-a`, `--sha256-b`, `--repo-a` and `--repo-b`
+  check supplied hashes and record commit and tree IDs from clean sources.
+  The runner's compiler version and source metadata alone cannot establish
+  how a binary was built.
+- Each arm uses the normal synthetic 10K corpus, 64 dimensions, 50 samples,
+  3 seconds of warmup and 5 seconds of measurement. Shorter diagnostics can
+  set `--warm-up-time` and `--measurement-time` in seconds. Each directory
+  retains stdout, stderr, Criterion samples, estimates and Linux host counters.
+  Missing kernel counters remain unavailable. The CPU frequency, if visible,
+  is for CPU 0. Tick differences describe the host during the whole invocation.
+- Read `summary.json` for absolute medians and the median of pairwise
+  `100 × (B/A − 1)` changes. Negative means faster. The default target is
+  strictly below 10 ms. Each run records the 95% Criterion interval for its
+  median. An interval spanning the threshold is inconclusive. A successful
+  A/B run means the comparison completed, regardless of the measured latency.
+  Read `control_status` at the top level and on each case. A/A reports
+  `passed` or `failed`. A/B reports `not_run` and sets `control_failed` to
+  `null`. Check the separate A/A report before interpreting an A/B result.
+- The command exits `0` for a completed A/B comparison or a passing A/A
+  control. It writes `summary.json` and exits `1` if any A/A pair differs by
+  more than 10% of the faster arm in either Criterion case or any requested
+  phase. Exactly 10% passes. The check uses exact medians of decimal phase
+  samples and Criterion time/iteration ratios. The JSON reports round to
+  floating point, so use the control status for borderline values.
+  Invalid inputs and execution errors exit `2`.
+- `--phases` requires both binaries to support `ENGRAM_SEARCH_BENCH_PHASES`.
+  Each arm writes a new `phases.json` with query plans, SQLite virtual machine
+  step counts and 12 rotating blocks of 11 queries per case after warmup.
+  These are separate public API calls. Keyword top 10 requests 20 BM25 hits,
+  semantic top 20 uses a zero cutoff, and hybrid returns 10. Their durations
+  are not additive. Tracing runs once outside the timed sections. Without the
+  flag the harness also accepts uninstrumented binaries from older revisions.
+
+### Interleaved fixed-work blocks
+
+Use this optional protocol to measure relative search cost when successive
+Criterion processes drift. Build both trusted binaries with the same
+instrumentation as above. For a revision that predates this protocol, copy
+`benches/search.rs`, `benches/search/blocks.rs` and
+`benches/search/diagnostics.rs` from the candidate into a disposable build of
+that revision. Keep the original product code on each side. Record both source
+revisions, any instrumentation patch, compiler flags and executable hashes.
+
+```bash
+# Linux example with logical CPU 2
+taskset -c 2 python3 scripts/bench-interleaved.py --bin-a "$A" --bin-b "$B" --output-dir "$OUT/blocks"
+
+# macOS
+python3 scripts/bench-interleaved.py --bin-a "$A" --bin-b "$B" --output-dir "$OUT/blocks"
+```
+
+The driver sets `ENGRAM_SEARCH_BENCH_BLOCKS=1` only for its workers. Each
+worker builds the same 10K corpus with a 64-dimensional query, warms up each
+case 50 times, prints `ready` and waits for a case name on stdin. A line
+containing `hybrid`, `semantic` or `keyword` requests one untimed search and
+11 timed searches. The reply is the total elapsed time in nanoseconds. EOF
+closes the worker. The cases use the same limits as the phase diagnostics.
+
+Use an idle host. On Linux, choose an available logical CPU with `taskset -c N`.
+Workers inherit the driver's affinity. Check that `host.affinity` in `raw.json`
+contains only the chosen CPU (for example, `[2]`). macOS lacks `taskset` and
+`os.sched_getaffinity`, so the driver omits this field. Repeat the experiment
+with fresh sessions and record the host conditions.
+
+The default is ten pairs of 31 blocks across two sessions. Each session starts
+three processes, one for A and two from the same B executable.
+The A/A comparison runs B against its
+second instance. The A/B comparison runs the baseline against B. Each block
+rotates the case order and alternates which arm goes first. The comparison
+order flips every two blocks. Workers share a session across pairs, so pairs
+are dependent.
+
+Use `--sha256-a` and `--sha256-b` to check build hashes. Set `--pairs` to an
+even total divisible by `--sessions`. Use at least two `--blocks-per-pair`.
+Set `--ready-timeout`, `--query-timeout` and `--shutdown-timeout` to positive,
+finite values up to 2,147,483 seconds (the whole-second limit for a signed
+32-bit millisecond timeout on Linux). Invalid values fail before worker startup.
+Keep both JSON files outside the worktrees.
+
+- `raw.json` records hashes, host metadata, PIDs, order and total nanoseconds
+  per block. Divide by 11 and by one million for milliseconds per search.
+- `summary.json` reports the median of each arm within each pair, the median
+  of within-pair changes, wins and the breakdown by first arm. For A/A, the
+  spread is the absolute difference divided by the faster arm. Preserve the
+  evidence and withhold the performance claim if the control fails.
+- The command exits `0` if the run completes and A/A passes. If any A/A pair
+  exceeds 10% in any strategy, it exits `1` and lists the failed cases in
+  `summary.json`. Validation, protocol and subprocess errors exit `2`.
+  Partial reports are marked incomplete and retain the original error.
+
+### Interpreting small differences
+
+In a three-process session, the shared candidate `B` serves both A/B and A/A.
+It gets twice as many requests as the baseline and the second candidate.
+Repeated runs showed a small directional offset between the two candidates
+in lexical search. Unequal request load could contribute to that offset.
+The experiments have not established its cause.
+
+Pairs within a session share workers. The 10% A/A rule screens for instability
+and gives no estimate of statistical significance. Even a passing spread can
+exceed the estimated gain. Repeat with fresh sessions, inspect `by_order` and
+per-pair spreads, and check the order in `raw.json`. For small effects, try
+separate processes for A/A and A/B (four total) or compare with the second
+candidate across blocks as an indirect check. Use ordinary Criterion on the
+intended platform for the absolute 10 ms target.
