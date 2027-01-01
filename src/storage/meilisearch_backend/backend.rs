@@ -36,6 +36,19 @@ impl DocumentIdRow {
     }
 }
 
+fn ensure_task_succeeded(
+    action: &str,
+    task: meilisearch_sdk::tasks::Task,
+) -> Result<(), EngramError> {
+    match task {
+        meilisearch_sdk::tasks::Task::Succeeded { .. } => Ok(()),
+        other => Err(EngramError::Storage(format!(
+            "Meilisearch {action} task {} did not succeed: {other:?}",
+            other.get_uid()
+        ))),
+    }
+}
+
 pub struct MeilisearchBackend {
     pub(super) client: Client,
     pub(super) rt: Arc<Runtime>,
@@ -119,11 +132,13 @@ impl MeilisearchBackend {
                 .add_documents(&[doc], Some("id"))
                 .await
                 .map_err(|e| EngramError::Storage(e.to_string()))?;
-            self.client
+            let completed = self
+                .client
                 .index(MEMORIES_INDEX)
                 .wait_for_task(task, None, None)
                 .await
                 .map_err(|e| EngramError::Storage(e.to_string()))?;
+            ensure_task_succeeded("index_memory", completed)?;
             Ok(())
         })
     }
@@ -140,11 +155,13 @@ impl MeilisearchBackend {
                 .add_documents(&docs, Some("id"))
                 .await
                 .map_err(|e| EngramError::Storage(e.to_string()))?;
-            self.client
+            let completed = self
+                .client
                 .index(MEMORIES_INDEX)
                 .wait_for_task(task, None, None)
                 .await
                 .map_err(|e| EngramError::Storage(e.to_string()))?;
+            ensure_task_succeeded("index_memories", completed)?;
             Ok(())
         })
     }
@@ -207,10 +224,11 @@ impl MeilisearchBackend {
                     .delete_documents(chunk)
                     .await
                     .map_err(|e| EngramError::Storage(e.to_string()))?;
-                index
+                let completed = index
                     .wait_for_task(task, None, None)
                     .await
                     .map_err(|e| EngramError::Storage(e.to_string()))?;
+                ensure_task_succeeded("delete_memory_ids", completed)?;
             }
             Ok(ids.len())
         })
@@ -376,11 +394,13 @@ impl StorageBackend for MeilisearchBackend {
                 .delete_document(&id.to_string())
                 .await
                 .map_err(|e| EngramError::Storage(e.to_string()))?;
-            self.client
+            let completed = self
+                .client
                 .index(MEMORIES_INDEX)
                 .wait_for_task(task, None, None)
                 .await
                 .map_err(|e| EngramError::Storage(e.to_string()))?;
+            ensure_task_succeeded("delete_memory", completed)?;
             Ok(())
         })
     }

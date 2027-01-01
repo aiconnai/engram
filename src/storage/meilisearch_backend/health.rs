@@ -40,6 +40,10 @@ pub(super) fn health_check_with_source(
                                 };
                                 meta.insert("source_count".to_string(), source_count.to_string());
                                 meta.insert("source_verified".to_string(), "true".to_string());
+                                meta.insert(
+                                    "verification_mode".to_string(),
+                                    "count_parity".to_string(),
+                                );
                                 vec![DerivedIndexHealth {
                                     pending_count,
                                     orphaned_count,
@@ -81,10 +85,28 @@ pub(super) fn health_check_with_source(
                     }
                 };
 
+                let healthy = derived_indexes
+                    .iter()
+                    .all(|idx| idx.status == DerivedIndexStatus::Healthy);
+                let error = if healthy {
+                    None
+                } else {
+                    derived_indexes.iter().find_map(|idx| match idx.status {
+                        DerivedIndexStatus::Healthy => None,
+                        DerivedIndexStatus::Unavailable => idx.details.get("error").cloned().or_else(|| {
+                            Some(format!("Meilisearch index '{}' is unavailable", idx.name))
+                        }),
+                        DerivedIndexStatus::Degraded | DerivedIndexStatus::Backlogged => Some(format!(
+                            "Meilisearch index '{}' is {:?} (source_count={}, indexed_count={}, pending={}, orphaned={})",
+                            idx.name, idx.status, idx.source_count, idx.indexed_count, idx.pending_count, idx.orphaned_count
+                        )),
+                    })
+                };
+
                 Ok(HealthStatus {
-                    healthy: true,
+                    healthy,
                     latency_ms: 0.0,
-                    error: None,
+                    error,
                     details: HashMap::from([("backend".to_string(), "meilisearch".to_string())]),
                     derived_indexes,
                 })

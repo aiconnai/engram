@@ -113,7 +113,7 @@ pub fn meilisearch_status(ctx: &HandlerContext, _params: Value) -> Value {
     let sqlite_live_count: Result<i64, _> = ctx.storage.with_connection(|conn| {
         Ok(conn.query_row(
             "SELECT COUNT(*) FROM memories
-             WHERE valid_to IS NULL AND (expires_at IS NULL OR expires_at > ?1)",
+             WHERE valid_to IS NULL AND (expires_at IS NULL OR datetime(expires_at) > datetime(?1))",
             rusqlite::params![now],
             |row| row.get(0),
         )?)

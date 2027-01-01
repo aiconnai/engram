@@ -51,7 +51,7 @@ impl MeilisearchIndexer {
         let live_count: i64 = self.sqlite.storage().with_connection(|conn| {
             Ok(conn.query_row(
                 "SELECT COUNT(*) FROM memories
-                 WHERE valid_to IS NULL AND (expires_at IS NULL OR expires_at > ?1)",
+                 WHERE valid_to IS NULL AND (expires_at IS NULL OR datetime(expires_at) > datetime(?1))",
                 rusqlite::params![now],
                 |row| row.get(0),
             )?)
@@ -102,14 +102,20 @@ impl MeilisearchIndexer {
             }
         }
 
-        // 3. Reconcile orphans: delete any ID present in Meilisearch that is no longer live in SQLite.
+        // 3. Reconcile orphans: list Meilisearch IDs BEFORE reading live SQLite IDs so concurrently
+        // indexed documents committed after the snapshot are never misclassified as orphans.
+        let meili = self.meilisearch.clone();
+        let indexed_ids = tokio::task::spawn_blocking(move || meili.list_indexed_ids())
+            .await
+            .map_err(|e| EngramError::Internal(e.to_string()))??;
+
         let sqlite = self.sqlite.clone();
         let now_rfc3339 = chrono::Utc::now().to_rfc3339();
         let live_ids: HashSet<MemoryId> = tokio::task::spawn_blocking(move || {
             sqlite.storage().with_connection(|conn| {
                 let mut stmt = conn.prepare(
                     "SELECT id FROM memories
-                     WHERE valid_to IS NULL AND (expires_at IS NULL OR expires_at > ?1)",
+                     WHERE valid_to IS NULL AND (expires_at IS NULL OR datetime(expires_at) > datetime(?1))",
                 )?;
                 let rows = stmt.query_map(rusqlite::params![now_rfc3339], |row| row.get(0))?;
                 let mut ids = HashSet::new();
@@ -121,11 +127,6 @@ impl MeilisearchIndexer {
         })
         .await
         .map_err(|e| EngramError::Internal(e.to_string()))??;
-
-        let meili = self.meilisearch.clone();
-        let indexed_ids = tokio::task::spawn_blocking(move || meili.list_indexed_ids())
-            .await
-            .map_err(|e| EngramError::Internal(e.to_string()))??;
 
         let orphans: Vec<MemoryId> = indexed_ids
             .into_iter()
@@ -215,7 +216,8 @@ impl MeilisearchIndexer {
                 let mut ids = HashSet::new();
 
                 let mut deleted_stmt = conn.prepare(
-                    "SELECT id FROM memories WHERE valid_to IS NOT NULL AND valid_to >= ?1",
+                    "SELECT id FROM memories
+                     WHERE valid_to IS NOT NULL AND datetime(valid_to) >= datetime(?1)",
                 )?;
                 let deleted_rows =
                     deleted_stmt.query_map(rusqlite::params![since_rfc3339], |row| row.get(0))?;
@@ -225,7 +227,8 @@ impl MeilisearchIndexer {
 
                 let mut expired_stmt = conn.prepare(
                     "SELECT id FROM memories
-                     WHERE valid_to IS NULL AND expires_at IS NOT NULL AND expires_at <= ?1",
+                     WHERE valid_to IS NULL AND expires_at IS NOT NULL
+                       AND datetime(expires_at) <= datetime(?1)",
                 )?;
                 let expired_rows =
                     expired_stmt.query_map(rusqlite::params![now_rfc3339], |row| row.get(0))?;

@@ -36,9 +36,10 @@ Scope: Reconcile orphan/deleted/expired memories from SQLite into the Meilisearc
 
 | Edge case | Verification plan |
 |---|---|
-| Soft-delete (`valid_to` set) vs TTL expiry (`expires_at <= now`) with 1-second timestamp overlap | Covered by `incremental_sync_removes_soft_deleted_memory_from_search` and `expired_daily_memory_is_removed_by_incremental_and_full_sync` in `tests/meilisearch_sync_health_tests.rs`. |
-| Orphan documents present in Meilisearch after direct SQLite removal | Covered by `full_sync_removes_orphan_documents_missing_from_sqlite` verifying `list_indexed_ids` diff against live SQLite IDs deletes orphans while keeping live docs. |
-| Standalone `MeilisearchBackend::health_check()` without SQLite count | Covered by `health_check_reports_real_sqlite_drift_and_never_fabricates_source_count`, asserting `source_verified = "false"` / `drift_unknown = "true"` and verifying real `Backlogged`/`Degraded` drift reporting with `health_check_against_sqlite`. |
+| Soft-delete (`valid_to` set via RFC3339 or SQLite `datetime('now')`) vs TTL expiry (`expires_at <= now`) with 1-second timestamp overlap | All SQLite `valid_to` / `expires_at` comparisons normalized with `datetime(...)`; covered by `incremental_sync_removes_soft_deleted_memory_from_search`, `incremental_sync_propagates_sqlite_datetime_now_soft_delete`, and `expired_daily_memory_is_removed_by_incremental_and_full_sync` in `tests/meilisearch_sync_health_tests.rs`. |
+| Meilisearch `wait_for_task` returns `Ok(Task::Failed { .. })` | `ensure_task_succeeded` rejects non-`Succeeded` tasks in `index_memory`, `index_memories`, `delete_memory`, and `delete_memory_ids`; covered by `failed_delete_task_returns_error_and_preserves_watermark_for_retry` (including sleep past 1s overlap window). |
+| Orphan documents present in Meilisearch after direct SQLite removal | `run_full_sync` calls `list_indexed_ids` before reading live SQLite IDs to avoid deleting concurrently indexed documents; covered by `full_sync_removes_orphan_documents_missing_from_sqlite`. |
+| Standalone `MeilisearchBackend::health_check()` and drift reporting | `health.healthy` is derived from all `derived_indexes` being `Healthy` (with `error` populated on `Unavailable`/`Degraded`/`Backlogged`); SQLite-backed checks label `verification_mode = "count_parity"`; isolated checks set `source_verified = "false"` / `drift_unknown = "true"`. |
 | `DocumentIdRow::parse_id` accepting integer or string IDs | `parse_id` handles both JSON integer and numeric string forms safely without panics. |
 
 ## Breakage Risk
@@ -46,7 +47,7 @@ Scope: Reconcile orphan/deleted/expired memories from SQLite into the Meilisearc
 | Risk | Impact | Mitigation | Verification |
 |---|---|---|---|
 | Feature-gated code (`#[cfg(feature = "meilisearch")]`) breaking default build or `CI_REQUIRED_FEATURES` build | Compile or clippy failure depending on feature flags | Verify both `sensors.sh` (includes `meilisearch`) and default-feature `cargo clippy` | Run both checks explicitly in Step 3 |
-| Timestamp format mismatch between SQLite `valid_to` / `expires_at` strings and `chrono::Utc::now().to_rfc3339()` | Could miss soft-deleted/expired rows in SQLite string comparisons | Flagged for explicit scrutiny during independent external review | Covered by integration tests and external reviewer check |
+| Timestamp format mismatch between SQLite `valid_to` / `expires_at` strings and `chrono::Utc::now().to_rfc3339()` | Could miss soft-deleted/expired rows in SQLite string comparisons | Fixed by normalizing comparisons with `datetime(...)` in `meilisearch_indexer.rs` and `mcp/handlers/misc/meilisearch.rs` | Covered by `incremental_sync_propagates_sqlite_datetime_now_soft_delete` |
 | `meilisearch_status` response adds `derived_indexes` and changes `health_error` fallback | Existing MCP clients ignoring unknown keys stay compatible; strict JSON snapshots would see the extra key | Keeps existing keys (`configured`, `reachable`, `index_stats`, `healthy`, `health_error`) intact | `sensors.sh` runs MCP reference check + protocol tests |
 | `docs/harness/progress.md` intentionally not modified | Avoids pushing `progress.md` over the 150-line budget (currently 146 lines) and avoids merge conflicts with `#295`/`#297` | Recorded here in the Review Canvas; live-state update happens upon integration | `doctor.sh` verifies budget and structural checks |
 

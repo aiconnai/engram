@@ -21,6 +21,7 @@ struct MockMeiliState {
     docs: HashMap<String, Value>,
     tasks: HashMap<u64, Value>,
     next_task_uid: u64,
+    fail_next_delete: bool,
 }
 
 impl MockMeiliState {
@@ -36,6 +37,34 @@ impl MockMeiliState {
             "details": {
                 "receivedDocuments": 0,
                 "indexedDocuments": 0
+            },
+            "duration": "PT0.001S",
+            "enqueuedAt": "2026-12-29T00:00:00Z",
+            "startedAt": "2026-12-29T00:00:00Z",
+            "finishedAt": "2026-12-29T00:00:00Z"
+        });
+        self.tasks.insert(uid, task.clone());
+        task
+    }
+
+    fn enqueue_failed_delete(&mut self) -> Value {
+        self.next_task_uid += 1;
+        let uid = self.next_task_uid;
+        let task = json!({
+            "uid": uid,
+            "taskUid": uid,
+            "indexUid": "memories",
+            "status": "failed",
+            "type": "documentDeletion",
+            "details": {
+                "providedIds": 1,
+                "deletedDocuments": 0
+            },
+            "error": {
+                "message": "simulated delete task failure",
+                "code": "internal",
+                "type": "internal",
+                "link": "https://docs.meilisearch.com/errors#internal"
             },
             "duration": "PT0.001S",
             "enqueuedAt": "2026-12-29T00:00:00Z",
@@ -169,6 +198,11 @@ async fn mock_delete_batch(
     Json(ids): Json<Vec<Value>>,
 ) -> (StatusCode, Json<Value>) {
     let mut st = state.lock().unwrap();
+    if st.fail_next_delete {
+        st.fail_next_delete = false;
+        let task = st.enqueue_failed_delete();
+        return (StatusCode::ACCEPTED, Json(task));
+    }
     for id in ids {
         let key = id
             .as_i64()
@@ -476,6 +510,8 @@ fn health_check_reports_real_sqlite_drift_and_never_fabricates_source_count() {
 
     // 1. Synced (0 == 0)
     let h_synced = indexer.health_check().unwrap();
+    assert!(h_synced.healthy);
+    assert!(h_synced.error.is_none());
     let idx = &h_synced.derived_indexes[0];
     assert_eq!(idx.status, DerivedIndexStatus::Healthy);
     assert_eq!(idx.source_count, 0);
@@ -484,12 +520,18 @@ fn health_check_reports_real_sqlite_drift_and_never_fabricates_source_count() {
         idx.details.get("source_verified").map(String::as_str),
         Some("true")
     );
+    assert_eq!(
+        idx.details.get("verification_mode").map(String::as_str),
+        Some("count_parity")
+    );
 
     // 2. Backlogged: 1 live in SQLite, 0 in Meilisearch
     sqlite
         .create_memory(input_with("pending doc", MemoryTier::Permanent, None))
         .unwrap();
     let h_backlogged = indexer.health_check().unwrap();
+    assert!(!h_backlogged.healthy);
+    assert!(h_backlogged.error.is_some());
     let idx = &h_backlogged.derived_indexes[0];
     assert_eq!(idx.status, DerivedIndexStatus::Backlogged);
     assert_eq!(idx.source_count, 1);
@@ -509,6 +551,8 @@ fn health_check_reports_real_sqlite_drift_and_never_fabricates_source_count() {
         .docs
         .insert("2".to_string(), json!({"id": 2, "content": "orphan"}));
     let h_degraded = indexer.health_check().unwrap();
+    assert!(!h_degraded.healthy);
+    assert!(h_degraded.error.is_some());
     let idx = &h_degraded.derived_indexes[0];
     assert_eq!(idx.status, DerivedIndexStatus::Degraded);
     assert_eq!(idx.source_count, 1);
@@ -518,6 +562,8 @@ fn health_check_reports_real_sqlite_drift_and_never_fabricates_source_count() {
 
     // 4. Isolated MeilisearchBackend::health_check() never fabricates source_count == num_docs
     let h_isolated = meili.health_check().unwrap();
+    assert!(h_isolated.healthy);
+    assert!(h_isolated.error.is_none());
     let idx = &h_isolated.derived_indexes[0];
     assert_eq!(idx.source_count, 0);
     assert_eq!(idx.indexed_count, 2);
@@ -528,5 +574,97 @@ fn health_check_reports_real_sqlite_drift_and_never_fabricates_source_count() {
     assert_eq!(
         idx.details.get("drift_unknown").map(String::as_str),
         Some("true")
+    );
+}
+
+#[test]
+fn incremental_sync_propagates_sqlite_datetime_now_soft_delete() {
+    let (url, state, _handle) = spawn_mock_meili();
+    let (_dir, sqlite) = make_sqlite_backend();
+    let meili = Arc::new(MeilisearchBackend::new(&url, None).expect("meili backend"));
+    let indexer = MeilisearchIndexer::new(sqlite.clone(), meili, 60);
+
+    let session_chunk = sqlite
+        .create_memory(input_with(
+            "session chunk deleted via datetime('now')",
+            MemoryTier::Permanent,
+            None,
+        ))
+        .unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(indexer.run_full_sync()).unwrap();
+    assert!(state
+        .lock()
+        .unwrap()
+        .docs
+        .contains_key(&session_chunk.id.to_string()));
+
+    // Matches `src/intelligence/session_indexing.rs::delete_session`.
+    sqlite
+        .storage()
+        .with_connection(|conn| {
+            conn.execute(
+                "UPDATE memories SET valid_to = datetime('now') WHERE id = ?1",
+                rusqlite::params![session_chunk.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    rt.block_on(indexer.run_incremental_sync()).unwrap();
+    assert!(
+        !state
+            .lock()
+            .unwrap()
+            .docs
+            .contains_key(&session_chunk.id.to_string()),
+        "soft-delete written with SQLite datetime('now') must be removed by incremental sync"
+    );
+}
+
+#[test]
+fn failed_delete_task_returns_error_and_preserves_watermark_for_retry() {
+    let (url, state, _handle) = spawn_mock_meili();
+    let (_dir, sqlite) = make_sqlite_backend();
+    let meili = Arc::new(MeilisearchBackend::new(&url, None).expect("meili backend"));
+    let indexer = MeilisearchIndexer::new(sqlite.clone(), meili, 60);
+
+    let doc = sqlite
+        .create_memory(input_with("retry delete doc", MemoryTier::Permanent, None))
+        .unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(indexer.run_full_sync()).unwrap();
+    assert!(state.lock().unwrap().docs.contains_key(&doc.id.to_string()));
+
+    sqlite.delete_memory(doc.id).unwrap();
+    state.lock().unwrap().fail_next_delete = true;
+
+    let err = rt
+        .block_on(indexer.run_incremental_sync())
+        .expect_err("failed Meilisearch delete task must return Err");
+    assert!(
+        err.to_string().contains("did not succeed"),
+        "unexpected error message: {err}"
+    );
+    assert!(
+        state.lock().unwrap().docs.contains_key(&doc.id.to_string()),
+        "doc must still exist in mock after failed delete task"
+    );
+
+    // Wait past the 1-second overlap window to prove the watermark did NOT advance on failure.
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+
+    rt.block_on(indexer.run_incremental_sync()).unwrap();
+    assert!(
+        !state.lock().unwrap().docs.contains_key(&doc.id.to_string()),
+        "retry after failed delete task must still observe and remove the soft-deleted doc"
     );
 }
