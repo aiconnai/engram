@@ -68,8 +68,8 @@ class StubServer:
 
     def __init__(self) -> None:
         self.requests: list[Recorded] = []
-        self.responder: Callable[[Recorded], Reply] = lambda _r: Reply(
-            body=rpc_result(tool_result({}))
+        self.responder: Callable[[Recorded], Reply] = lambda r: Reply(
+            body=rpc_result(tool_result({}), r.body["id"])
         )
         stub = self
 
@@ -179,7 +179,7 @@ async def test_arguments_are_snake_case_on_the_wire(stub: StubServer) -> None:
 
 
 async def test_list_pagination_parameters_reach_the_wire(stub: StubServer) -> None:
-    stub.responder = lambda _r: Reply(body=rpc_result(tool_result([])))
+    stub.responder = lambda r: Reply(body=rpc_result(tool_result([]), r.body["id"]))
     async with make_client(stub) as client:
         assert await client.list() == []
         assert await client.list(limit=2, offset=4, workspace="ws") == []
@@ -201,7 +201,7 @@ async def test_search_limit_reaches_the_wire(stub: StubServer) -> None:
 
 
 async def test_search_defaults_and_pagination_reach_the_wire(stub: StubServer) -> None:
-    stub.responder = lambda _r: Reply(body=rpc_result(tool_result([])))
+    stub.responder = lambda r: Reply(body=rpc_result(tool_result([]), r.body["id"]))
     async with make_client(stub) as client:
         await client.search("query")
         await client.search("query", offset=40, include_archived=True)
@@ -326,15 +326,40 @@ async def test_transport_failures_are_typed(
             await client.get(1)
 
 
+INVALID_ENVELOPES = json.loads(
+    (REPO_ROOT / "tests/fixtures/sdk_jsonrpc_invalid_responses.json").read_text(encoding="utf-8")
+)["invalid_responses"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    INVALID_ENVELOPES,
+    ids=[case["name"] for case in INVALID_ENVELOPES],
+)
+async def test_invalid_jsonrpc_envelopes_raise_error(stub: StubServer, case: dict) -> None:
+    stub.responder = lambda _r: Reply(status=200, body=json.dumps(case["body"]).encode())
+    async with make_client(stub) as client:
+        with pytest.raises(EngramError, match=case["expected_error"]):
+            await client.get(1)
+
+
+async def test_explicit_null_result_is_preserved(stub: StubServer) -> None:
+    stub.responder = lambda r: Reply(body=rpc_result(None, r.body["id"]))
+    async with make_client(stub) as client:
+        assert await client.get(1) is None
+
+
 # ---------------------------------------------------------------------------
 # Timeout and connection failure
 # ---------------------------------------------------------------------------
 
 
 async def test_timeout_is_typed_bounded_and_the_client_stays_usable(stub: StubServer) -> None:
-    slow = Reply(body=rpc_result(tool_result({"id": 1})), delay=1.5)
-    fast = Reply(body=rpc_result(tool_result({"id": 2})))
-    stub.responder = lambda r: slow if len(stub.requests) == 1 else fast
+    stub.responder = lambda r: (
+        Reply(body=rpc_result(tool_result({"id": 1}), r.body["id"]), delay=1.5)
+        if len(stub.requests) == 1
+        else Reply(body=rpc_result(tool_result({"id": 2}), r.body["id"]))
+    )
 
     async with make_client(stub, timeout=0.2) as client:
         started = time.monotonic()
@@ -398,9 +423,11 @@ async def test_context_manager_closes_even_when_the_body_raises(stub: StubServer
 
 
 async def test_cancelled_call_leaves_the_client_usable(stub: StubServer) -> None:
-    slow = Reply(body=rpc_result(tool_result({"id": 1})), delay=1.0)
-    fast = Reply(body=rpc_result(tool_result({"id": 2})))
-    stub.responder = lambda r: slow if len(stub.requests) == 1 else fast
+    stub.responder = lambda r: (
+        Reply(body=rpc_result(tool_result({"id": 1}), r.body["id"]), delay=1.0)
+        if len(stub.requests) == 1
+        else Reply(body=rpc_result(tool_result({"id": 2}), r.body["id"]))
+    )
 
     async with make_client(stub, timeout=5.0) as client:
         with pytest.raises(asyncio.TimeoutError):

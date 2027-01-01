@@ -10,6 +10,38 @@ import httpx
 from .errors import EngramError
 
 
+def _unwrap_jsonrpc_result(result: Any, request_id: int) -> Any:
+    """Validate a JSON-RPC 2.0 response envelope and return its ``result``."""
+    if not isinstance(result, dict):
+        raise EngramError("Engram returned an invalid JSON-RPC response")
+    if result.get("jsonrpc") != "2.0":
+        raise EngramError(
+            "Engram returned an invalid JSON-RPC response: invalid jsonrpc version"
+        )
+    if "id" not in result:
+        raise EngramError(
+            "Engram returned an invalid JSON-RPC response: missing id"
+        )
+    response_id = result["id"]
+    if isinstance(response_id, bool) or response_id != request_id:
+        raise EngramError(
+            f"Engram returned an invalid JSON-RPC response: mismatched id {response_id!r}"
+        )
+    has_result = "result" in result
+    has_error = "error" in result
+    if has_result and has_error:
+        raise EngramError(
+            "Engram returned an invalid JSON-RPC response: contains both result and error"
+        )
+    if has_error:
+        raise EngramError(error_message(result["error"]))
+    if not has_result:
+        raise EngramError(
+            "Engram returned an invalid JSON-RPC response: missing result"
+        )
+    return result["result"]
+
+
 async def post_tool_call(
     client: httpx.AsyncClient,
     *,
@@ -41,17 +73,7 @@ async def post_tool_call(
         result = resp.json()
     except ValueError as exc:
         raise EngramError("Engram returned invalid JSON") from exc
-    if not isinstance(result, dict):
-        raise EngramError("Engram returned an invalid JSON-RPC response")
-    if "error" in result:
-        error = result["error"]
-        message = (
-            error.get("message", "Unknown error")
-            if isinstance(error, dict)
-            else error
-        )
-        raise EngramError(str(message))
-    return decode_tool_result(result.get("result", {}))
+    return decode_tool_result(_unwrap_jsonrpc_result(result, request_id))
 
 
 async def post_rpc_call(
@@ -82,17 +104,7 @@ async def post_rpc_call(
         result = resp.json()
     except ValueError as exc:
         raise EngramError("Engram returned invalid JSON") from exc
-    if not isinstance(result, dict):
-        raise EngramError("Engram returned an invalid JSON-RPC response")
-    if "error" in result:
-        error = result["error"]
-        message = (
-            error.get("message", "Unknown error")
-            if isinstance(error, dict)
-            else error
-        )
-        raise EngramError(str(message))
-    return result.get("result", {})
+    return _unwrap_jsonrpc_result(result, request_id)
 
 
 def error_message(error: Any) -> str:

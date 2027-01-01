@@ -657,5 +657,95 @@ class TestVerifyReleaseTagScript(unittest.TestCase):
             self.assertIn("publish requires a cryptographically signed tag", unlisted_against_committed.stderr)
 
 
+def step_run_script(text: str, step_name: str) -> str:
+    """Extract the `run:` body of a named workflow step."""
+    lines = text.splitlines()
+    marker = f"      - name: {step_name}"
+    start = lines.index(marker)
+    run = next(i for i in range(start, len(lines)) if lines[i] == "        run: |")
+    body: list[str] = []
+    for line in lines[run + 1 :]:
+        if line.strip() and not line.startswith("          "):
+            break
+        body.append(line[10:])
+    return "\n".join(body) + "\n"
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("python3"), "bash and python3 are required")
+class TestNpmPreflightBehaviour(unittest.TestCase):
+    """Run the real npm availability guard with a faked `npm` binary (no network)."""
+
+    def run_npm_preflight(self, fake_npm_script: str, npm_version: str = "9.9.9") -> tuple[int, str]:
+        script = step_run_script(
+            read_workflow(),
+            "Verify package names and target-version availability read-only",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = Path(tmp) / "bin"
+            bindir.mkdir()
+            fake_npm = bindir / "npm"
+            fake_npm.write_text(f"#!/usr/bin/env bash\n{fake_npm_script}\n", encoding="utf-8")
+            fake_npm.chmod(0o755)
+            env = {
+                **os.environ,
+                "PATH": f"{bindir}:{os.environ['PATH']}",
+                "CHANNEL": "npm",
+                "DRY_RUN": "false",
+                "PYTHON_VERSION": "0.0.0",
+                "NPM_VERSION": npm_version,
+            }
+            result = subprocess.run(
+                ["bash", "-c", script],
+                cwd=REPO_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            return result.returncode, result.stdout + result.stderr
+
+    def test_npm_e404_json_stdout_allows_publish(self):
+        code, log = self.run_npm_preflight(
+            'if [[ "$2" == "engram-client" ]]; then echo engram-client; exit 0; fi\n'
+            'echo \'{"error":{"code":"E404","summary":"No match found"}}\'\n'
+            'exit 1'
+        )
+        self.assertEqual(code, 0, log)
+
+    def test_npm_e404_stderr_allows_publish(self):
+        code, log = self.run_npm_preflight(
+            'if [[ "$2" == "engram-client" ]]; then echo engram-client; exit 0; fi\n'
+            'echo "npm error code E404" >&2\n'
+            'exit 1'
+        )
+        self.assertEqual(code, 0, log)
+
+    def test_npm_existing_version_fails(self):
+        code, log = self.run_npm_preflight(
+            'if [[ "$2" == "engram-client" ]]; then echo engram-client; exit 0; fi\n'
+            'echo \'"9.9.9"\'\n'
+            'exit 0'
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("already exists", log)
+
+    def test_npm_failures_and_invalid_responses_fail_closed(self):
+        cases = (
+            ("empty_success", 'echo ""\nexit 0', "empty response"),
+            ("invalid_json_success", 'echo "not-json"\nexit 0', "invalid JSON response"),
+            ("auth_e401", 'echo \'{"error":{"code":"E401"}}\'\nexit 1', "could not verify npm version"),
+            ("timeout", 'echo "ETIMEDOUT" >&2\nexit 1', "could not verify npm version"),
+            ("malformed_error", 'echo "{bad json" >&2\nexit 1', "could not verify npm version"),
+            ("no_output_error", 'exit 1', "could not verify npm version"),
+        )
+        for name, body, expected in cases:
+            with self.subTest(case=name):
+                code, log = self.run_npm_preflight(
+                    'if [[ "$2" == "engram-client" ]]; then echo engram-client; exit 0; fi\n' + body
+                )
+                self.assertNotEqual(code, 0, f"{name} should fail closed: {log}")
+                self.assertIn(expected, log)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -193,8 +193,20 @@ class TestMCPCall:
             await mock_client._mcp_call("memory_list", {})
 
     @pytest.mark.asyncio
-    async def test_mcp_call_increments_id(self, mock_client, mock_response):
-        mock_client._client.post.return_value = mock_response
+    async def test_mcp_call_increments_id(self, mock_client):
+        def echo_response(_url, *, json):
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.text = "OK"
+            resp.raise_for_status.return_value = None
+            resp.json.return_value = {
+                "jsonrpc": "2.0",
+                "id": json["id"],
+                "result": {"ok": True},
+            }
+            return resp
+
+        mock_client._client.post.side_effect = echo_response
 
         await mock_client._mcp_call("test", {})
         await mock_client._mcp_call("test", {})
