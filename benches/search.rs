@@ -1567,6 +1567,60 @@ fn bench_hnsw_vs_exact(c: &mut Criterion) {
         })
     });
 
+    let measure_recall = |label: &str, hnsw_index: &HnswIndex| {
+        let exact_top10 = storage
+            .with_connection(|conn| {
+                hybrid_search_for_model(
+                    conn,
+                    query,
+                    Some(query_embedding.as_slice()),
+                    &semantic_options,
+                    &exact_config,
+                    None,
+                    Some(model),
+                )
+            })
+            .unwrap();
+        let hnsw_top10 = storage
+            .with_connection(|conn| {
+                hybrid_search_for_model(
+                    conn,
+                    query,
+                    Some(query_embedding.as_slice()),
+                    &semantic_options,
+                    &hnsw_config,
+                    Some(hnsw_index),
+                    Some(model),
+                )
+            })
+            .unwrap();
+        let exact_ids: std::collections::HashSet<MemoryId> =
+            exact_top10.iter().map(|r| r.memory.id).collect();
+        let overlap = hnsw_top10
+            .iter()
+            .filter(|r| exact_ids.contains(&r.memory.id))
+            .count();
+        let recall = if exact_ids.is_empty() {
+            1.0
+        } else {
+            overlap as f64 / exact_ids.len() as f64
+        };
+        assert_eq!(
+            hnsw_top10.len(),
+            exact_top10.len(),
+            "{label}: HNSW returned@10 ({}) must match exact returned@10 ({})",
+            hnsw_top10.len(),
+            exact_top10.len()
+        );
+        eprintln!(
+            "[hnsw_vs_exact_384d] {label}: recall@10={recall:.3}, returned@10={}/{}",
+            hnsw_top10.len(),
+            exact_top10.len()
+        );
+    };
+
+    measure_recall("0pct_tombstones", &hnsw);
+
     // Mark 24% of memories soft-deleted and tombstone them in HNSW (below compaction threshold 25%).
     let deleted_ids: Vec<MemoryId> = storage
         .with_connection(|conn| {
@@ -1591,6 +1645,25 @@ fn bench_hnsw_vs_exact(c: &mut Criterion) {
         hnsw.remove(id);
     }
 
+    measure_recall("24pct_tombstones", &hnsw);
+
+    group.bench_function("exact_semantic_24pct_tombstones", |b| {
+        b.iter(|| {
+            storage
+                .with_connection(|conn| {
+                    hybrid_search_for_model(
+                        conn,
+                        black_box(query),
+                        Some(query_embedding.as_slice()),
+                        &semantic_options,
+                        &exact_config,
+                        None,
+                        Some(model),
+                    )
+                })
+                .unwrap()
+        })
+    });
     group.bench_function("hnsw_semantic_24pct_tombstones", |b| {
         b.iter(|| {
             storage
@@ -1600,6 +1673,40 @@ fn bench_hnsw_vs_exact(c: &mut Criterion) {
                         black_box(query),
                         Some(query_embedding.as_slice()),
                         &semantic_options,
+                        &hnsw_config,
+                        Some(&hnsw),
+                        Some(model),
+                    )
+                })
+                .unwrap()
+        })
+    });
+    group.bench_function("exact_hybrid_24pct_tombstones", |b| {
+        b.iter(|| {
+            storage
+                .with_connection(|conn| {
+                    hybrid_search_for_model(
+                        conn,
+                        black_box(query),
+                        Some(query_embedding.as_slice()),
+                        &hybrid_options,
+                        &exact_config,
+                        None,
+                        Some(model),
+                    )
+                })
+                .unwrap()
+        })
+    });
+    group.bench_function("hnsw_hybrid_24pct_tombstones", |b| {
+        b.iter(|| {
+            storage
+                .with_connection(|conn| {
+                    hybrid_search_for_model(
+                        conn,
+                        black_box(query),
+                        Some(query_embedding.as_slice()),
+                        &hybrid_options,
                         &hnsw_config,
                         Some(&hnsw),
                         Some(model),

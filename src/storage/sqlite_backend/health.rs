@@ -399,7 +399,7 @@ fn sqlite_hnsw_checkpoint_health(conn: &rusqlite::Connection) -> Result<DerivedI
             "SELECT COUNT(*) FROM embeddings e
              INNER JOIN memories m ON m.id = e.memory_id
              WHERE m.valid_to IS NULL AND m.has_embedding = 1
-               AND (m.expires_at IS NULL OR m.expires_at > ?1)
+               AND (m.expires_at IS NULL OR datetime(m.expires_at) > datetime(?1))
                AND length(e.embedding) = 4 * e.dimensions",
             rusqlite::params![now],
             |row| row.get(0),
@@ -450,7 +450,7 @@ fn sqlite_hnsw_checkpoint_health(conn: &rusqlite::Connection) -> Result<DerivedI
         "SELECT COUNT(*) FROM embeddings e
          INNER JOIN memories m ON m.id = e.memory_id
          WHERE m.valid_to IS NULL AND m.has_embedding = 1
-           AND (m.expires_at IS NULL OR m.expires_at > ?1)
+           AND (m.expires_at IS NULL OR datetime(m.expires_at) > datetime(?1))
            AND e.model = ?2 AND e.dimensions = ?3
            AND length(e.embedding) = 4 * e.dimensions",
         rusqlite::params![now, model, dimensions],
@@ -458,29 +458,32 @@ fn sqlite_hnsw_checkpoint_health(conn: &rusqlite::Connection) -> Result<DerivedI
     )?;
 
     let indexed_count = vector_count.max(0);
-    let pending_count = (source_count - indexed_count).max(0);
-    let orphaned_count = (indexed_count - source_count).max(0);
-    let status = if orphaned_count > 0 {
-        DerivedIndexStatus::Degraded
-    } else if pending_count > 0 {
-        DerivedIndexStatus::Backlogged
-    } else {
-        DerivedIndexStatus::Healthy
-    };
+    // Checkpoints are persisted on graceful shutdown and reconciled against SQLite on warmup,
+    // so vector-count lag between runtime writes/deletes and the latest checkpoint is informational.
+    let checkpoint_lag_vectors = source_count - indexed_count;
 
     Ok(DerivedIndexHealth {
         name: "hnsw_checkpoints".to_string(),
         kind: DerivedIndexKind::Embedding,
-        status,
+        status: DerivedIndexStatus::Healthy,
         source_count,
         indexed_count,
-        pending_count,
+        pending_count: 0,
         stale_count: 0,
         failed_count: 0,
-        orphaned_count,
+        orphaned_count: 0,
         details: HashMap::from([
             ("state".to_string(), "checkpoint_present".to_string()),
             ("checkpoint_count".to_string(), checkpoint_count.to_string()),
+            (
+                "checkpoint_lag_vectors".to_string(),
+                checkpoint_lag_vectors.to_string(),
+            ),
+            (
+                "checkpoint_scope".to_string(),
+                "latest_persisted_row".to_string(),
+            ),
+            ("reconciled_on_warmup".to_string(), "true".to_string()),
             ("model".to_string(), model),
             ("dimensions".to_string(), dimensions.to_string()),
             ("metric".to_string(), metric),

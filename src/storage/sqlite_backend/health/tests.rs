@@ -459,7 +459,28 @@ fn test_hnsw_checkpoint_health_reports_no_checkpoint_as_healthy() {
 }
 
 #[test]
-fn test_hnsw_checkpoint_health_tracks_synced_backlogged_and_orphaned() {
+fn test_hnsw_checkpoint_health_handles_missing_table() {
+    let backend = SqliteBackend::in_memory().unwrap();
+    backend
+        .storage()
+        .with_connection(|conn| {
+            conn.execute_batch("DROP TABLE hnsw_checkpoints;")?;
+            Ok(())
+        })
+        .unwrap();
+
+    let hnsw = hnsw_checkpoint_health(&backend);
+    assert_eq!(hnsw.kind, DerivedIndexKind::Embedding);
+    assert_eq!(hnsw.status, DerivedIndexStatus::Healthy);
+    assert_eq!(hnsw.details["state"], "no_checkpoint_table");
+    assert_eq!(hnsw.details["checkpoint_count"], "0");
+    assert_eq!(hnsw.indexed_count, 0);
+    assert_eq!(hnsw.pending_count, 0);
+    assert_eq!(hnsw.orphaned_count, 0);
+}
+
+#[test]
+fn test_hnsw_checkpoint_health_reports_informational_lag_without_false_degraded() {
     let backend = SqliteBackend::in_memory().unwrap();
     let m1 = backend
         .create_memory(test_memory_input("hnsw health 1"))
@@ -505,6 +526,9 @@ fn test_hnsw_checkpoint_health_tracks_synced_backlogged_and_orphaned() {
     assert_eq!(synced.pending_count, 0);
     assert_eq!(synced.orphaned_count, 0);
     assert_eq!(synced.details["state"], "checkpoint_present");
+    assert_eq!(synced.details["checkpoint_lag_vectors"], "0");
+    assert_eq!(synced.details["checkpoint_scope"], "latest_persisted_row");
+    assert_eq!(synced.details["reconciled_on_warmup"], "true");
     assert_eq!(synced.details["model"], "tfidf");
     assert_eq!(synced.details["dimensions"], "4");
     assert_eq!(synced.details["metric"], "cosine");
@@ -520,12 +544,13 @@ fn test_hnsw_checkpoint_health_tracks_synced_backlogged_and_orphaned() {
         })
         .unwrap();
 
-    let backlogged = hnsw_checkpoint_health(&backend);
-    assert_eq!(backlogged.status, DerivedIndexStatus::Backlogged);
-    assert_eq!(backlogged.source_count, 3);
-    assert_eq!(backlogged.indexed_count, 2);
-    assert_eq!(backlogged.pending_count, 1);
-    assert_eq!(backlogged.orphaned_count, 0);
+    let ahead = hnsw_checkpoint_health(&backend);
+    assert_eq!(ahead.status, DerivedIndexStatus::Healthy);
+    assert_eq!(ahead.source_count, 3);
+    assert_eq!(ahead.indexed_count, 2);
+    assert_eq!(ahead.pending_count, 0);
+    assert_eq!(ahead.orphaned_count, 0);
+    assert_eq!(ahead.details["checkpoint_lag_vectors"], "1");
 
     backend
         .storage()
@@ -538,10 +563,11 @@ fn test_hnsw_checkpoint_health_tracks_synced_backlogged_and_orphaned() {
         })
         .unwrap();
 
-    let degraded = hnsw_checkpoint_health(&backend);
-    assert_eq!(degraded.status, DerivedIndexStatus::Degraded);
-    assert_eq!(degraded.source_count, 1);
-    assert_eq!(degraded.indexed_count, 2);
-    assert_eq!(degraded.pending_count, 0);
-    assert_eq!(degraded.orphaned_count, 1);
+    let behind = hnsw_checkpoint_health(&backend);
+    assert_eq!(behind.status, DerivedIndexStatus::Healthy);
+    assert_eq!(behind.source_count, 1);
+    assert_eq!(behind.indexed_count, 2);
+    assert_eq!(behind.pending_count, 0);
+    assert_eq!(behind.orphaned_count, 0);
+    assert_eq!(behind.details["checkpoint_lag_vectors"], "-1");
 }
