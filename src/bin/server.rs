@@ -272,9 +272,10 @@ impl EngramHandler {
         search_config: SearchConfig,
     ) -> Self {
         let hnsw_index = Arc::new(parking_lot::RwLock::new(engram::search::HnswIndex::new(
-            engram::search::HnswConfig::new(
+            engram::search::HnswConfig::from_search_config(
                 embedder.dimensions(),
                 engram::search::VectorMetric::Cosine,
+                &search_config,
             ),
         )));
 
