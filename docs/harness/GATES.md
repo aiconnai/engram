@@ -144,10 +144,14 @@ Branch protection itself is not changed by repository automation. The live
 protection of `main` (read-only check, 2026-10-05) requires `Format`, `Clippy`,
 `Documentation`, `Test (ubuntu-latest)`, `Security Audit` and `Cargo Deny`.
 `Security Gate` is **not** itself a required context: the already-required
-`Test (ubuntu-latest)` job `needs: security-gate`, so a security failure blocks
-that required context transitively. The checker fails when that `needs:` is
-removed (`required_dependency_job` in the matrix), when the aggregate stops
-running with `if: always()`, or when it stops depending on any constituent.
+`Test (ubuntu-latest)` job `needs: security-gate`, runs with `if: always()`, and
+fails closed in its first step unless every upstream job (`fmt`, `clippy`,
+`security-gate`) succeeded — preventing a failing `Security Gate` from leaving
+`Test (ubuntu-latest)` in `skipped` state (which GitHub branch protection treats
+as passing). The checker fails when that `needs:` is removed
+(`required_dependency_job` in the matrix), when either `security-gate` or `test`
+stops running with `if: always()`, when `test`'s first-step upstream guard is
+weakened or removed, or when the aggregate stops depending on any constituent.
 Verify the live, read-only chain with:
 
 ```bash

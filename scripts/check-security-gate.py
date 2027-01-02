@@ -199,17 +199,43 @@ def has_path(jobs: dict[str, dict[str, object]], start: str, target: str) -> boo
     return False
 
 
-def has_always_condition(workflow_text: str, job: str) -> bool:
-    """True when the job block declares `if: always()` before its `needs:`/`steps:`."""
-
+def _job_block(workflow_text: str, job: str) -> str | None:
     match = re.search(rf"^  {re.escape(job)}:\s*$", workflow_text, re.MULTILINE)
     if match is None:
-        return False
+        return None
     block = workflow_text[match.end() :]
     following = re.search(r"^  [A-Za-z0-9_-]+:\s*$", block, re.MULTILINE)
     if following is not None:
         block = block[: following.start()]
+    return block
+
+
+def has_always_condition(workflow_text: str, job: str) -> bool:
+    """True when the job block declares `if: always()` before its `needs:`/`steps:`."""
+
+    block = _job_block(workflow_text, job)
+    if block is None:
+        return False
     return re.search(r"^    if:\s*always\(\)\s*$", block, re.MULTILINE) is not None
+
+
+def has_fail_closed_upstream_guard(
+    workflow_text: str, job: str, required_needs: list[str]
+) -> bool:
+    """True when `job`'s first step unconditionally fails closed if any needed job != success."""
+
+    block = _job_block(workflow_text, job)
+    if block is None:
+        return False
+    parts = re.split(r"^      - ", block, flags=re.MULTILINE)
+    if len(parts) < 2:
+        return False
+    first_step = "      - " + parts[1]
+    if re.search(r"^\s+(if|continue-on-error):", first_step, re.MULTILINE):
+        return False
+    if "|| true" in first_step or "exit 1" not in first_step or '!= "success"' not in first_step:
+        return False
+    return all(f"${{{{ needs.{dep}.result }}}}" in first_step for dep in required_needs)
 
 
 def validate_workflow(
@@ -241,6 +267,20 @@ def validate_workflow(
             raise CheckError(
                 f"required-context job {dependent} no longer depends on {aggregate} "
                 f"(needs: -> {aggregate} was removed); the required check would pass without the gate"
+            )
+        if not has_always_condition(workflow_text, str(dependent)):
+            raise CheckError(
+                f"required-context job {dependent} must run with `if: always()` so a failing "
+                f"{aggregate} cannot turn {dependent} into a passing skipped check"
+            )
+        dep_needs = jobs[dependent].get("needs", [])
+        expected_needs = [item for item in dep_needs if isinstance(item, str)]
+        if str(aggregate) not in expected_needs:
+            expected_needs.append(str(aggregate))
+        if not has_fail_closed_upstream_guard(workflow_text, str(dependent), expected_needs):
+            raise CheckError(
+                f"required-context job {dependent} must fail closed in its first step when any "
+                f"upstream job ({', '.join(expected_needs)}) result is not success"
             )
 
 

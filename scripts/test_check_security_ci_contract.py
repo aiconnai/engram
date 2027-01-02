@@ -214,5 +214,52 @@ class PinSelfCheck(unittest.TestCase):
         )
 
 
+class TestJobFailClosedUpstreamPins(unittest.TestCase):
+    """ADR #8: required `test` job must run with `if: always()` and fail closed on upstreams."""
+
+    def setUp(self) -> None:
+        self.block = job_block(WORKFLOW.read_text(), "test")
+        self.steps = steps(self.block)
+
+    def test_required_test_job_runs_always_and_guards_upstreams_in_first_step(self) -> None:
+        self.assertRegex(self.block, r"(?m)^    if:\s*always\(\)\s*$")
+        self.assertIsNone(re.search(r"(?m)^    continue-on-error:", self.block))
+        first = self.steps[0]
+        self.assertIsNone(re.search(r"^\s+if:", first, re.MULTILINE), "upstream guard step must be unconditional")
+        self.assertNotIn("continue-on-error", first)
+        self.assertNotIn("|| true", first)
+        self.assertIn("env:", first)
+        for dep in ("fmt", "clippy", "security-gate"):
+            self.assertIn(f"${{{{ needs.{dep}.result }}}}", first)
+        cmd = run_text(first)
+        self.assertIsNotNone(cmd)
+        assert cmd is not None
+        self.assertNotIn("${{", cmd, "expressions must pass through env:, never run:")
+        self.assertIn("exit 1", cmd)
+
+    def test_upstream_guard_shell_fails_closed_for_every_non_success_state(self) -> None:
+        import os
+        import subprocess
+
+        cmd = run_text(self.steps[0])
+        self.assertIsNotNone(cmd)
+        assert cmd is not None
+        base_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "FMT_RESULT": "success",
+            "CLIPPY_RESULT": "success",
+            "SECURITY_GATE_RESULT": "success",
+        }
+        ok = subprocess.run(["bash", "-c", cmd], env=base_env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        for var in ("FMT_RESULT", "CLIPPY_RESULT", "SECURITY_GATE_RESULT"):
+            for bad in ("failure", "cancelled", "skipped", "timed_out", ""):
+                with self.subTest(var=var, state=bad):
+                    env = dict(base_env)
+                    env[var] = bad
+                    proc = subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True, timeout=10)
+                    self.assertNotEqual(proc.returncode, 0, f"{var}={bad!r} must fail closed")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
