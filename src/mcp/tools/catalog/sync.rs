@@ -42,7 +42,7 @@ pub const TOOLS: &[ToolDef] = &[
                 "target_frame": {"type": "integer", "description": "Target frame sequence number to stop recovery at (inclusive)"},
                 "target_time": {"type": "string", "format": "date-time", "description": "Target timestamp (ISO-8601 / RFC3339) to stop recovery at"},
                 "commit_boundary_only": {"type": "boolean", "default": true, "description": "Only apply frames up to the last transaction commit boundary"},
-                "verify_integrity": {"type": "boolean", "default": true, "description": "Verify database integrity after recovery using PRAGMA integrity_check"}
+                "verify_integrity": {"type": "boolean", "default": true, "description": "Mandatory PRAGMA integrity_check after recovery (passing false is rejected)"}
             },
             "required": ["target_db_path"]
         }"#,

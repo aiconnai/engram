@@ -431,7 +431,7 @@ mod mcp_paths {
     #[test]
     fn replication_recover_default_source_keeps_locks_and_recovers_latest_state() {
         let (dir, db_path, storage, ctx) = setup();
-        let target = dir.path().join("recovered.db");
+        let target = dir.path().join("snapshots").join("recovered.db");
 
         let report = handlers::dispatch(
             &ctx,
@@ -463,7 +463,7 @@ mod mcp_paths {
             &ctx,
             "replication_recover",
             json!({
-                "target_db_path": dir.path().join("pitr.db").to_string_lossy(),
+                "target_db_path": dir.path().join("snapshots").join("pitr.db").to_string_lossy(),
                 "target_frame": 1
             }),
         );
@@ -542,7 +542,7 @@ mod mcp_paths {
             &ctx,
             "replication_recover",
             json!({
-                "target_db_path": dir.path().join("from-fd.db").to_string_lossy(),
+                "target_db_path": dir.path().join("snapshots").join("from-fd.db").to_string_lossy(),
                 "source_db_path": alias
             }),
         );

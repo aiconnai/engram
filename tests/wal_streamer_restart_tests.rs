@@ -1,4 +1,5 @@
 //! WAL streamer behaviour across checkpoints, restarts and failed flushes (C6).
+#![allow(deprecated)]
 //!
 //! Delivery contract under test: `flush_delta` advances the in-memory offset
 //! when it *returns* a pack, so the caller owns delivery. A process that

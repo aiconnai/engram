@@ -302,10 +302,17 @@ fn test_pack_recovery_replaced_target_is_owner_only() {
     let dir = tempfile::tempdir().expect("tempdir");
     let target = dir.path().join("target.db");
     write_sentinel(&target);
+    let seed_db = dir.path().join("valid512.db");
+    let conn = Connection::open(&seed_db).expect("open valid512");
+    conn.execute_batch("PRAGMA page_size = 512; PRAGMA user_version = 1;")
+        .expect("init valid512");
+    drop(conn);
+    let page_bytes = fs::read(&seed_db).expect("read valid512");
+    assert_eq!(page_bytes.len(), 512);
     let header = WalHeader::new(512, 1, 7, 9);
     let seed = (header.checksum1, header.checksum2);
     let mut frame = garbage_commit_frame(512, seed);
-    frame.data = vec![0; 512];
+    frame.data = page_bytes;
     let (c1, c2) = wal_frame_checksum(1, 1, &frame.data, true, seed);
     frame.checksum1 = c1;
     frame.checksum2 = c2;
@@ -319,15 +326,13 @@ fn test_pack_recovery_replaced_target_is_owner_only() {
         chain_seed: Some(seed),
     };
     let pack = WalDeltaPack::pack(&delta, false, None).expect("pack");
-    WalRecoveryEngine::recover_from_delta_packs(
+    let report = WalRecoveryEngine::recover_from_delta_packs(
         None,
         &target,
         &[pack],
-        &RecoveryOptions {
-            verify_integrity: false,
-            ..Default::default()
-        },
+        &RecoveryOptions::default(),
     )
     .expect("pack recovery");
+    assert_eq!(report.integrity_check, "ok");
     assert_eq!(mode_of(&target), 0o600, "recovered DB must be 0600");
 }

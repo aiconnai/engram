@@ -104,9 +104,9 @@ impl ScreenshotCapture {
 
     /// Capture a specific application window by name.
     ///
-    /// This method first resolves the window ID for the named application using
-    /// `screencapture -l` with the Quartz window ID. If the window ID cannot be
-    /// determined, the full screen is captured as a fallback.
+    /// Resolves the window ID for the named application using `screencapture -l`
+    /// with the Quartz window ID. Returns [`EngramError::InvalidInput`] if the window
+    /// cannot be found rather than falling back to capturing the full screen (ADR #6b).
     ///
     /// # Arguments
     ///
@@ -115,33 +115,29 @@ impl ScreenshotCapture {
     ///
     /// # Errors
     ///
-    /// Returns an error if the screenshot cannot be captured or the file cannot be read.
+    /// Returns an error if the window is not found, the screenshot cannot be captured,
+    /// or the file cannot be read.
     pub fn capture_window(&self, app_name: &str) -> Result<ScreenshotResult> {
         let output_path = self.generate_path(&sanitize_app_name(app_name));
 
-        match find_window_id(app_name) {
-            Some(window_id) => {
-                // Use -l <window_id> to capture the specific window
-                let window_id_str = window_id.to_string();
-                run_screencapture(
-                    &[
-                        "-x",
-                        "-l",
-                        &window_id_str,
-                        output_path.to_str().unwrap_or(""),
-                    ],
-                    &output_path,
-                )?;
-            }
-            None => {
-                // Fallback: capture entire screen
-                tracing::warn!(
-                    app = %crate::observability::redact::opaque(app_name),
-                    "Window ID not found; falling back to full-screen capture"
-                );
-                run_screencapture(&["-x", output_path.to_str().unwrap_or("")], &output_path)?;
-            }
-        }
+        let Some(window_id) = find_window_id(app_name) else {
+            return Err(EngramError::InvalidInput(format!(
+                "Window not found for application '{}' (full-screen fallback is disabled)",
+                app_name
+            )));
+        };
+
+        // Use -l <window_id> to capture the specific window
+        let window_id_str = window_id.to_string();
+        run_screencapture(
+            &[
+                "-x",
+                "-l",
+                &window_id_str,
+                output_path.to_str().unwrap_or(""),
+            ],
+            &output_path,
+        )?;
 
         build_result(output_path)
     }
@@ -169,26 +165,46 @@ impl ScreenshotCapture {
 ///
 /// * `screenshot` — Result from [`ScreenshotCapture::capture`] or [`ScreenshotCapture::capture_window`].
 /// * `vision` — A [`VisionProvider`] implementation used to generate the description.
-/// * `conn` — An open SQLite connection with the Engram schema applied.
+/// * `storage` — Thread-safe [`Storage`](crate::storage::Storage) handle (acquires a SQLite
+///   transaction only after the async vision call completes, never holding a `Connection`
+///   across `.await`; Invariant #22 / ADR #6b).
 ///
 /// # Errors
 ///
-/// Returns an error if the image file cannot be read, the vision API fails,
-/// or the database operations fail.
+/// Returns an error if the image file cannot be read or exceeds 50 MiB, the vision
+/// API fails, or the database transaction fails.
 pub async fn describe_and_store(
     screenshot: &ScreenshotResult,
     vision: &dyn VisionProvider,
-    conn: &Connection,
+    storage: &crate::storage::Storage,
 ) -> Result<i64> {
-    // Read image bytes
-    let image_bytes = std::fs::read(&screenshot.image_path).map_err(|e| {
+    use std::io::Read;
+    const MAX_SCREENSHOT_BYTES: u64 = 50 * 1024 * 1024;
+
+    // Read image bytes with a 50 MiB ceiling before any network or DB work.
+    let file = std::fs::File::open(&screenshot.image_path).map_err(|e| {
         EngramError::Storage(format!(
             "Failed to read screenshot {:?}: {}",
             screenshot.image_path, e
         ))
     })?;
+    if file.metadata()?.len() > MAX_SCREENSHOT_BYTES {
+        return Err(EngramError::InvalidInput(format!(
+            "screenshot {:?} exceeds maximum allowed size of {} bytes",
+            screenshot.image_path, MAX_SCREENSHOT_BYTES
+        )));
+    }
+    let mut image_bytes = Vec::new();
+    file.take(MAX_SCREENSHOT_BYTES + 1)
+        .read_to_end(&mut image_bytes)?;
+    if image_bytes.len() as u64 > MAX_SCREENSHOT_BYTES {
+        return Err(EngramError::InvalidInput(format!(
+            "screenshot {:?} exceeds maximum allowed size of {} bytes",
+            screenshot.image_path, MAX_SCREENSHOT_BYTES
+        )));
+    }
 
-    // Describe the image
+    // Describe the image without holding any SQLite connection across `.await`.
     let vision_input = VisionInput {
         image_bytes,
         mime_type: "image/png".to_string(),
@@ -221,19 +237,18 @@ pub async fn describe_and_store(
         ..Default::default()
     };
 
-    let memory = create_memory(conn, &memory_input)?;
-
-    // Insert into media_assets, linked to the newly-created memory
-    insert_media_asset(
-        conn,
-        memory.id,
-        screenshot,
-        &description.text,
-        &description.provider,
-        &description.model,
-    )?;
-
-    Ok(memory.id)
+    storage.with_transaction(|conn| {
+        let memory = create_memory(conn, &memory_input)?;
+        insert_media_asset(
+            conn,
+            memory.id,
+            screenshot,
+            &description.text,
+            &description.provider,
+            &description.model,
+        )?;
+        Ok(memory.id)
+    })
 }
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
@@ -578,5 +593,79 @@ mod tests {
         let path1 = capture.generate_path("screen");
         let path2 = capture.generate_path("safari");
         assert_ne!(path1, path2);
+    }
+
+    #[test]
+    fn capture_window_returns_error_when_window_missing_without_fullscreen_fallback() {
+        let dir = tempdir().unwrap();
+        let capture = ScreenshotCapture::with_dir(dir.path().to_path_buf()).unwrap();
+        let err = capture
+            .capture_window("__engram_nonexistent_window_99999__")
+            .expect_err("ADR #6b: missing window must return error instead of full-screen capture");
+        assert!(
+            matches!(err, EngramError::InvalidInput(ref msg) if msg.contains("Window not found")),
+            "expected InvalidInput(Window not found) for missing window, got {err:?}"
+        );
+        let files: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(
+            files.is_empty(),
+            "missing window must never write a full-screen screenshot: {files:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn describe_and_store_uses_storage_without_holding_connection_across_await() {
+        use crate::multimodal::vision::ImageDescription;
+        use async_trait::async_trait;
+
+        struct StubVision;
+        #[async_trait]
+        impl VisionProvider for StubVision {
+            async fn describe_image(
+                &self,
+                _input: VisionInput,
+                _opts: VisionOptions,
+            ) -> Result<ImageDescription> {
+                Ok(ImageDescription {
+                    text: "Dashboard screenshot".to_string(),
+                    model: "stub-vision".to_string(),
+                    provider: "stub".to_string(),
+                })
+            }
+
+            fn provider_name(&self) -> &str {
+                "stub"
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let img = dir.path().join("shot.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\nfake").unwrap();
+        let shot = ScreenshotResult {
+            image_path: img,
+            width: 800,
+            height: 600,
+            file_size: 12,
+            timestamp: Utc::now(),
+            file_hash: compute_sha256(b"\x89PNG\r\n\x1a\nfake"),
+        };
+        let storage = crate::storage::Storage::open_in_memory().unwrap();
+        let id = describe_and_store(&shot, &StubVision, &storage)
+            .await
+            .expect("describe_and_store should persist via Storage");
+        assert!(id > 0);
+        let assets: i64 = storage
+            .with_connection(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM media_assets WHERE memory_id = ?1",
+                    rusqlite::params![id],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(assets, 1);
     }
 }

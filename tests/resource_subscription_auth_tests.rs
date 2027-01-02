@@ -163,26 +163,68 @@ fn unrestricted_principal_and_stdio_subscribe_like_before() {
 fn restricted_principal_cannot_unsubscribe_resources_it_could_not_subscribe_to() {
     let fx = fixture();
     let who = principal(Some(OWN_WS));
+    let unrestricted = principal(None);
     let mgr = ResourceSubscriptionManager::new();
     let foreign_uri = format!("engram://workspace/{FOREIGN_WS}");
     let own_uri = format!("engram://workspace/{OWN_WS}");
-    mgr.subscribe(&foreign_uri).unwrap();
-    mgr.subscribe(&own_uri).unwrap();
+    mgr.subscribe_as(&fx.storage, &foreign_uri, Some(&unrestricted))
+        .unwrap();
+    mgr.subscribe_as(&fx.storage, &own_uri, Some(&who)).unwrap();
 
     assert!(mgr
         .unsubscribe_as(&fx.storage, &foreign_uri, Some(&who))
         .is_err());
     assert!(
-        mgr.is_subscribed(&foreign_uri),
+        mgr.is_subscribed_as(&foreign_uri, Some(&unrestricted)),
         "foreign subscription removed"
     );
 
     mgr.unsubscribe_as(&fx.storage, &own_uri, Some(&who))
         .expect("own subscription can be removed");
-    assert!(!mgr.is_subscribed(&own_uri));
+    assert!(!mgr.is_subscribed_as(&own_uri, Some(&who)));
 
-    // Unrestricted callers keep the old behaviour.
-    mgr.unsubscribe_as(&fx.storage, &foreign_uri, Some(&principal(None)))
+    // Unrestricted callers keep the old behaviour for their own subscriptions.
+    mgr.unsubscribe_as(&fx.storage, &foreign_uri, Some(&unrestricted))
         .expect("unrestricted unsubscribe");
     assert_eq!(mgr.count(), 0);
+}
+
+#[test]
+fn subscriptions_are_isolated_per_principal() {
+    let fx = fixture();
+    let alice = TransportPrincipal::from_token_claims(TokenClaims {
+        user_id: UserId::from_string("alice"),
+        key_id: "key-alice".to_string(),
+        permissions: PermissionSet::standard_user(),
+        namespace: Some(OWN_WS.to_string()),
+        issued_at: Utc::now(),
+        expires_at: None,
+    })
+    .unwrap();
+    let bob = TransportPrincipal::from_token_claims(TokenClaims {
+        user_id: UserId::from_string("bob"),
+        key_id: "key-bob".to_string(),
+        permissions: PermissionSet::standard_user(),
+        namespace: Some(OWN_WS.to_string()),
+        issued_at: Utc::now(),
+        expires_at: None,
+    })
+    .unwrap();
+
+    let mgr = ResourceSubscriptionManager::new();
+    let uri = format!("engram://workspace/{OWN_WS}");
+    mgr.subscribe_as(&fx.storage, &uri, Some(&alice)).unwrap();
+    mgr.subscribe_as(&fx.storage, &uri, Some(&bob)).unwrap();
+    assert_eq!(
+        mgr.count(),
+        2,
+        "ADR #2: distinct principals subscribing to the same URI must have isolated entries"
+    );
+
+    mgr.unsubscribe_as(&fx.storage, &uri, Some(&alice)).unwrap();
+    assert!(
+        mgr.is_subscribed(&uri),
+        "ADR #2: alice unsubscribing must not drop bob's subscription"
+    );
+    assert_eq!(mgr.count(), 1);
 }

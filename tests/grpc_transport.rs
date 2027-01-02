@@ -134,6 +134,14 @@ impl McpHandler for TestHandler {
             ),
         }
     }
+
+    fn handle_request_as(
+        &self,
+        request: McpRequest,
+        _principal: Option<engram::auth::TransportPrincipal>,
+    ) -> McpResponse {
+        self.handle_request(request)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -821,6 +829,14 @@ impl McpHandler for CountingHandler {
     fn handle_request(&self, request: McpRequest) -> McpResponse {
         self.calls.fetch_add(1, Ordering::SeqCst);
         McpResponse::success(request.id, json!({"reached_handler": true}))
+    }
+
+    fn handle_request_as(
+        &self,
+        request: McpRequest,
+        _principal: Option<engram::auth::TransportPrincipal>,
+    ) -> McpResponse {
+        self.handle_request(request)
     }
 }
 

@@ -848,7 +848,9 @@ fn garden_evicts_merged_and_compressed_vectors_after_commit() {
             Ok(())
         })
         .unwrap();
-    assert!(memory_garden(&ctx, json!({})).get("error").is_some());
+    assert!(memory_garden(&ctx, json!({"dry_run": false}))
+        .get("error")
+        .is_some());
     ctx.storage
         .with_connection(|conn| {
             conn.execute_batch("DROP TRIGGER refuse_garden")?;
@@ -856,7 +858,7 @@ fn garden_evicts_merged_and_compressed_vectors_after_commit() {
         })
         .unwrap();
     assert!(ids.iter().all(|id| ctx.hnsw_index.read().contains(id)));
-    let report = memory_garden(&ctx, json!({}));
+    let report = memory_garden(&ctx, json!({"dry_run": false}));
     assert_eq!(report["memories_merged"], 1, "{report}");
     assert_eq!(report["memories_compressed"], 1, "{report}");
     assert!(ids.iter().all(|id| !ctx.hnsw_index.read().contains(id)));
@@ -873,7 +875,10 @@ fn garden_late_eviction_keeps_the_completed_drain_vector() {
     )["id"]
         .as_i64()
         .unwrap();
-    assert_eq!(memory_garden(&ctx, json!({}))["memories_compressed"], 1);
+    assert_eq!(
+        memory_garden(&ctx, json!({"dry_run": false}))["memories_compressed"],
+        1
+    );
     // The drain commits and publishes before a delayed garden notification.
     crate::embedding::drain_pending_embeddings_observed(
         &ctx.storage,
@@ -899,7 +904,10 @@ fn garden_late_observer_cannot_republish_superseded_content() {
         .as_i64()
         .unwrap();
     assert!(ctx.hnsw_index.read().contains(&id));
-    assert_eq!(memory_garden(&ctx, json!({}))["memories_compressed"], 1);
+    assert_eq!(
+        memory_garden(&ctx, json!({"dry_run": false}))["memories_compressed"],
+        1
+    );
     // Delivery of the pre-garden callback after the new pending job exists.
     super::create::index_embedding(&ctx, id);
     assert!(

@@ -540,4 +540,60 @@ mod tests {
             .expect("live dedup should upsert existing supersedes crossref cleanly");
         assert_eq!(live_res.duplicates_archived, 1);
     }
+
+    #[test]
+    fn test_dream_pipeline_config_and_dream_run_now_default_to_dry_run() {
+        assert!(
+            DreamPipelineConfig::default().dry_run,
+            "ADR #1: DreamPipelineConfig::default() must default to dry_run = true"
+        );
+
+        let (storage, ctx) = setup_test_context();
+        let workspace = "test_dream_default_dry_run";
+        let m1 = storage
+            .with_transaction(|conn| {
+                create_memory(
+                    conn,
+                    &CreateMemoryInput {
+                        content: "Primary architecture decision".to_string(),
+                        workspace: Some(workspace.to_string()),
+                        importance: Some(0.9),
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap();
+        let m2 = storage
+            .with_transaction(|conn| {
+                create_memory(
+                    conn,
+                    &CreateMemoryInput {
+                        content: "Near duplicate architecture decision".to_string(),
+                        workspace: Some(workspace.to_string()),
+                        importance: Some(0.5),
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap();
+        storage
+            .with_transaction(|conn| {
+                insert_embedding(conn, m1.id, &[1.0, 0.0, 0.0, 0.0]);
+                insert_embedding(conn, m2.id, &[0.99, 0.01, 0.0, 0.0]);
+                Ok(())
+            })
+            .unwrap();
+
+        let resp = dream_run_now(&ctx, serde_json::json!({"workspace": workspace}));
+        assert_eq!(resp["status"], "success", "{resp}");
+        assert_eq!(resp["dry_run"], serde_json::json!(true), "{resp}");
+        let loaded2 = storage
+            .with_connection(|conn| get_memory(conn, m2.id))
+            .unwrap();
+        assert_eq!(
+            loaded2.lifecycle_state,
+            LifecycleState::Active,
+            "default dream_run_now must not mutate memories without dry_run=false"
+        );
+    }
 }

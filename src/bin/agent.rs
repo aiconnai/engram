@@ -41,14 +41,17 @@ enum Commands {
         #[arg(long, env = "ENGRAM_DB_PATH")]
         db_path: Option<String>,
     },
-    /// Run (or preview) memory garden maintenance.
+    /// Run (or preview) memory garden maintenance (defaults to dry-run unless --apply is passed).
     Garden {
         /// Workspace to garden.
         #[arg(long, default_value = "default")]
         workspace: String,
-        /// Dry-run: show what would be done without making changes.
+        /// Dry-run: show what would be done without making changes (default unless --apply).
         #[arg(long)]
         preview: bool,
+        /// Apply garden changes to the database (without --apply, runs in dry-run preview mode).
+        #[arg(long)]
+        apply: bool,
         /// Path to the SQLite database file.
         #[arg(long, env = "ENGRAM_DB_PATH")]
         db_path: Option<String>,
@@ -176,14 +179,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Garden {
             workspace,
             preview,
+            apply,
             db_path,
         } => {
+            let dry_run = preview || !apply;
             let path = resolve_db_path(db_path);
             let storage = open_storage(&path)?;
 
-            if preview {
+            if dry_run {
                 println!(
-                    "engram-agent garden preview — workspace: '{}' (dry-run)",
+                    "engram-agent garden preview — workspace: '{}' (dry-run; pass --apply to commit)",
                     workspace
                 );
             } else {
@@ -193,13 +198,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             storage.with_connection(|conn| {
                 let config = GardenConfig {
-                    dry_run: preview,
+                    dry_run,
                     ..GardenConfig::default()
                 };
                 let gardener = MemoryGardener::new(config);
                 let report = gardener.garden(conn, &workspace)?;
 
-                let label = if preview { "would " } else { "" };
+                let label = if dry_run { "would " } else { "" };
                 println!("\nGarden report:");
                 println!("  memories {}pruned: {}", label, report.memories_pruned);
                 println!("  memories {}merged: {}", label, report.memories_merged);

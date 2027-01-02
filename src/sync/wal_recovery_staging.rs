@@ -347,14 +347,17 @@ fn write_frames<S: PageSink>(
     Ok(commits_applied)
 }
 
-/// Run `PRAGMA integrity_check` on the staged file when requested.
+/// Run `PRAGMA integrity_check` on the staged file (mandatory per ADR #9).
 fn verify_integrity(
     path: &Path,
     options: &RecoveryOptions,
     size: u64,
 ) -> Result<String, WalReplicationError> {
     if !options.verify_integrity {
-        return Ok("skipped".to_string());
+        return Err(WalReplicationError::IntegrityCheckFailed(
+            "verify_integrity=false is not permitted; PRAGMA integrity_check is mandatory"
+                .to_string(),
+        ));
     }
     if size == 0 {
         return Err(WalReplicationError::IntegrityCheckFailed(
@@ -405,26 +408,48 @@ mod tests {
         }
     }
 
-    fn frames() -> Vec<WalFrame> {
-        (1..=3)
-            .map(|i| WalFrame {
-                frame_index: i,
-                page_number: i,
-                db_size_pages: i,
-                salt1: 0,
-                salt2: 0,
-                checksum1: 0,
-                checksum2: 0,
-                data: vec![i as u8; PAGE as usize],
-            })
+    fn valid_sqlite_three_pages() -> Vec<Vec<u8>> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p = dir.path().join("valid3.db");
+        let c = Connection::open(&p).expect("open valid3");
+        c.execute_batch(
+            "PRAGMA page_size = 512;
+             CREATE TABLE t1 (id INTEGER PRIMARY KEY, body TEXT);
+             CREATE TABLE t2 (id INTEGER PRIMARY KEY, body TEXT);",
+        )
+        .expect("init valid3");
+        drop(c);
+        let bytes = fs::read(&p).expect("read valid3");
+        assert_eq!(
+            bytes.len(),
+            3 * PAGE as usize,
+            "expected 3-page 512-byte SQLite DB"
+        );
+        bytes
+            .chunks_exact(PAGE as usize)
+            .map(|c| c.to_vec())
             .collect()
     }
 
-    fn no_integrity() -> RecoveryOptions {
-        RecoveryOptions {
-            verify_integrity: false,
-            ..Default::default()
-        }
+    fn frames() -> Vec<WalFrame> {
+        let pages = valid_sqlite_three_pages();
+        pages
+            .into_iter()
+            .enumerate()
+            .map(|(idx, data)| {
+                let i = (idx + 1) as u32;
+                WalFrame {
+                    frame_index: i,
+                    page_number: i,
+                    db_size_pages: if i == 3 { 3 } else { i },
+                    salt1: 0,
+                    salt2: 0,
+                    checksum1: 0,
+                    checksum2: 0,
+                    data,
+                }
+            })
+            .collect()
     }
 
     fn staging_leftovers(dir: &Path) -> Vec<String> {
@@ -448,7 +473,7 @@ mod tests {
             StageSeed::ExistingTarget,
             PAGE,
             &refs,
-            &no_integrity(),
+            &RecoveryOptions::default(),
             Instant::now(),
             |path| {
                 Ok(FailingSink {
@@ -493,9 +518,10 @@ mod tests {
 
         let report = run_with(&target, usize::MAX, false).expect("replay");
         assert_eq!(report.commits_applied, 3);
+        assert_eq!(report.integrity_check, "ok");
         let bytes = fs::read(&target).expect("read");
         assert_eq!(bytes.len(), 3 * PAGE as usize);
-        assert_eq!(bytes[PAGE as usize * 2], 3);
+        assert!(bytes.starts_with(b"SQLite format 3\0"));
         assert!(staging_leftovers(dir.path()).is_empty());
     }
 
@@ -543,6 +569,24 @@ mod tests {
         };
         let err = verify_integrity(&empty, &opts, 0)
             .expect_err("verify_integrity=true must reject empty (0-byte) staged DB");
+        assert!(
+            matches!(err, WalReplicationError::IntegrityCheckFailed(_)),
+            "expected IntegrityCheckFailed, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_verify_integrity_false_is_rejected_and_never_skipped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let staged = dir.path().join("staged.db");
+        fs::write(&staged, vec![0_u8; 512]).expect("write staged");
+
+        let opts = RecoveryOptions {
+            verify_integrity: false,
+            ..Default::default()
+        };
+        let err = verify_integrity(&staged, &opts, 512)
+            .expect_err("ADR #9: verify_integrity=false must be rejected, never skipped");
         assert!(
             matches!(err, WalReplicationError::IntegrityCheckFailed(_)),
             "expected IntegrityCheckFailed, got {err:?}"

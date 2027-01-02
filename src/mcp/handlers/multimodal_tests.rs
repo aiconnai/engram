@@ -556,3 +556,63 @@ fn read_media_file_bounded_rejects_oversized_file() {
         other => panic!("expected InvalidInput error, got: {other:?}"),
     }
 }
+
+#[test]
+fn adr3_network_media_requires_env_dir_and_local_stdio_confines_to_data_dir_media() {
+    let root = tempfile::tempdir().unwrap();
+    let data_dir = root.path().join("data");
+    let media_dir = data_dir.join("media");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    let outside = root.path().join("secret.png");
+    let inside = media_dir.join("ok.png");
+    std::fs::write(&outside, b"outside png").unwrap();
+    std::fs::write(&inside, b"inside png").unwrap();
+
+    let storage = crate::storage::Storage::open(crate::types::StorageConfig {
+        db_path: data_dir.join("engram.db").to_string_lossy().to_string(),
+        storage_mode: crate::types::StorageMode::Local,
+        cloud_uri: None,
+        encrypt_cloud: false,
+        confidence_half_life_days: 30.0,
+        auto_sync: false,
+        sync_debounce_ms: 5000,
+    })
+    .unwrap();
+    let make_disk_ctx = |principal| {
+        let mut ctx = make_ctx();
+        ctx.storage = storage.clone();
+        ctx.principal = principal;
+        ctx
+    };
+
+    with_media_base_dir_str(None, || {
+        // 1. Network caller without ENGRAM_MEDIA_BASE_DIR must fail closed.
+        let net_ctx = make_disk_ctx(Some(crate::auth::TransportPrincipal::ProcessBearer(
+            crate::auth::AuthContext::system(),
+        )));
+        let net_res =
+            memory_ingest_media(&net_ctx, json!({"media_path": inside.to_string_lossy()}));
+        assert!(
+            net_res
+                .get("error")
+                .and_then(|v| v.as_str())
+                .is_some_and(|e| e.contains("ENGRAM_MEDIA_BASE_DIR")),
+            "ADR #3: network media_ingest without ENGRAM_MEDIA_BASE_DIR must fail closed: {net_res}"
+        );
+
+        // 2. Local stdio on disk DB defaults confinement to <data_dir>/media.
+        let stdio_ctx = make_disk_ctx(None);
+        let escaped =
+            memory_ingest_media(&stdio_ctx, json!({"media_path": outside.to_string_lossy()}));
+        assert!(
+            escaped.get("error").is_some(),
+            "ADR #3: local stdio media read outside <data_dir>/media must be refused: {escaped}"
+        );
+
+        let ok = memory_ingest_media(&stdio_ctx, json!({"media_path": inside.to_string_lossy()}));
+        assert!(
+            ok.get("error").is_none(),
+            "ADR #3: local stdio media read inside <data_dir>/media should succeed: {ok}"
+        );
+    });
+}

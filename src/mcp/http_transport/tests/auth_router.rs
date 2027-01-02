@@ -711,3 +711,73 @@ fn keyless_boundary_refuses_ambiguous_or_malformed_headers() {
     assert_eq!(denial(&[("host", local), ("origin", local_origin)]), None);
     assert_eq!(denial(&[]), None);
 }
+
+#[tokio::test]
+async fn http_rejects_tools_call_without_id_before_dispatch() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = test_app_with_handler(
+        Arc::new(CountingMcpHandler {
+            calls: Arc::clone(&calls),
+        }),
+        Some("secret"),
+        0,
+        0,
+    );
+
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/mcp")
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer secret")
+        .body(axum::body::Body::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "params": {"name": "memory_list", "arguments": {}}
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+
+    let response = app.oneshot(req).await.expect("handled");
+    assert_eq!(
+        response.status(),
+        StatusCode::BAD_REQUEST,
+        "ADR #2: tools/call without id must fail with 400 Bad Request, not 202 Accepted"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn http_anonymous_loopback_rejects_mutating_unknown_and_malformed_tools_call() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = test_app_with_handler(
+        Arc::new(CountingMcpHandler {
+            calls: Arc::clone(&calls),
+        }),
+        None,
+        0,
+        0,
+    );
+
+    for body in [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "resources/subscribe", "params": {"uri": "engram://memory/1"}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "resources/unsubscribe", "params": {"uri": "engram://memory/1"}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "custom/unknown", "params": {}}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"arguments": {"workspace": "default"}}}),
+    ] {
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/mcp")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let response = app.clone().oneshot(req).await.expect("handled");
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "ADR #6a: AnonymousLoopback must fail closed on {body}"
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}

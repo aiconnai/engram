@@ -223,6 +223,14 @@ impl McpHandler for TestHandler {
             ),
         }
     }
+
+    fn handle_request_as(
+        &self,
+        request: McpRequest,
+        _principal: Option<engram::auth::TransportPrincipal>,
+    ) -> McpResponse {
+        self.handle_request(request)
+    }
 }
 
 // Q4 contract matrix (principal-aware tools/call envelopes, pagination, lifecycle).

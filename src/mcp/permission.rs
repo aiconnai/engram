@@ -143,11 +143,32 @@ pub fn required_mode_for_call(tool_name: &str, params: &Value) -> PermissionMode
     {
         return markdown_required_mode();
     }
-    // The query image is read from a server path. Without a configured media
-    // root nothing confines that read, so it needs the same elevated mode as
-    // unconfined Markdown filesystem access. With a root, the handler
-    // canonicalizes and confines the path (no `..` or symlink escape).
-    if canonical == "memory_search_by_image" && !media_base_dir_configured() {
+    // ADR #3: Snapshot and WAL replication operations touch server-side archive
+    // and database paths directly, so they always require at least maintenance.
+    if matches!(
+        canonical,
+        "snapshot_create"
+            | "snapshot_inspect"
+            | "snapshot_load"
+            | "replication_status"
+            | "replication_flush"
+            | "replication_recover"
+    ) {
+        return base.max(PermissionMode::Maintenance);
+    }
+    // ADR #3: Server-side media reads require ENGRAM_MEDIA_BASE_DIR confinement;
+    // without a configured media root they need maintenance mode across all
+    // multimodal filesystem tools (uniform with memory_search_by_image).
+    if matches!(
+        canonical,
+        "memory_search_by_image"
+            | "memory_describe_image"
+            | "memory_transcribe_audio"
+            | "memory_process_video"
+            | "memory_ingest_media"
+            | "memory_upload_image"
+    ) && !media_base_dir_configured()
+    {
         return base.max(PermissionMode::Maintenance);
     }
     let writes = WRITE_FLAG_PARAMS
@@ -1620,5 +1641,40 @@ mod tests {
         let agent_a = token("agent-a", PermissionSet::standard_user());
         assert_eq!(extract_agent_id(&spoofed, Some(&agent_a)), Some("agent-a"));
         assert!(lookup(&spoofed, Some(&agent_a)).is_some());
+    }
+
+    #[test]
+    fn adr3_snapshot_replication_and_unconfined_multimodal_require_maintenance() {
+        let _guard = MEDIA_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prev = std::env::var_os("ENGRAM_MEDIA_BASE_DIR");
+        std::env::remove_var("ENGRAM_MEDIA_BASE_DIR");
+
+        for tool in [
+            "snapshot_create",
+            "snapshot_inspect",
+            "snapshot_load",
+            "replication_status",
+            "replication_flush",
+            "replication_recover",
+            "memory_describe_image",
+            "memory_transcribe_audio",
+            "memory_process_video",
+            "memory_ingest_media",
+            "memory_upload_image",
+            "memory_search_by_image",
+        ] {
+            let mode = required_mode_for_call(tool, &serde_json::json!({}));
+            assert!(
+                mode >= PermissionMode::Maintenance,
+                "ADR #3: {tool} must require at least Maintenance mode when unconfined, got {mode:?}"
+            );
+        }
+
+        match prev {
+            Some(v) => std::env::set_var("ENGRAM_MEDIA_BASE_DIR", v),
+            None => std::env::remove_var("ENGRAM_MEDIA_BASE_DIR"),
+        }
     }
 }

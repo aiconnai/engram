@@ -1,4 +1,5 @@
 //! Integration tests for Cloudflare R2 / S3 SQLite WAL Delta Replication & PITR.
+#![allow(deprecated)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

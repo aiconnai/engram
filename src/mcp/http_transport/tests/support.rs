@@ -24,6 +24,14 @@ impl McpHandler for TestMcpHandler {
     fn handle_request(&self, request: McpRequest) -> McpResponse {
         McpResponse::success(request.id, json!({"ok": true}))
     }
+
+    fn handle_request_as(
+        &self,
+        request: McpRequest,
+        _principal: Option<crate::auth::TransportPrincipal>,
+    ) -> McpResponse {
+        self.handle_request(request)
+    }
 }
 
 pub(super) struct CountingMcpHandler {
@@ -34,6 +42,14 @@ impl McpHandler for CountingMcpHandler {
     fn handle_request(&self, request: McpRequest) -> McpResponse {
         self.calls.fetch_add(1, Ordering::SeqCst);
         McpResponse::success(request.id, json!({"ok": true}))
+    }
+
+    fn handle_request_as(
+        &self,
+        request: McpRequest,
+        _principal: Option<crate::auth::TransportPrincipal>,
+    ) -> McpResponse {
+        self.handle_request(request)
     }
 }
 

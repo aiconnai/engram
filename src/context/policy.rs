@@ -294,14 +294,14 @@ impl OperationalContextPolicy {
             self.redact_phone_numbers |= v;
         }
         if let Some(v) = value.get("allow_sensitive_raw").and_then(parse_bool_value) {
-            self.allow_sensitive_raw = v;
+            self.allow_sensitive_raw &= v;
         }
         if let Some(v) = value
             .get("allow_sensitive_command_persistence")
             .or_else(|| value.get("allow_sensitive_persistence"))
             .and_then(parse_bool_value)
         {
-            self.allow_sensitive_command_persistence = v;
+            self.allow_sensitive_command_persistence &= v;
         }
         if let Some(patterns) = value
             .get("custom_secret_patterns")
@@ -719,8 +719,9 @@ mod tests {
 
         assert!(policy.redact_emails);
         assert!(policy.redact_phone_numbers);
-        assert!(policy.allow_sensitive_raw);
-        assert!(policy.allow_sensitive_command_persistence);
+        // ADR #6a: caller params may tighten redaction but never relax allow_sensitive_* defaults.
+        assert!(!policy.allow_sensitive_raw);
+        assert!(!policy.allow_sensitive_command_persistence);
         assert_eq!(policy.custom_secret_patterns.len(), 1);
     }
 
@@ -760,5 +761,39 @@ mod tests {
                 .contains(&"EXTRA_SECRET_[A-Z]+".to_string()),
             "caller params should still append additional custom patterns"
         );
+    }
+
+    #[test]
+    fn apply_value_cannot_relax_allow_sensitive_flags() {
+        let mut policy = OperationalContextPolicy::default();
+        assert!(!policy.allow_sensitive_raw);
+        assert!(!policy.allow_sensitive_command_persistence);
+
+        policy.apply_value(&json!({
+            "allow_sensitive_raw": true,
+            "allow_sensitive_command_persistence": true
+        }));
+
+        assert!(
+            !policy.allow_sensitive_raw,
+            "ADR #6a: caller params must never enable allow_sensitive_raw when operator left it false"
+        );
+        assert!(
+            !policy.allow_sensitive_command_persistence,
+            "ADR #6a: caller params must never enable allow_sensitive_command_persistence when operator left it false"
+        );
+
+        // Operator-enabled flags can still be tightened to false by caller params.
+        let mut op_enabled = OperationalContextPolicy {
+            allow_sensitive_raw: true,
+            allow_sensitive_command_persistence: true,
+            ..Default::default()
+        };
+        op_enabled.apply_value(&json!({
+            "allow_sensitive_raw": false,
+            "allow_sensitive_command_persistence": false
+        }));
+        assert!(!op_enabled.allow_sensitive_raw);
+        assert!(!op_enabled.allow_sensitive_command_persistence);
     }
 }

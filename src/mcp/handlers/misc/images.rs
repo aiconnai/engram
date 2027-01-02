@@ -22,20 +22,46 @@ pub fn memory_upload_image(ctx: &HandlerContext, params: Value) -> Value {
         return json!({"error": e.to_string()});
     }
 
-    // Honor ENGRAM_MEDIA_BASE_DIR confinement when configured, matching multimodal handlers.
-    let validated_path = if let Some(base_str) = std::env::var("ENGRAM_MEDIA_BASE_DIR")
+    // ADR #3: Enforce ENGRAM_MEDIA_BASE_DIR confinement (required on network
+    // transports; defaults to <data_dir>/media for local file-backed stdio).
+    let configured_base = std::env::var("ENGRAM_MEDIA_BASE_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty())
-    {
-        let canonical = match std::fs::canonicalize(file_path) {
+        .map(std::path::PathBuf::from);
+    let effective_base = match configured_base {
+        Some(base) => Some(base),
+        None if ctx.principal.is_some() => {
+            return json!({
+                "error": "ENGRAM_MEDIA_BASE_DIR must be configured for network media operations"
+            });
+        }
+        None => {
+            let db_path = ctx.storage.db_path();
+            if db_path == ":memory:" {
+                None
+            } else {
+                std::path::Path::new(db_path)
+                    .parent()
+                    .map(|p| p.join("media"))
+            }
+        }
+    };
+    let validated_path = if let Some(base_dir) = effective_base {
+        let raw_path = std::path::Path::new(file_path);
+        let candidate = if raw_path.is_relative() {
+            base_dir.join(raw_path)
+        } else {
+            raw_path.to_path_buf()
+        };
+        let canonical = match std::fs::canonicalize(&candidate) {
             Ok(p) => p,
             Err(e) => return json!({"error": format!("file_path is not accessible: {e}")}),
         };
-        let base = match std::fs::canonicalize(&base_str) {
+        let base = match std::fs::canonicalize(&base_dir) {
             Ok(b) => b,
             Err(e) => {
                 return json!({
-                    "error": format!("ENGRAM_MEDIA_BASE_DIR is not accessible: {e}")
+                    "error": format!("media base directory is not accessible: {e}")
                 })
             }
         };

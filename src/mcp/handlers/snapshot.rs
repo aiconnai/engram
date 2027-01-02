@@ -25,29 +25,16 @@ fn parse_hex_key(hex_str: &str) -> std::result::Result<[u8; 32], String> {
 
 // ── Path validation ───────────────────────────────────────────────────────────
 
+pub(crate) use super::path_confinement::{
+    effective_snapshots_base_dir, validate_snapshot_path_with_base,
+};
+
 /// Validate a snapshot path against traversal, final symlinks, and boundary constraints
-/// using the exact same [`resolve_snapshot_location`](crate::snapshot::fs_safe::resolve_snapshot_location)
-/// interpretation as descriptor-relative snapshot I/O.
-///
-/// When `ENGRAM_SNAPSHOTS_DIR` is set, relative paths resolve strictly beneath
-/// `ENGRAM_SNAPSHOTS_DIR` and absolute paths must reside within it.
+/// using `ENGRAM_SNAPSHOTS_DIR` when configured.
+#[cfg(test)]
 pub(crate) fn validate_snapshot_path(path: &str) -> Result<std::path::PathBuf, String> {
     let base_dir = crate::snapshot::fs_safe::configured_snapshots_base_dir();
-    let loc = crate::snapshot::fs_safe::resolve_snapshot_location(
-        std::path::Path::new(path),
-        base_dir.as_deref(),
-    )
-    .map_err(|e| e.to_string())?;
-
-    // Reject any symlink on the final component (including dangling symlinks where
-    // `exists()` is false) at the exact effective location.
-    if let Ok(meta) = std::fs::symlink_metadata(&loc.effective_path) {
-        if meta.file_type().is_symlink() {
-            return Err(format!("path '{}' must not be a symbolic link", path));
-        }
-    }
-
-    Ok(loc.effective_path)
+    validate_snapshot_path_with_base(path, base_dir.as_deref())
 }
 
 /// Strictly parse an optional 32-byte hex key parameter.
@@ -85,12 +72,16 @@ pub fn snapshot_create(ctx: &HandlerContext, params: Value) -> Value {
         None => return json!({"error": "output_path is required"}),
     };
 
-    let base_dir = crate::snapshot::fs_safe::configured_snapshots_base_dir();
-    let raw_output_path = std::path::Path::new(&output_path);
-    let effective_output_path = match validate_snapshot_path(&output_path) {
-        Ok(p) => p,
-        Err(e) => return json!({"error": format!("Invalid output_path: {}", e)}),
+    let base_dir = match effective_snapshots_base_dir(ctx, true) {
+        Ok(dir) => dir,
+        Err(e) => return json!({"error": e}),
     };
+    let raw_output_path = std::path::Path::new(&output_path);
+    let effective_output_path =
+        match validate_snapshot_path_with_base(&output_path, base_dir.as_deref()) {
+            Ok(p) => p,
+            Err(e) => return json!({"error": format!("Invalid output_path: {}", e)}),
+        };
     if let Err(e) = ctx
         .storage
         .refuse_active_sqlite_artifact(&effective_output_path)
@@ -210,9 +201,12 @@ pub fn snapshot_load(ctx: &HandlerContext, params: Value) -> Value {
         None => return json!({"error": "path is required"}),
     };
 
-    let base_dir = crate::snapshot::fs_safe::configured_snapshots_base_dir();
+    let base_dir = match effective_snapshots_base_dir(ctx, false) {
+        Ok(dir) => dir,
+        Err(e) => return json!({"error": e}),
+    };
     let raw_path = std::path::Path::new(&path_str);
-    let effective_path = match validate_snapshot_path(&path_str) {
+    let effective_path = match validate_snapshot_path_with_base(&path_str, base_dir.as_deref()) {
         Ok(p) => p,
         Err(e) => return json!({"error": format!("Invalid path: {}", e)}),
     };
@@ -331,9 +325,12 @@ pub fn snapshot_inspect(ctx: &HandlerContext, params: Value) -> Value {
         None => return json!({"error": "path is required"}),
     };
 
-    let base_dir = crate::snapshot::fs_safe::configured_snapshots_base_dir();
+    let base_dir = match effective_snapshots_base_dir(ctx, false) {
+        Ok(dir) => dir,
+        Err(e) => return json!({"error": e}),
+    };
     let raw_path = std::path::Path::new(&path_str);
-    let effective_path = match validate_snapshot_path(&path_str) {
+    let effective_path = match validate_snapshot_path_with_base(&path_str, base_dir.as_deref()) {
         Ok(p) => p,
         Err(e) => return json!({"error": format!("Invalid path: {}", e)}),
     };
@@ -559,8 +556,8 @@ mod tests {
         use std::sync::Arc;
 
         let _g = ENV_LOCK.lock().unwrap();
-        std::env::remove_var("ENGRAM_SNAPSHOTS_DIR");
         let dir = tempfile::tempdir().expect("tempdir");
+        std::env::set_var("ENGRAM_SNAPSHOTS_DIR", dir.path());
         let snap_path = dir.path().join("iso.egm");
 
         let src = crate::storage::Storage::open_in_memory().unwrap();
@@ -624,6 +621,7 @@ mod tests {
             resp["error"]["code"], "permission_denied",
             "direct snapshot_load handler must refuse Isolate for restricted principal: {resp}"
         );
+        std::env::remove_var("ENGRAM_SNAPSHOTS_DIR");
     }
 
     #[test]
@@ -659,5 +657,96 @@ mod tests {
         );
 
         std::env::remove_var("ENGRAM_SNAPSHOTS_DIR");
+    }
+
+    #[test]
+    fn adr3_network_snapshot_requires_env_dir_and_local_stdio_confines_to_data_dir_snapshots() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("ENGRAM_SNAPSHOTS_DIR");
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let data_dir = root.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let db_path = data_dir.join("engram.db");
+        let storage = crate::storage::Storage::open(crate::types::StorageConfig {
+            db_path: db_path.to_string_lossy().to_string(),
+            storage_mode: crate::types::StorageMode::Local,
+            cloud_uri: None,
+            encrypt_cloud: false,
+            confidence_half_life_days: 30.0,
+            auto_sync: false,
+            sync_debounce_ms: 5000,
+        })
+        .unwrap();
+        let embedder = crate::embedding::create_embedder(&Default::default()).unwrap();
+        let make_ctx = |principal| crate::mcp::handlers::HandlerContext {
+            storage: storage.clone(),
+            embedder: embedder.clone(),
+            fuzzy_engine: std::sync::Arc::new(parking_lot::Mutex::new(
+                crate::search::FuzzyEngine::new(),
+            )),
+            search_config: crate::search::SearchConfig::default(),
+            realtime: None,
+            embedding_cache: std::sync::Arc::new(crate::embedding::EmbeddingCache::default()),
+            search_cache: std::sync::Arc::new(crate::search::SearchResultCache::new(
+                Default::default(),
+            )),
+            hnsw_index: std::sync::Arc::new(parking_lot::RwLock::new(
+                crate::search::HnswIndex::new(crate::search::HnswConfig::new(
+                    embedder.dimensions(),
+                    crate::search::VectorMetric::Cosine,
+                )),
+            )),
+            #[cfg(feature = "meilisearch")]
+            meili: None,
+            #[cfg(feature = "meilisearch")]
+            meili_indexer: None,
+            #[cfg(feature = "meilisearch")]
+            meili_sync_interval: 60,
+            #[cfg(feature = "langfuse")]
+            langfuse_runtime: std::sync::Arc::new(tokio::runtime::Runtime::new().unwrap()),
+            progress_reporter: None,
+            principal,
+        };
+
+        // 1. Network caller without ENGRAM_SNAPSHOTS_DIR must fail closed.
+        let net_ctx = make_ctx(Some(crate::auth::TransportPrincipal::ProcessBearer(
+            crate::auth::AuthContext::system(),
+        )));
+        let inside_snap = data_dir.join("snapshots").join("net.egm");
+        let net_res = super::snapshot_create(
+            &net_ctx,
+            serde_json::json!({"output_path": inside_snap.to_string_lossy()}),
+        );
+        assert!(
+            net_res
+                .get("error")
+                .and_then(|v| v.as_str())
+                .is_some_and(|e| e.contains("ENGRAM_SNAPSHOTS_DIR")),
+            "ADR #3: network snapshot_create without ENGRAM_SNAPSHOTS_DIR must fail closed: {net_res}"
+        );
+
+        // 2. Local stdio caller on disk DB confines default paths under <data_dir>/snapshots.
+        let stdio_ctx = make_ctx(None);
+        let outside_snap = root.path().join("outside.egm");
+        let escaped = super::snapshot_create(
+            &stdio_ctx,
+            serde_json::json!({"output_path": outside_snap.to_string_lossy()}),
+        );
+        assert!(
+            escaped.get("error").is_some(),
+            "ADR #3: local stdio snapshot outside <data_dir>/snapshots must be refused: {escaped}"
+        );
+        assert!(!outside_snap.exists());
+
+        let allowed = super::snapshot_create(
+            &stdio_ctx,
+            serde_json::json!({"output_path": inside_snap.to_string_lossy()}),
+        );
+        assert!(
+            allowed.get("error").is_none(),
+            "ADR #3: local stdio snapshot inside <data_dir>/snapshots should succeed: {allowed}"
+        );
+        assert!(inside_snap.exists());
     }
 }

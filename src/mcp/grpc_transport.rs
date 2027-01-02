@@ -117,6 +117,18 @@ fn principal_from_request<T>(
     }
 }
 
+fn structured_permission_denied(message: &str) -> Status {
+    Status::permission_denied(
+        serde_json::json!({
+            "error": {
+                "code": "permission_denied",
+                "message": message,
+            }
+        })
+        .to_string(),
+    )
+}
+
 #[allow(clippy::result_large_err)]
 fn authorize_request(principal: &TransportPrincipal, request: &McpRequest) -> Result<(), Status> {
     let is_anonymous = matches!(principal, TransportPrincipal::AnonymousLoopback(_));
@@ -124,7 +136,11 @@ fn authorize_request(principal: &TransportPrincipal, request: &McpRequest) -> Re
         match request.method.as_str() {
             methods::INITIALIZE | methods::LIST_TOOLS => return Ok(()),
             methods::CALL_TOOL => {}
-            _ => return Err(Status::permission_denied("permission denied")),
+            _ => {
+                return Err(structured_permission_denied(
+                    "Anonymous loopback callers may only use initialize, tools/list, and default-workspace read tools",
+                ))
+            }
         }
     }
 
@@ -137,14 +153,27 @@ fn authorize_request(principal: &TransportPrincipal, request: &McpRequest) -> Re
     let parts = crate::mcp::permission::tool_call_parts(&request.params);
     let Some((tool_name, arguments)) = parts else {
         return if is_anonymous {
-            Err(Status::permission_denied("permission denied"))
+            Err(structured_permission_denied(
+                "Malformed tools/call request denied for anonymous loopback principal",
+            ))
         } else {
             Ok(())
         };
     };
 
+    if let Some(denial) = crate::mcp::permission::check_transport_authorization(
+        None,
+        tool_name,
+        arguments,
+        Some(principal),
+    ) {
+        return Err(Status::permission_denied(denial.to_string()));
+    }
+
     if is_anonymous && !is_anonymous_default_list(tool_name, &request.params) {
-        return Err(Status::permission_denied("permission denied"));
+        return Err(structured_permission_denied(
+            "Anonymous loopback gRPC callers may only list the default workspace",
+        ));
     }
 
     let requested_workspaces = requested_workspaces(tool_name, arguments);
@@ -155,7 +184,9 @@ fn authorize_request(principal: &TransportPrincipal, request: &McpRequest) -> Re
             .any(|workspace| !principal.allows_workspace(Some(workspace)))
         || (requests_all_workspaces(arguments) && !allows_all_workspaces(principal))
     {
-        return Err(Status::permission_denied("permission denied"));
+        return Err(structured_permission_denied(
+            "Workspace or permission scope denied",
+        ));
     }
 
     Ok(())
@@ -186,7 +217,9 @@ fn authorize_subscription(
     if permission_denial_for_principal("memory_get", principal, workspace).is_some()
         || (workspace.is_none() && !allows_all_workspaces(principal))
     {
-        return Err(Status::permission_denied("permission denied"));
+        return Err(structured_permission_denied(
+            "Event subscription denied for principal workspace scope",
+        ));
     }
 
     Ok(())
@@ -284,6 +317,11 @@ impl McpService for GrpcMcpService {
         let principal = principal_from_request(&request, &self.api_key)?;
 
         let handler_req = proto_to_handler_request(request.into_inner());
+        if handler_req.method == methods::CALL_TOOL && handler_req.id.is_none() {
+            return Err(Status::invalid_argument(
+                "tools/call requires a non-empty id",
+            ));
+        }
         authorize_request(&principal, &handler_req)?;
         let handler = self.handler.clone();
         let handler_resp = tokio::task::spawn_blocking(move || {
@@ -473,6 +511,14 @@ mod tests {
         fn handle_request(&self, request: McpRequest) -> McpResponse {
             McpResponse::success(request.id, serde_json::json!({"method": request.method}))
         }
+
+        fn handle_request_as(
+            &self,
+            request: McpRequest,
+            _principal: Option<TransportPrincipal>,
+        ) -> McpResponse {
+            self.handle_request(request)
+        }
     }
 
     /// Panics with a payload that stands in for request content and a local path.
@@ -481,6 +527,14 @@ mod tests {
     impl McpHandler for PanickingHandler {
         fn handle_request(&self, _request: McpRequest) -> McpResponse {
             panic!("panic-payload-secret-7f3a /home/someone/private.db");
+        }
+
+        fn handle_request_as(
+            &self,
+            request: McpRequest,
+            _principal: Option<TransportPrincipal>,
+        ) -> McpResponse {
+            self.handle_request(request)
         }
     }
 
@@ -882,5 +936,50 @@ mod tests {
             result.is_ok(),
             "serve_grpc_with_shutdown failed: {result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn grpc_rejects_tools_call_without_id_and_encodes_structured_denial() {
+        let svc = GrpcMcpService::new(Arc::new(EchoHandler), None, None);
+
+        // 1. tools/call with empty id must be rejected with InvalidArgument.
+        let mut req = Request::new(ProtoRequest {
+            id: String::new(),
+            method: methods::CALL_TOOL.to_string(),
+            params_json: serde_json::json!({
+                "name": "memory_list",
+                "arguments": {"workspace": "default"}
+            })
+            .to_string(),
+        });
+        req.extensions_mut()
+            .insert(TransportPrincipal::anonymous_loopback());
+        let err = svc
+            .call(req)
+            .await
+            .expect_err("ADR #2: gRPC tools/call without id must be rejected");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+
+        // 2. Permission denial must carry structured #33 JSON error payload.
+        let mut denied_req = Request::new(ProtoRequest {
+            id: "req-deny".to_string(),
+            method: methods::CALL_TOOL.to_string(),
+            params_json: serde_json::json!({
+                "name": "memory_create",
+                "arguments": {"content": "x", "workspace": "default"}
+            })
+            .to_string(),
+        });
+        denied_req
+            .extensions_mut()
+            .insert(TransportPrincipal::anonymous_loopback());
+        let denied = svc
+            .call(denied_req)
+            .await
+            .expect_err("anonymous write must be denied");
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+        let parsed: serde_json::Value = serde_json::from_str(denied.message())
+            .expect("ADR #6a: gRPC denial message must encode #33 structured JSON");
+        assert_eq!(parsed["error"]["code"], "permission_denied", "{parsed}");
     }
 }

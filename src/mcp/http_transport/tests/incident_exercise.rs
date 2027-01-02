@@ -33,6 +33,14 @@ impl McpHandler for IncidentHandler {
         }
         McpResponse::success(request.id, json!({"content": []}))
     }
+
+    fn handle_request_as(
+        &self,
+        request: McpRequest,
+        _principal: Option<crate::auth::TransportPrincipal>,
+    ) -> McpResponse {
+        self.handle_request(request)
+    }
 }
 
 fn call(name: &str, bearer: &str) -> Request<Body> {

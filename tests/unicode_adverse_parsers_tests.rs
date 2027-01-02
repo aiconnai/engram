@@ -148,8 +148,8 @@ fn garden_preview_and_apply_survive_multibyte_char_at_byte_4096() {
     let preview = dispatch(&ctx, "memory_garden_preview", json!({}));
     assert_no_error(&preview);
 
-    // Applying must store a char-boundary-safe truncated copy.
-    let applied = dispatch(&ctx, "memory_garden", json!({}));
+    // Applying must store a char-boundary-safe truncated copy (ADR #1 requires explicit dry_run: false).
+    let applied = dispatch(&ctx, "memory_garden", json!({"dry_run": false}));
     assert_no_error(&applied);
 
     let stored: String = ctx

@@ -291,19 +291,23 @@ pub fn replication_sync_now(ctx: &HandlerContext, params: Value) -> Value {
         streamer = streamer.with_identifier(id);
     }
 
-    match streamer.flush_delta() {
-        Ok(Some(pack)) => json!({
-            "synced": true,
-            "pack_id": pack.pack_id,
-            "start_frame": pack.start_frame,
-            "end_frame": pack.end_frame,
-            "frame_count": pack.frame_count,
-            "page_size": pack.page_size,
-            "checkpoint_seq": pack.checkpoint_seq,
-            "compressed": pack.compressed,
-            "payload_bytes": pack.payload.len(),
-            "checksum_sha256": pack.checksum_sha256,
-        }),
+    match streamer.prepare_delta() {
+        Ok(Some((pack, ack))) => {
+            let response = json!({
+                "synced": true,
+                "pack_id": pack.pack_id,
+                "start_frame": pack.start_frame,
+                "end_frame": pack.end_frame,
+                "frame_count": pack.frame_count,
+                "page_size": pack.page_size,
+                "checkpoint_seq": pack.checkpoint_seq,
+                "compressed": pack.compressed,
+                "payload_bytes": pack.payload.len(),
+                "checksum_sha256": pack.checksum_sha256,
+            });
+            streamer.ack_delta(ack);
+            response
+        }
         Ok(None) => json!({
             "synced": true,
             "message": "No new WAL frames to replicate (already up to date)",
@@ -350,6 +354,16 @@ pub fn replication_recover_classified(
         .and_then(|v| v.as_str())
         .unwrap_or(default_source);
 
+    let verify_integrity = params
+        .get("verify_integrity")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    if !verify_integrity {
+        return rejected(json!({
+            "error": "verify_integrity=false is not permitted; recovery always enforces PRAGMA integrity_check"
+        }));
+    }
+
     if source_db_path == ":memory:" {
         return rejected(json!({"error": "Cannot recover from in-memory database"}));
     }
@@ -374,10 +388,6 @@ pub fn replication_recover_classified(
         .get("commit_boundary_only")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    let verify_integrity = params
-        .get("verify_integrity")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
 
     let options = RecoveryOptions {
         target_frame,
@@ -387,11 +397,12 @@ pub fn replication_recover_classified(
     };
 
     // G1: never open/close the server's own database files with a raw File.
-    let target_path = Path::new(target_db_path);
-    if let Err(e) = ctx.storage.refuse_active_sqlite_artifact(target_path) {
+    let raw_target_path = Path::new(target_db_path);
+    if let Err(e) = ctx.storage.refuse_active_sqlite_artifact(raw_target_path) {
         return rejected(json!({"error": format!("Invalid target_db_path: {}", e)}));
     }
-    if ctx.storage.is_active_sqlite_artifact(source_db_path) {
+    let active_source = ctx.storage.is_active_sqlite_artifact(source_db_path);
+    if active_source {
         let explicit_wal = params.get("source_wal_path").is_some();
         if target_frame.is_some() || target_time.is_some() || explicit_wal {
             return rejected(
@@ -401,23 +412,64 @@ pub fn replication_recover_classified(
                 target_time and source_wal_path to recover its latest committed state"}),
             );
         }
+    }
+
+    // ADR #3: Confine recovery target and any external source paths under
+    // ENGRAM_SNAPSHOTS_DIR (required on network transports; defaults to
+    // <data_dir>/snapshots for local file-backed stdio).
+    let base_dir =
+        match crate::mcp::handlers::path_confinement::effective_snapshots_base_dir(ctx, true) {
+            Ok(dir) => dir,
+            Err(e) => return rejected(json!({"error": e})),
+        };
+    let effective_target =
+        match crate::mcp::handlers::path_confinement::validate_snapshot_path_with_base(
+            target_db_path,
+            base_dir.as_deref(),
+        ) {
+            Ok(p) => p,
+            Err(e) => return rejected(json!({"error": format!("Invalid target_db_path: {}", e)})),
+        };
+    if let Err(e) = ctx.storage.refuse_active_sqlite_artifact(&effective_target) {
+        return rejected(json!({"error": format!("Invalid target_db_path: {}", e)}));
+    }
+
+    if active_source {
         return engine_result(WalRecoveryEngine::recover_active_database(
             &ctx.storage,
-            target_path,
+            &effective_target,
             &options,
         ));
     }
-    if let Err(e) = ctx.storage.refuse_active_sqlite_artifact(source_db_path) {
+
+    let effective_source =
+        match crate::mcp::handlers::path_confinement::validate_snapshot_path_with_base(
+            source_db_path,
+            base_dir.as_deref(),
+        ) {
+            Ok(p) => p,
+            Err(e) => return rejected(json!({"error": format!("Invalid source_db_path: {}", e)})),
+        };
+    let source_wal_str = source_wal_path.to_string_lossy().to_string();
+    let effective_wal =
+        match crate::mcp::handlers::path_confinement::validate_snapshot_path_with_base(
+            &source_wal_str,
+            base_dir.as_deref(),
+        ) {
+            Ok(p) => p,
+            Err(e) => return rejected(json!({"error": format!("Invalid source_wal_path: {}", e)})),
+        };
+    if let Err(e) = ctx.storage.refuse_active_sqlite_artifact(&effective_source) {
         return rejected(json!({"error": format!("Invalid source_db_path: {}", e)}));
     }
-    if let Err(e) = ctx.storage.refuse_active_sqlite_artifact(&source_wal_path) {
+    if let Err(e) = ctx.storage.refuse_active_sqlite_artifact(&effective_wal) {
         return rejected(json!({"error": format!("Invalid source_wal_path: {}", e)}));
     }
 
     engine_result(WalRecoveryEngine::point_in_time_recovery(
-        Path::new(source_db_path),
-        &source_wal_path,
-        Path::new(target_db_path),
+        &effective_source,
+        &effective_wal,
+        &effective_target,
         &options,
     ))
 }

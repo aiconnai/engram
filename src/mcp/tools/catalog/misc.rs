@@ -13,7 +13,7 @@ pub const TOOLS: &[ToolDef] = &[
                 "properties": {
                     "workspace": {"type": "string", "description": "Optional workspace name to consolidate. Omit to run across all workspaces."},
                     "semantic_dedup_threshold": {"type": "number", "default": 0.92, "description": "Cosine similarity threshold for near-duplicate deduplication."},
-                    "dry_run": {"type": "boolean", "default": false, "description": "When true, scans and reports without mutating database."}
+                    "dry_run": {"type": "boolean", "default": true, "description": "When true (default), scans and reports without mutating database. Pass false to apply."}
                 }
             }"#,
             annotations: ToolAnnotations::idempotent(),

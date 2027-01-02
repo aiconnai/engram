@@ -248,7 +248,12 @@ fn memory_garden_invalidates_search_and_vector_index_after_publishing_delete() {
     let created = dispatch(
         &ctx,
         "memory_create",
-        json!({"content": "gardenwarm keyword fixture", "importance": 0.01}),
+        json!({
+            "content": "gardenwarm keyword fixture",
+            "importance": 0.01,
+            "tier": "daily",
+            "ttl_seconds": 86400
+        }),
     );
     let id = created["id"].as_i64().unwrap();
     ctx.hnsw_index.write().insert(id, &[1.0; 128]);
@@ -258,11 +263,42 @@ fn memory_garden_invalidates_search_and_vector_index_after_publishing_delete() {
     assert_eq!(before[0]["memory"]["id"], id, "{before}");
     assert_eq!(dispatch(&ctx, "memory_search", query.clone()), before);
 
-    let garden = dispatch(&ctx, "memory_garden", json!({"workspace": "default"}));
+    let garden = dispatch(
+        &ctx,
+        "memory_garden",
+        json!({"workspace": "default", "dry_run": false}),
+    );
     assert_eq!(garden["memories_pruned"], 1, "{garden}");
     assert_eq!(dispatch(&ctx, "memory_search", query), json!([]));
     assert!(!ctx.hnsw_index.read().contains(&id));
     let after = dispatch(&ctx, "sync_delta", json!({"since_version": 1}));
     assert_eq!(after["deleted"], json!([id]), "{after}");
     assert_eq!(after["to_version"], 2, "{after}");
+}
+
+#[test]
+fn replication_recover_rejects_verify_integrity_false() {
+    let ctx = context();
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("recovered.db");
+    let resp = dispatch(
+        &ctx,
+        "replication_recover",
+        json!({
+            "target_db_path": target.to_string_lossy(),
+            "verify_integrity": false
+        }),
+    );
+    let err = resp
+        .get("error")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    assert!(
+        err.contains("verify_integrity"),
+        "ADR #9: replication_recover must reject verify_integrity=false, got: {resp}"
+    );
+    assert!(
+        !target.exists(),
+        "rejected recovery must not create target file"
+    );
 }

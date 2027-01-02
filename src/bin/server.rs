@@ -648,6 +648,13 @@ impl McpHandler for EngramHandler {
                 McpResponse::success(request.id, json!({"tools": tools}))
             }
             methods::CALL_TOOL => {
+                if request.id.is_none() {
+                    return McpResponse::error(
+                        None,
+                        -32600,
+                        "Invalid Request: tools/call requires a non-null id".to_string(),
+                    );
+                }
                 let name = request
                     .params
                     .get("name")

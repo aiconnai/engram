@@ -22,6 +22,14 @@ impl McpHandler for ScriptedHandler {
     fn handle_request(&self, request: McpRequest) -> McpResponse {
         (self.0)(request)
     }
+
+    fn handle_request_as(
+        &self,
+        request: McpRequest,
+        _principal: Option<crate::auth::TransportPrincipal>,
+    ) -> McpResponse {
+        self.handle_request(request)
+    }
 }
 
 fn scripted(f: impl Fn(McpRequest) -> McpResponse + Send + Sync + 'static) -> Arc<ScriptedHandler> {

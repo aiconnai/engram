@@ -201,10 +201,60 @@ pub fn validate_resource_uri(uri: &str) -> bool {
     false
 }
 
-/// Thread-safe registry and matcher for active MCP resource subscriptions.
+/// Compute a stable per-principal isolation key for resource subscriptions (ADR #2).
+fn subscription_owner_key(principal: Option<&TransportPrincipal>) -> String {
+    match principal {
+        None => "local:stdio".to_string(),
+        Some(TransportPrincipal::ProcessBearer(ctx)) => format!(
+            "bearer:{}:{}",
+            ctx.user_id.as_str(),
+            ctx.namespace.as_deref().unwrap_or("*")
+        ),
+        Some(TransportPrincipal::StoredToken(ctx)) => format!(
+            "token:{}:{}",
+            ctx.user_id.as_str(),
+            ctx.namespace.as_deref().unwrap_or("*")
+        ),
+        Some(TransportPrincipal::AnonymousLoopback(_)) => "anonymous:loopback".to_string(),
+    }
+}
+
+fn uri_matches_change(sub: &str, workspace: Option<&str>, memory_id: Option<i64>) -> bool {
+    let (path, _) = split_uri(sub);
+
+    if path == "engram://stats" || path == "engram://entities" {
+        return true;
+    }
+
+    if let Some(target_id) = memory_id {
+        if let Some(rest) = path.strip_prefix("engram://memory/") {
+            if let Ok(id) = rest.parse::<i64>() {
+                if id == target_id {
+                    return true;
+                }
+            }
+        }
+    }
+
+    if let Some(ws) = workspace {
+        if let Some(rest) = path.strip_prefix("engram://workspace/") {
+            let ws_name = rest.strip_suffix("/memories").unwrap_or(rest);
+            if ws_name == ws {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Thread-safe registry and matcher for active MCP resource subscriptions,
+/// isolated per authenticated transport principal (ADR #2).
 #[derive(Debug, Clone, Default)]
 pub struct ResourceSubscriptionManager {
-    subscriptions: std::sync::Arc<parking_lot::RwLock<std::collections::HashSet<String>>>,
+    subscriptions: std::sync::Arc<
+        parking_lot::RwLock<std::collections::HashMap<String, std::collections::HashSet<String>>>,
+    >,
 }
 
 impl ResourceSubscriptionManager {
@@ -212,30 +262,32 @@ impl ResourceSubscriptionManager {
     pub fn new() -> Self {
         Self {
             subscriptions: std::sync::Arc::new(parking_lot::RwLock::new(
-                std::collections::HashSet::new(),
+                std::collections::HashMap::new(),
             )),
         }
     }
 
-    /// Subscribe to a resource URI. Returns `Ok(())` or `Err(String)` if URI is invalid.
+    /// Subscribe to a resource URI under the local stdio owner bucket.
+    /// Returns `Ok(())` or `Err(String)` if URI is invalid.
     pub fn subscribe(&self, uri: &str) -> Result<(), String> {
         let uri = uri.trim();
         if !validate_resource_uri(uri) {
             return Err(format!("Invalid resource URI: {}", uri));
         }
         let mut subs = self.subscriptions.write();
-        subs.insert(uri.to_string());
+        subs.entry(subscription_owner_key(None))
+            .or_default()
+            .insert(uri.to_string());
         Ok(())
     }
 
     /// Subscribe on behalf of a transport principal.
     ///
-    /// Unrestricted principals and `None` (stdio owner) subscribe like
-    /// [`subscribe`](Self::subscribe). A workspace-restricted principal may
-    /// subscribe only to what [`read_resource_as`] lets it read; anything else
-    /// is refused before it is registered, so a subscription can never report
-    /// activity in a workspace the principal cannot see. A foreign memory
-    /// fails exactly like a missing one.
+    /// Subscriptions are isolated per principal so one principal's
+    /// subscribe/unsubscribe lifecycle never overwrites or removes another
+    /// principal's subscriptions. A workspace-restricted principal may
+    /// subscribe only to what [`read_resource_as`] lets it read; a foreign
+    /// memory fails exactly like a missing one.
     pub fn subscribe_as(
         &self,
         storage: &Storage,
@@ -247,51 +299,94 @@ impl ResourceSubscriptionManager {
             return Err(format!("Invalid resource URI: {}", uri));
         }
         authorize_resource_uri(storage, uri, principal)?;
-        self.subscribe(uri)
+        let mut subs = self.subscriptions.write();
+        subs.entry(subscription_owner_key(principal))
+            .or_default()
+            .insert(uri.to_string());
+        Ok(())
     }
 
     /// Unsubscribe on behalf of a transport principal: a restricted principal
-    /// cannot remove a subscription to a resource it could not subscribe to.
+    /// cannot remove a subscription to a resource it could not subscribe to,
+    /// and unsubscribing only removes entries owned by that principal.
     pub fn unsubscribe_as(
         &self,
         storage: &Storage,
         uri: &str,
         principal: Option<&TransportPrincipal>,
     ) -> Result<(), String> {
-        authorize_resource_uri(storage, uri.trim(), principal)?;
-        self.unsubscribe(uri)
-    }
-
-    /// Unsubscribe from a resource URI.
-    pub fn unsubscribe(&self, uri: &str) -> Result<(), String> {
         let uri = uri.trim();
+        authorize_resource_uri(storage, uri, principal)?;
+        let owner = subscription_owner_key(principal);
         let mut subs = self.subscriptions.write();
-        subs.remove(uri);
+        if let Some(bucket) = subs.get_mut(&owner) {
+            bucket.remove(uri);
+            if bucket.is_empty() {
+                subs.remove(&owner);
+            }
+        }
         Ok(())
     }
 
-    /// Check if a specific URI is subscribed.
+    /// Unsubscribe from a resource URI under the local stdio owner bucket.
+    pub fn unsubscribe(&self, uri: &str) -> Result<(), String> {
+        let uri = uri.trim();
+        let owner = subscription_owner_key(None);
+        let mut subs = self.subscriptions.write();
+        if let Some(bucket) = subs.get_mut(&owner) {
+            bucket.remove(uri);
+            if bucket.is_empty() {
+                subs.remove(&owner);
+            }
+        }
+        Ok(())
+    }
+
+    /// Check if any principal is currently subscribed to a specific URI.
     pub fn is_subscribed(&self, uri: &str) -> bool {
-        self.subscriptions.read().contains(uri.trim())
+        let uri = uri.trim();
+        self.subscriptions
+            .read()
+            .values()
+            .any(|bucket| bucket.contains(uri))
     }
 
-    /// Count total active subscriptions.
+    /// Check if a specific principal is subscribed to `uri`.
+    pub fn is_subscribed_as(&self, uri: &str, principal: Option<&TransportPrincipal>) -> bool {
+        let uri = uri.trim();
+        let owner = subscription_owner_key(principal);
+        self.subscriptions
+            .read()
+            .get(&owner)
+            .is_some_and(|bucket| bucket.contains(uri))
+    }
+
+    /// Count total active `(principal, uri)` subscriptions.
     pub fn count(&self) -> usize {
-        self.subscriptions.read().len()
+        self.subscriptions
+            .read()
+            .values()
+            .map(std::collections::HashSet::len)
+            .sum()
     }
 
-    /// List all currently subscribed URIs.
+    /// List all currently subscribed URIs across principals (deduplicated).
     pub fn subscribed_uris(&self) -> Vec<String> {
-        self.subscriptions.read().iter().cloned().collect()
+        let subs = self.subscriptions.read();
+        let unique: std::collections::BTreeSet<String> = subs
+            .values()
+            .flat_map(|bucket| bucket.iter().cloned())
+            .collect();
+        unique.into_iter().collect()
     }
 
-    /// Clear all subscriptions.
+    /// Clear all subscriptions across all principals.
     pub fn clear(&self) {
         self.subscriptions.write().clear();
     }
 
     /// Given an optional workspace and/or memory ID that changed,
-    /// compute all subscribed URIs that should be invalidated or notified.
+    /// compute all subscribed URIs (deduplicated) that should be invalidated.
     pub fn match_affected_uris(
         &self,
         workspace: Option<&str>,
@@ -302,48 +397,34 @@ impl ResourceSubscriptionManager {
             return Vec::new();
         }
 
-        let mut affected = Vec::new();
-
-        for sub in subs.iter() {
-            let (path, _) = split_uri(sub);
-
-            // Global stats are always affected by memory changes
-            if path == "engram://stats" {
-                affected.push(sub.clone());
-                continue;
-            }
-
-            // Entities may change on memory insert/update/delete
-            if path == "engram://entities" {
-                affected.push(sub.clone());
-                continue;
-            }
-
-            // Specific memory URI
-            if let Some(target_id) = memory_id {
-                if let Some(rest) = path.strip_prefix("engram://memory/") {
-                    if let Ok(id) = rest.parse::<i64>() {
-                        if id == target_id {
-                            affected.push(sub.clone());
-                            continue;
-                        }
-                    }
-                }
-            }
-
-            // Workspace-level resources
-            if let Some(ws) = workspace {
-                if let Some(rest) = path.strip_prefix("engram://workspace/") {
-                    let ws_name = rest.strip_suffix("/memories").unwrap_or(rest);
-                    if ws_name == ws {
-                        affected.push(sub.clone());
-                        continue;
-                    }
+        let mut affected = std::collections::BTreeSet::new();
+        for bucket in subs.values() {
+            for sub in bucket {
+                if uri_matches_change(sub, workspace, memory_id) {
+                    affected.insert(sub.clone());
                 }
             }
         }
+        affected.into_iter().collect()
+    }
 
-        affected
+    /// Compute affected URIs strictly for one authenticated principal.
+    pub fn match_affected_uris_as(
+        &self,
+        workspace: Option<&str>,
+        memory_id: Option<i64>,
+        principal: Option<&TransportPrincipal>,
+    ) -> Vec<String> {
+        let owner = subscription_owner_key(principal);
+        let subs = self.subscriptions.read();
+        let Some(bucket) = subs.get(&owner) else {
+            return Vec::new();
+        };
+        bucket
+            .iter()
+            .filter(|sub| uri_matches_change(sub, workspace, memory_id))
+            .cloned()
+            .collect()
     }
 }
 

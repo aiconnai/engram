@@ -43,7 +43,7 @@ pub fn memory_describe_image(ctx: &HandlerContext, params: Value) -> Value {
     if let Err(e) = ctx.storage.refuse_active_sqlite_artifact(&image_path) {
         return json!({"error": e.to_string()});
     }
-    let validated_path = match validate_media_path(&image_path) {
+    let validated_path = match validate_media_path_for_ctx(ctx, &image_path) {
         Ok(p) => p,
         Err(e) => return json!({"error": e.to_string()}),
     };
@@ -105,7 +105,7 @@ pub fn memory_transcribe_audio(ctx: &HandlerContext, params: Value) -> Value {
     if let Err(e) = ctx.storage.refuse_active_sqlite_artifact(&audio_path) {
         return json!({"error": e.to_string()});
     }
-    let validated_audio = match validate_media_path(&audio_path) {
+    let validated_audio = match validate_media_path_for_ctx(ctx, &audio_path) {
         Ok(p) => p,
         Err(e) => return json!({"error": e.to_string()}),
     };
@@ -229,7 +229,7 @@ pub fn memory_process_video(ctx: &HandlerContext, params: Value) -> Value {
     if let Err(e) = ctx.storage.refuse_active_sqlite_artifact(&video_path) {
         return json!({"error": e.to_string()});
     }
-    let validated_video = match validate_media_path(&video_path) {
+    let validated_video = match validate_media_path_for_ctx(ctx, &video_path) {
         Ok(p) => p,
         Err(e) => return json!({"error": e.to_string()}),
     };
@@ -416,7 +416,7 @@ pub fn memory_search_by_image(ctx: &HandlerContext, params: Value) -> Value {
     if let Err(e) = ctx.storage.refuse_active_sqlite_artifact(&image_path) {
         return json!({"error": e.to_string()});
     }
-    let validated_image = match validate_media_path(&image_path) {
+    let validated_image = match validate_media_path_for_ctx(ctx, &image_path) {
         Ok(p) => p,
         Err(e) => return json!({"error": e.to_string()}),
     };
@@ -611,7 +611,7 @@ pub fn memory_ingest_media(ctx: &HandlerContext, params: Value) -> Value {
     if let Err(e) = ctx.storage.refuse_active_sqlite_artifact(&media_path) {
         return json!({"error": e.to_string()});
     }
-    let validated_path = match validate_media_path(&media_path) {
+    let validated_path = match validate_media_path_for_ctx(ctx, &media_path) {
         Ok(p) => p,
         Err(e) => return json!({"error": e.to_string()}),
     };
@@ -835,12 +835,51 @@ fn read_media_file_bounded(
     Ok(buf)
 }
 
-/// Validate a user-supplied media file path.
-///
-/// Rejects empty paths and null bytes. If `ENGRAM_MEDIA_BASE_DIR` is set,
-/// canonicalizes the path and rejects any path that escapes the base directory.
+/// Validate a user-supplied media file path using ADR #3 confinement rules:
+/// - Explicit `ENGRAM_MEDIA_BASE_DIR` always confines canonical paths beneath it.
+/// - Network callers (`ctx.principal.is_some()`, HTTP/gRPC) fail closed if
+///   `ENGRAM_MEDIA_BASE_DIR` is not configured.
+/// - Local stdio callers (`ctx.principal.is_none()`) on a file-backed database
+///   default confinement to `<data_dir>/media`.
 #[cfg(feature = "multimodal")]
-fn validate_media_path(path: &str) -> crate::error::Result<std::path::PathBuf> {
+pub(crate) fn validate_media_path_for_ctx(
+    ctx: &HandlerContext,
+    path: &str,
+) -> crate::error::Result<std::path::PathBuf> {
+    use crate::error::EngramError;
+
+    let configured = std::env::var("ENGRAM_MEDIA_BASE_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from);
+
+    let effective_base = match configured {
+        Some(base) => Some(base),
+        None if ctx.principal.is_some() => {
+            return Err(EngramError::InvalidInput(
+                "ENGRAM_MEDIA_BASE_DIR must be configured for network media operations".to_string(),
+            ));
+        }
+        None => {
+            let db_path = ctx.storage.db_path();
+            if db_path == ":memory:" {
+                None
+            } else {
+                std::path::Path::new(db_path)
+                    .parent()
+                    .map(|p| p.join("media"))
+            }
+        }
+    };
+
+    validate_media_path_with_base(path, effective_base.as_deref())
+}
+
+#[cfg(feature = "multimodal")]
+fn validate_media_path_with_base(
+    path: &str,
+    base_dir: Option<&std::path::Path>,
+) -> crate::error::Result<std::path::PathBuf> {
     use crate::error::EngramError;
 
     if path.is_empty() {
@@ -854,15 +893,27 @@ fn validate_media_path(path: &str) -> crate::error::Result<std::path::PathBuf> {
         ));
     }
 
-    let canonical = std::fs::canonicalize(path)
+    let raw_path = std::path::Path::new(path);
+    let candidate = if raw_path.is_relative() {
+        if let Some(base) = base_dir {
+            base.join(raw_path)
+        } else {
+            raw_path.to_path_buf()
+        }
+    } else {
+        raw_path.to_path_buf()
+    };
+
+    let canonical = std::fs::canonicalize(&candidate)
         .map_err(|e| EngramError::InvalidInput(format!("media path is not accessible: {}", e)))?;
 
-    if let Some(base_str) = std::env::var("ENGRAM_MEDIA_BASE_DIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-    {
-        let base = std::fs::canonicalize(&base_str).map_err(|e| {
-            EngramError::InvalidInput(format!("ENGRAM_MEDIA_BASE_DIR is not accessible: {}", e))
+    if let Some(base_path) = base_dir {
+        let base = std::fs::canonicalize(base_path).map_err(|e| {
+            EngramError::InvalidInput(format!(
+                "media base directory '{}' is not accessible: {}",
+                base_path.display(),
+                e
+            ))
         })?;
         if !canonical.starts_with(&base) {
             return Err(EngramError::InvalidInput(format!(
@@ -873,6 +924,20 @@ fn validate_media_path(path: &str) -> crate::error::Result<std::path::PathBuf> {
     }
 
     Ok(canonical)
+}
+
+/// Validate a user-supplied media file path.
+///
+/// Rejects empty paths and null bytes. If `ENGRAM_MEDIA_BASE_DIR` is set,
+/// canonicalizes the path and rejects any path that escapes the base directory.
+#[cfg(feature = "multimodal")]
+#[allow(dead_code)]
+fn validate_media_path(path: &str) -> crate::error::Result<std::path::PathBuf> {
+    let configured = std::env::var("ENGRAM_MEDIA_BASE_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from);
+    validate_media_path_with_base(path, configured.as_deref())
 }
 
 /// Validate a user-supplied media file path (non-multimodal fallback, always errors).

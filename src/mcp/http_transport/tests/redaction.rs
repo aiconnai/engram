@@ -20,6 +20,14 @@ impl McpHandler for PanickingHandler {
     fn handle_request(&self, _request: McpRequest) -> McpResponse {
         panic!("handler failed while processing {}", self.payload);
     }
+
+    fn handle_request_as(
+        &self,
+        request: McpRequest,
+        _principal: Option<crate::auth::TransportPrincipal>,
+    ) -> McpResponse {
+        self.handle_request(request)
+    }
 }
 
 async fn body_json(response: axum::response::Response) -> Value {

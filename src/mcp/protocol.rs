@@ -87,17 +87,13 @@ pub trait McpHandler: Send + Sync {
     /// Handle a request on behalf of the principal the transport authenticated.
     ///
     /// Authenticated transports (HTTP, gRPC) call this so the principal reaches
-    /// tool dispatch and storage lookups. The default ignores the principal and
-    /// is only suitable for handlers that do not read workspace-scoped data;
-    /// handlers that do must override it and enforce the principal.
+    /// tool dispatch and storage lookups. Required without a default body (ADR #2)
+    /// so every handler explicitly decides how to enforce or forward the principal.
     fn handle_request_as(
         &self,
         request: McpRequest,
         principal: Option<crate::auth::TransportPrincipal>,
-    ) -> McpResponse {
-        let _ = principal;
-        self.handle_request(request)
-    }
+    ) -> McpResponse;
 }
 
 impl<T: McpHandler> McpHandler for std::sync::Arc<T> {
@@ -221,6 +217,19 @@ impl<H: McpHandler> McpServer<H> {
 
         match serde_json::from_str::<McpRequest>(trimmed) {
             Ok(request) => {
+                // ADR #2: `tools/call` is always a request and MUST carry a non-null id.
+                if request.method == methods::CALL_TOOL && request.id.is_none() {
+                    let response = McpResponse::error(
+                        None,
+                        -32600,
+                        "Invalid Request: tools/call requires a non-null id".to_string(),
+                    );
+                    let response_json = serde_json::to_string(&response)?;
+                    writeln!(writer, "{}", response_json)?;
+                    writer.flush()?;
+                    return Ok(());
+                }
+
                 // Per JSON-RPC 2.0: notifications have no id and MUST NOT
                 // produce a response. Process for side effects only.
                 let is_notification = request.id.is_none();
@@ -596,4 +605,57 @@ pub struct PromptContent {
     #[serde(rename = "type")]
     pub content_type: String,
     pub text: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct CountingStdioHandler {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl McpHandler for CountingStdioHandler {
+        fn handle_request(&self, request: McpRequest) -> McpResponse {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            McpResponse::success(request.id, serde_json::json!({"ok": true}))
+        }
+
+        fn handle_request_as(
+            &self,
+            request: McpRequest,
+            _principal: Option<crate::auth::TransportPrincipal>,
+        ) -> McpResponse {
+            self.handle_request(request)
+        }
+    }
+
+    #[test]
+    fn stdio_rejects_tools_call_without_id() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let server = McpServer::new(
+            CountingStdioHandler {
+                calls: Arc::clone(&calls),
+            },
+            rx,
+        );
+        let mut out = Vec::new();
+        server
+            .process_stdio_line(
+                r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"memory_list","arguments":{}}}"#,
+                &mut out,
+            )
+            .expect("process line");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "ADR #2: tools/call without id must be rejected before handler dispatch"
+        );
+        let resp: serde_json::Value =
+            serde_json::from_slice(&out).expect("JSON-RPC error response must be emitted");
+        assert_eq!(resp["error"]["code"], -32600, "{resp}");
+    }
 }

@@ -221,8 +221,13 @@ pub fn memory_garden(ctx: &HandlerContext, params: Value) -> Value {
         .and_then(|v| v.as_str())
         .unwrap_or("default");
 
+    let dry_run = params
+        .get("dry_run")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
     let config = GardenConfig {
-        dry_run: false,
+        dry_run,
         ..GardenConfig::default()
     };
 
@@ -230,65 +235,67 @@ pub fn memory_garden(ctx: &HandlerContext, params: Value) -> Value {
 
     match garden_result {
         Ok(report) => {
-            let mut stale_ids = Vec::new();
-            let mut deleted = false;
-            for action in &report.actions {
-                match action {
-                    GardenAction::Prune { memory_id, .. } => {
-                        stale_ids.push(*memory_id);
-                        deleted = true;
+            if !dry_run {
+                let mut stale_ids = Vec::new();
+                let mut deleted = false;
+                for action in &report.actions {
+                    match action {
+                        GardenAction::Prune { memory_id, .. } => {
+                            stale_ids.push(*memory_id);
+                            deleted = true;
+                        }
+                        GardenAction::Merge { source_ids, .. } => {
+                            // The survivor's old vector is stale too.
+                            stale_ids.extend_from_slice(source_ids);
+                            deleted = true;
+                        }
+                        GardenAction::Compress { memory_id } => stale_ids.push(*memory_id),
+                        _ => {}
                     }
-                    GardenAction::Merge { source_ids, .. } => {
-                        // The survivor's old vector is stale too.
-                        stale_ids.extend_from_slice(source_ids);
-                        deleted = true;
-                    }
-                    GardenAction::Compress { memory_id } => stale_ids.push(*memory_id),
-                    _ => {}
                 }
+                if !stale_ids.is_empty() {
+                    refresh_garden_vectors(ctx, &stale_ids);
+                }
+                if deleted {
+                    // ON DELETE SET NULL also changes summaries outside the garden's
+                    // workspace. The action list only names the deleted sources.
+                    ctx.search_cache.invalidate_all();
+                } else if !report.actions.is_empty() {
+                    ctx.search_cache.invalidate_for_workspace(Some(workspace));
+                }
+                // Emit SUCCESS event in a separate connection, outside the now-committed transaction.
+                let operation_id = uuid::Uuid::new_v4().to_string();
+                ctx.storage
+                    .with_connection(|conn| {
+                        emit_best_effort(
+                            conn,
+                            &EnrichmentEvent {
+                                operation_id: &operation_id,
+                                event_type: "garden",
+                                memory_id: None,
+                                version_id: None,
+                                triggered_by: "memory_garden",
+                                agent_id: None,
+                                workspace: Some(workspace),
+                                params: serde_json::json!({"dry_run": false}),
+                                outcome: serde_json::json!({
+                                    "memories_pruned": report.memories_pruned,
+                                    "memories_merged": report.memories_merged,
+                                    "memories_archived": report.memories_archived,
+                                    "memories_compressed": report.memories_compressed,
+                                    "tokens_freed": report.tokens_freed,
+                                }),
+                                status: "completed",
+                                dry_run: false,
+                            },
+                        );
+                        Ok::<_, crate::error::EngramError>(())
+                    })
+                    .ok();
             }
-            if !stale_ids.is_empty() {
-                refresh_garden_vectors(ctx, &stale_ids);
-            }
-            if deleted {
-                // ON DELETE SET NULL also changes summaries outside the garden's
-                // workspace. The action list only names the deleted sources.
-                ctx.search_cache.invalidate_all();
-            } else if !report.actions.is_empty() {
-                ctx.search_cache.invalidate_for_workspace(Some(workspace));
-            }
-            // Emit SUCCESS event in a separate connection, outside the now-committed transaction.
-            let operation_id = uuid::Uuid::new_v4().to_string();
-            ctx.storage
-                .with_connection(|conn| {
-                    emit_best_effort(
-                        conn,
-                        &EnrichmentEvent {
-                            operation_id: &operation_id,
-                            event_type: "garden",
-                            memory_id: None,
-                            version_id: None,
-                            triggered_by: "memory_garden",
-                            agent_id: None,
-                            workspace: Some(workspace),
-                            params: serde_json::json!({"dry_run": false}),
-                            outcome: serde_json::json!({
-                                "memories_pruned": report.memories_pruned,
-                                "memories_merged": report.memories_merged,
-                                "memories_archived": report.memories_archived,
-                                "memories_compressed": report.memories_compressed,
-                                "tokens_freed": report.tokens_freed,
-                            }),
-                            status: "completed",
-                            dry_run: false,
-                        },
-                    );
-                    Ok::<_, crate::error::EngramError>(())
-                })
-                .ok();
             json!({
                 "workspace": workspace,
-                "dry_run": false,
+                "dry_run": dry_run,
                 "memories_pruned": report.memories_pruned,
                 "memories_merged": report.memories_merged,
                 "memories_archived": report.memories_archived,
@@ -298,30 +305,32 @@ pub fn memory_garden(ctx: &HandlerContext, params: Value) -> Value {
             })
         }
         Err(e) => {
-            // Emit FAILURE event in a separate connection (transaction already rolled back).
-            let op_id = uuid::Uuid::new_v4().to_string();
             let err_str = e.to_string();
-            ctx.storage
-                .with_connection(|conn| {
-                    emit_best_effort(
-                        conn,
-                        &EnrichmentEvent {
-                            operation_id: &op_id,
-                            event_type: "garden",
-                            memory_id: None,
-                            version_id: None,
-                            triggered_by: "memory_garden",
-                            agent_id: None,
-                            workspace: Some(workspace),
-                            params: serde_json::json!({"dry_run": false}),
-                            outcome: serde_json::json!({"error": &err_str}),
-                            status: "failed",
-                            dry_run: false,
-                        },
-                    );
-                    Ok::<_, crate::error::EngramError>(())
-                })
-                .ok();
+            if !dry_run {
+                // Emit FAILURE event in a separate connection (transaction already rolled back).
+                let op_id = uuid::Uuid::new_v4().to_string();
+                ctx.storage
+                    .with_connection(|conn| {
+                        emit_best_effort(
+                            conn,
+                            &EnrichmentEvent {
+                                operation_id: &op_id,
+                                event_type: "garden",
+                                memory_id: None,
+                                version_id: None,
+                                triggered_by: "memory_garden",
+                                agent_id: None,
+                                workspace: Some(workspace),
+                                params: serde_json::json!({"dry_run": false}),
+                                outcome: serde_json::json!({"error": &err_str}),
+                                status: "failed",
+                                dry_run: false,
+                            },
+                        );
+                        Ok::<_, crate::error::EngramError>(())
+                    })
+                    .ok();
+            }
             json!({"error": err_str})
         }
     }
@@ -568,6 +577,8 @@ mod tests {
                         content: "garden source".into(),
                         memory_type: MemoryType::Note,
                         importance: Some(0.01),
+                        tier: crate::types::MemoryTier::Daily,
+                        ttl_seconds: Some(86_400),
                         ..Default::default()
                     },
                 )?;
@@ -595,7 +606,7 @@ mod tests {
         };
         assert_eq!(lookup(false), source);
         assert_eq!(lookup(false), source);
-        let result = memory_garden(&ctx, json!({"workspace":"default"}));
+        let result = memory_garden(&ctx, json!({"workspace":"default", "dry_run": false}));
         assert_eq!(result["memories_pruned"], 1, "{result}");
         assert_eq!(lookup(false), Value::Null);
         assert_eq!(lookup(true), Value::Null);
@@ -617,6 +628,8 @@ mod tests {
                         content: "garden source".into(),
                         memory_type: MemoryType::Note,
                         importance: Some(0.01),
+                        tier: crate::types::MemoryTier::Daily,
+                        ttl_seconds: Some(86_400),
                         ..Default::default()
                     },
                 )
@@ -643,7 +656,7 @@ mod tests {
         assert!(!adopts("b"));
         assert_eq!(cache.stats().entries, 1, "only the listing of `a` is left");
 
-        let result = memory_garden(&ctx, json!({"workspace":"default"}));
+        let result = memory_garden(&ctx, json!({"workspace":"default", "dry_run": false}));
         assert_eq!(result["memories_pruned"], 1, "{result}");
         let remaining: i64 = ctx
             .storage
@@ -663,7 +676,7 @@ mod tests {
     #[test]
     fn test_memory_garden_emits_enrichment_event() {
         let ctx = test_ctx();
-        let result = memory_garden(&ctx, json!({"workspace": "default"}));
+        let result = memory_garden(&ctx, json!({"workspace": "default", "dry_run": false}));
         // The call should succeed (no error key)
         assert!(
             result.get("error").is_none(),
@@ -754,6 +767,65 @@ mod tests {
         assert!(
             conflicts[0]["id"].as_i64().unwrap_or(0) > 0,
             "saved conflict must carry persisted positive id: {resp}"
+        );
+    }
+
+    #[test]
+    fn memory_garden_defaults_to_dry_run_without_writes() {
+        use crate::storage::create_memory;
+        use crate::types::{CreateMemoryInput, MemoryTier};
+
+        let ctx = test_ctx();
+        let daily_id = ctx
+            .storage
+            .with_transaction(|conn| {
+                Ok(create_memory(
+                    conn,
+                    &CreateMemoryInput {
+                        content: "ephemeral daily note".into(),
+                        importance: Some(0.05),
+                        tier: MemoryTier::Daily,
+                        ttl_seconds: Some(86_400),
+                        ..Default::default()
+                    },
+                )?
+                .id)
+            })
+            .unwrap();
+
+        let res = memory_garden(&ctx, json!({"workspace": "default"}));
+        assert_eq!(
+            res["dry_run"],
+            json!(true),
+            "ADR #1: memory_garden must default to dry_run=true: {res}"
+        );
+        assert_eq!(res["memories_pruned"], json!(1), "{res}");
+
+        let still_exists: i64 = ctx
+            .storage
+            .with_connection(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM memories WHERE id = ?1",
+                    rusqlite::params![daily_id],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(still_exists, 1, "default dry_run=true must not delete rows");
+
+        let events_written: i64 = ctx
+            .storage
+            .with_connection(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM enrichment_events WHERE event_type='garden'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(
+            events_written, 0,
+            "default dry_run=true must not write enrichment_events"
         );
     }
 }

@@ -456,6 +456,7 @@ mod tests {
                 valid_to          TEXT,
                 version           INTEGER NOT NULL DEFAULT 1,
                 lifecycle_state   TEXT    NOT NULL DEFAULT 'active',
+                tier              TEXT    NOT NULL DEFAULT 'daily',
                 created_at        TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
             );
             CREATE TABLE IF NOT EXISTS tags (

@@ -21,7 +21,8 @@
 //! ## Invariants
 //!
 //! - `GardenConfig` defaults mirror the task spec: prune=0.2, merge=0.6, archive=90d,
-//!   max_memories=10000, dry_run=false.
+//!   max_memories=10000, dry_run=true (safe preview by default; pass dry_run=false to apply).
+//! - `MemoryTier::Permanent` memories are exempt from automatic pruning.
 //! - `garden_score` is always in [0.0, 1.0].
 //! - Empty workspace returns a zero-action `GardenReport`.
 //! - `dry_run = true` never modifies the database.
@@ -68,7 +69,7 @@ impl Default for GardenConfig {
             merge_threshold: 0.6,
             archive_age_days: 90,
             max_memories: 10000,
-            dry_run: false,
+            dry_run: true,
         }
     }
 }
@@ -148,6 +149,7 @@ struct MemoryRow {
     content: String,
     memory_type: String,
     lifecycle_state: String,
+    tier: String,
     importance: f32,
     updated_at: String,
     last_accessed_at: Option<String>,
@@ -284,8 +286,12 @@ impl MemoryGardener {
 
         // ------------------------------------------------------------------
         // 1–2. Score every memory and prune below the threshold
+        //      (ADR #1: Permanent tier is exempt from automatic pruning)
         // ------------------------------------------------------------------
         for memory in memories {
+            if memory.tier == "permanent" {
+                continue;
+            }
             let score = compute_garden_score(memory, &now_str);
             if score < self.config.prune_threshold {
                 tokens_freed += memory.content.len();
@@ -745,7 +751,7 @@ fn merge_content(a: &str, b: &str) -> String {
 fn fetch_memories(conn: &Connection, workspace: &str) -> Result<Vec<MemoryRow>> {
     let mut stmt = conn.prepare(
         "SELECT id, content, memory_type, importance, updated_at, last_accessed_at, created_at,
-                COALESCE(lifecycle_state, 'active'), version
+                COALESCE(lifecycle_state, 'active'), version, COALESCE(tier, 'permanent')
          FROM memories
          WHERE workspace = ?1 AND valid_to IS NULL
          ORDER BY id ASC",
@@ -761,6 +767,7 @@ fn fetch_memories(conn: &Connection, workspace: &str) -> Result<Vec<MemoryRow>> 
                     .get::<_, String>(2)
                     .unwrap_or_else(|_| "note".to_string()),
                 lifecycle_state: row.get(7)?,
+                tier: row.get(9)?,
                 importance: row.get::<_, f64>(3).unwrap_or(0.5) as f32,
                 updated_at: row.get::<_, String>(4).unwrap_or_default(),
                 last_accessed_at: row.get(5)?,
@@ -829,6 +836,29 @@ mod tests {
         )
         .unwrap()
         .id
+    }
+
+    fn create_daily_sync_fixture(conn: &Connection, content: &str, importance: f32) -> i64 {
+        crate::storage::create_memory(
+            conn,
+            &crate::types::CreateMemoryInput {
+                content: content.to_owned(),
+                memory_type: crate::types::MemoryType::Note,
+                importance: Some(importance),
+                tier: crate::types::MemoryTier::Daily,
+                ttl_seconds: Some(86_400),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .id
+    }
+
+    fn live_gardener() -> MemoryGardener {
+        MemoryGardener::new(GardenConfig {
+            dry_run: false,
+            ..GardenConfig::default()
+        })
     }
 
     // SQLite calls the busy handler synchronously. Fail fast but distinguish
@@ -916,9 +946,9 @@ mod tests {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch("PRAGMA journal_mode=WAL").unwrap();
         crate::storage::migrations::run_migrations(&conn).unwrap();
-        let id = create_sync_fixture(&conn, "prune me", 0.0);
+        let id = create_daily_sync_fixture(&conn, "prune me", 0.0);
         let rows = fetch_memories(&conn, "default").unwrap();
-        let plan = MemoryGardener::with_defaults().plan(&rows);
+        let plan = live_gardener().plan(&rows);
         assert_eq!(plan.report.memories_pruned, 1);
         let peer = Connection::open(&path).unwrap();
         update_memory(
@@ -963,8 +993,8 @@ mod tests {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch("PRAGMA journal_mode=WAL").unwrap();
         crate::storage::migrations::run_migrations(&conn).unwrap();
-        let read = create_sync_fixture(&conn, "quarterly roadmap decisions", 0.9);
-        let cold = create_sync_fixture(&conn, "obsolete printer driver workaround", 0.9);
+        let read = create_daily_sync_fixture(&conn, "quarterly roadmap decisions", 0.9);
+        let cold = create_daily_sync_fixture(&conn, "obsolete printer driver workaround", 0.9);
         // A fixed, long-past access puts both scores under the prune threshold
         // on any run date, so access tracking alone separates the two rows.
         conn.execute(
@@ -979,7 +1009,7 @@ mod tests {
         let head = get_sync_version(&conn).unwrap().version;
         let events = event_count(&conn);
 
-        let gardener = MemoryGardener::with_defaults();
+        let gardener = live_gardener();
         let rows = fetch_memories(&conn, "default").unwrap();
         let plan = gardener.plan(&rows);
         assert_eq!(plan.report.memories_pruned, 2, "{:?}", plan.report.actions);
@@ -1103,7 +1133,7 @@ mod tests {
         let text = "🌿".repeat(1023) + "abc🌿more garden text";
         let id = create_sync_fixture(&conn, &text, 0.9);
         seed_vector(&conn, id, &text);
-        let gardener = MemoryGardener::with_defaults();
+        let gardener = live_gardener();
         gardener.garden(&conn, "default").unwrap();
         let delta = get_sync_delta(&conn, 1).unwrap();
         assert_eq!((delta.to_version, delta.updated.len()), (2, 1));
@@ -1282,7 +1312,7 @@ mod tests {
         use crate::types::{CreateMemoryInput, MemoryType};
 
         let conn = setup_conn();
-        let parent = create_sync_fixture(&conn, "prunable source for summary", 0.0);
+        let parent = create_daily_sync_fixture(&conn, "prunable source for summary", 0.0);
         let summary = crate::storage::create_memory(
             &conn,
             &CreateMemoryInput {
@@ -1296,9 +1326,7 @@ mod tests {
         )
         .unwrap()
         .id;
-        MemoryGardener::with_defaults()
-            .garden(&conn, "default")
-            .unwrap();
+        live_gardener().garden(&conn, "default").unwrap();
         let page = get_sync_delta(&conn, 2).unwrap();
         assert_eq!(page.to_version, 4);
         assert_eq!(page.deleted, [parent]);
@@ -1356,7 +1384,7 @@ mod tests {
         use crate::storage::queries::{delete_memory, get_sync_delta};
 
         let conn = setup_conn();
-        let pruned = create_sync_fixture(&conn, "very low unrelated garden importance", 0.0);
+        let pruned = create_daily_sync_fixture(&conn, "very low unrelated garden importance", 0.0);
         let survivor = create_sync_fixture(&conn, "summer afternoon garden celery tomato", 0.9);
         seed_vector(&conn, survivor, "summer afternoon garden celery tomato");
         let merged = create_sync_fixture(&conn, "summer afternoon garden celery potato", 0.9);
@@ -1364,7 +1392,7 @@ mod tests {
             create_sync_fixture(&conn, "existing tombstone remains readable", 0.0);
         delete_memory(&conn, already_deleted).unwrap();
 
-        let gardener = MemoryGardener::with_defaults();
+        let gardener = live_gardener();
         let preview = gardener.garden_preview(&conn, "default").unwrap();
         assert_eq!((preview.memories_pruned, preview.memories_merged), (1, 1));
         assert_eq!(get_sync_delta(&conn, 5).unwrap().to_version, 5);
@@ -1396,7 +1424,7 @@ mod tests {
         use crate::storage::queries::{get_memory_readonly, get_sync_delta};
 
         let conn = setup_conn();
-        let id = create_sync_fixture(&conn, "pruned only on successful publication", 0.0);
+        let id = create_daily_sync_fixture(&conn, "pruned only on successful publication", 0.0);
         conn.execute_batch(
             "CREATE TEMP TRIGGER fail_garden_event BEFORE INSERT ON memory_events
              WHEN json_extract(NEW.data, '$.action') = 'garden_delete' BEGIN
@@ -1404,7 +1432,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = MemoryGardener::with_defaults().garden(&conn, "default");
+        let result = live_gardener().garden(&conn, "default");
         assert!(result
             .unwrap_err()
             .to_string()
@@ -1421,7 +1449,7 @@ mod tests {
         use crate::storage::queries::{get_memory_readonly, get_sync_delta};
 
         let conn = setup_conn();
-        let id = create_sync_fixture(&conn, "pruned only with a durable tombstone", 0.0);
+        let id = create_daily_sync_fixture(&conn, "pruned only with a durable tombstone", 0.0);
         let sync_state = |conn: &Connection| -> (i64, i64, i64) {
             conn.query_row(
                 "SELECT version, pending_changes, (SELECT COUNT(*) FROM memory_events)
@@ -1440,9 +1468,7 @@ mod tests {
         )
         .unwrap();
 
-        let error = MemoryGardener::with_defaults()
-            .garden(&conn, "default")
-            .unwrap_err();
+        let error = live_gardener().garden(&conn, "default").unwrap_err();
         let message = error.to_string();
         assert!(message.contains("event was not recorded"), "{message}");
         assert!(conn.is_autocommit());
@@ -1452,9 +1478,7 @@ mod tests {
 
         conn.execute_batch("DROP TRIGGER ignore_garden_tombstone")
             .unwrap();
-        let report = MemoryGardener::with_defaults()
-            .garden(&conn, "default")
-            .unwrap();
+        let report = live_gardener().garden(&conn, "default").unwrap();
         assert_eq!(report.memories_pruned, 1);
         assert_eq!(get_sync_delta(&conn, 1).unwrap().deleted, [id]);
     }
@@ -1522,6 +1546,8 @@ mod tests {
         // Recent + low importance → low score
         let old_ts = "2020-01-01T00:00:00Z"; // very old → tiny recency_factor
         let id_low = insert_memory(&conn, "low importance stale memory", 0.05, old_ts, "ws");
+        conn.execute("UPDATE memories SET tier = 'daily' WHERE id = ?1", [id_low])
+            .unwrap();
         // High importance + recent → high score
         let recent_ts = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let _id_high = insert_memory(&conn, "important recent memory", 0.9, &recent_ts, "ws");
@@ -1794,6 +1820,7 @@ mod tests {
             content: "x".to_string(),
             memory_type: "note".to_string(),
             lifecycle_state: "active".to_string(),
+            tier: "daily".to_string(),
             importance: 1.0,
             updated_at: now_str.clone(),
             last_accessed_at: None,
@@ -1812,6 +1839,7 @@ mod tests {
             content: "x".to_string(),
             memory_type: "note".to_string(),
             lifecycle_state: "active".to_string(),
+            tier: "daily".to_string(),
             importance: 0.01,
             updated_at: "2000-01-01T00:00:00Z".to_string(),
             last_accessed_at: None,
@@ -1878,6 +1906,78 @@ mod tests {
         assert!(
             matches!(err, crate::error::EngramError::InvalidInput(_)),
             "expected InvalidInput, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn garden_config_defaults_to_dry_run_and_exempts_permanent_tier_from_pruning() {
+        assert!(
+            GardenConfig::default().dry_run,
+            "ADR #1: GardenConfig::default() must default to dry_run = true"
+        );
+
+        let conn = setup_conn();
+        let perm_id = crate::storage::create_memory(
+            &conn,
+            &crate::types::CreateMemoryInput {
+                content: "permanent low-importance record".into(),
+                importance: Some(0.05),
+                tier: crate::types::MemoryTier::Permanent,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .id;
+        let daily_id = crate::storage::create_memory(
+            &conn,
+            &crate::types::CreateMemoryInput {
+                content: "daily ephemeral low-importance record".into(),
+                importance: Some(0.05),
+                tier: crate::types::MemoryTier::Daily,
+                ttl_seconds: Some(86_400),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .id;
+
+        let dry_report = MemoryGardener::with_defaults()
+            .garden(&conn, "default")
+            .unwrap();
+        assert_eq!(dry_report.memories_pruned, 1);
+        let both_alive: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM memories WHERE id IN (?1, ?2)",
+                params![perm_id, daily_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(both_alive, 2, "default dry_run=true must not delete rows");
+
+        let live_gardener = MemoryGardener::new(GardenConfig {
+            dry_run: false,
+            ..GardenConfig::default()
+        });
+        let live_report = live_gardener.garden(&conn, "default").unwrap();
+        assert_eq!(live_report.memories_pruned, 1);
+        let perm_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM memories WHERE id = ?1",
+                params![perm_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let daily_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM memories WHERE id = ?1",
+                params![daily_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(perm_exists, 1, "Permanent tier must be exempt from pruning");
+        assert_eq!(
+            daily_exists, 0,
+            "Daily tier low-score memory should be pruned"
         );
     }
 }

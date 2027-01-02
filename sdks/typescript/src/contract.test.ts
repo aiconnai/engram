@@ -293,6 +293,38 @@ describe("envelopes and errors", () => {
     expect(error).toBeInstanceOf(EngramError);
     expect((error as Error).message).toContain(`HTTP ${status}`);
   });
+
+  it("decodes structured #33 error payloads from non-2xx HTTP responses", async () => {
+    const structured = {
+      error: {
+        code: "permission_denied",
+        message: "memory_create denied for anonymous principal",
+        tool: "memory_create",
+      },
+    };
+    stub.responder = (request) => ({
+      status: 403,
+      contentType: "application/json",
+      body: {
+        jsonrpc: "2.0",
+        id: request.body.id,
+        error: {
+          code: -32003,
+          message: JSON.stringify(structured),
+        },
+      },
+    });
+
+    const error = await makeClient().create("blocked").catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(EngramError);
+    expect((error as EngramError).code).toBe("permission_denied");
+    expect((error as EngramError).message).toContain("HTTP 403");
+    expect((error as EngramError).message).toContain(
+      "memory_create denied for anonymous principal"
+    );
+    expect((error as EngramError).details).toEqual(structured.error);
+  });
 });
 
 describe("timeout, connection failure and lifecycle", () => {

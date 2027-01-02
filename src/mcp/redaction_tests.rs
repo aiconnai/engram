@@ -122,7 +122,7 @@ fn file_backed_recovery_succeeds_and_logs_no_filesystem_path() {
     let sentinel_dir = dir.path().join("fs-path-sentinel-5d2c");
     std::fs::create_dir_all(&sentinel_dir).expect("mkdir");
     let source = sentinel_dir.join("source.db");
-    let target = sentinel_dir.join("recovered-sentinel.db");
+    let target = sentinel_dir.join("snapshots").join("recovered-sentinel.db");
     let storage = Storage::open(crate::types::StorageConfig {
         db_path: source.to_string_lossy().to_string(),
         storage_mode: crate::types::StorageMode::Local,

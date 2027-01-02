@@ -470,11 +470,12 @@ pub const TOOLS: &[ToolDef] = &[
         },
     ToolDef {
             name: "memory_garden",
-            description: "Run full autonomous garden maintenance on a workspace: prunes stale memories, merges duplicates, archives cold entries, and compresses verbose content.",
+            description: "Run autonomous garden maintenance on a workspace (defaults to dry_run=true; pass dry_run=false to apply). Prunes stale daily memories (Permanent tier is exempt), merges duplicates, archives cold entries, and compresses verbose content.",
             schema: r#"{
                 "type": "object",
                 "properties": {
-                    "workspace": {"type": "string", "description": "Workspace to garden (default: \"default\")."}
+                    "workspace": {"type": "string", "description": "Workspace to garden (default: \"default\")."},
+                    "dry_run": {"type": "boolean", "default": true, "description": "When true (default), previews actions without mutating the database. Pass false to apply."}
                 },
                 "required": []
             }"#,

@@ -38,7 +38,7 @@ pub fn dream_run_now(ctx: &HandlerContext, params: Value) -> Value {
     let dry_run = params
         .get("dry_run")
         .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+        .unwrap_or(true);
     let semantic_dedup_threshold = params
         .get("semantic_dedup_threshold")
         .and_then(|v| v.as_f64())
@@ -56,6 +56,7 @@ pub fn dream_run_now(ctx: &HandlerContext, params: Value) -> Value {
             Ok(result) => json!({
                 "status": "success",
                 "workspace": ws,
+                "dry_run": dry_run,
                 "report": result,
                 "result": result
             }),

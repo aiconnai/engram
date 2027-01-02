@@ -282,14 +282,14 @@ class BpmnChecks(unittest.TestCase):
                  for path in (ARCH / "as-is").glob("P*.bpmn")}
         # Case 1: duplicate source anchor placed into test column
         dup = text.replace(
-            "[`malformed_body_is_not_logged_but_rejection_status_is_unchanged`](../../src/mcp/http_transport/tests/redaction.rs#L75)",
+            "[`malformed_body_is_not_logged_but_rejection_status_is_unchanged`](../../src/mcp/http_transport/tests/redaction.rs#L83)",
             "[`handle_mcp`](../../src/mcp/http_transport/mcp_handler.rs#L76)",
         )
         with self.assertRaisesRegex(ValueError, "must be distinct"):
             check_matrix(dup, nodes)
         # Case 2: distinct non-test production function placed into test column
         non_test = text.replace(
-            "[`malformed_body_is_not_logged_but_rejection_status_is_unchanged`](../../src/mcp/http_transport/tests/redaction.rs#L75)",
+            "[`malformed_body_is_not_logged_but_rejection_status_is_unchanged`](../../src/mcp/http_transport/tests/redaction.rs#L83)",
             "[`authenticate_transport_principal`](../../src/mcp/http_transport/mod.rs#L60)",
         )
         with self.assertRaisesRegex(ValueError, "not a test declaration"):
@@ -398,10 +398,10 @@ class BpmnChecks(unittest.TestCase):
         text = (ARCH / "rastreabilidade.md").read_text(encoding="utf-8")
         nodes = {path.stem: check_xml(ET.parse(path).getroot(), path.stem)
                  for path in (ARCH / "as-is").glob("P*.bpmn")}
-        # 1. TS bare call expression `clearTimeout(timer);` at client.ts:312
+        # 1. TS bare call expression `clearTimeout(timer);` at client.ts:372
         bad_ts = text.replace(
-            "[`mcpCall`](../../sdks/typescript/src/client.ts#L316)",
-            "[`clearTimeout`](../../sdks/typescript/src/client.ts#L312)",
+            "[`mcpCall`](../../sdks/typescript/src/client.ts#L376)",
+            "[`clearTimeout`](../../sdks/typescript/src/client.ts#L372)",
         )
         with self.assertRaisesRegex(ValueError, "stale link \\(source\\).*client.ts"):
             check_matrix(bad_ts, nodes)
@@ -416,7 +416,7 @@ class BpmnChecks(unittest.TestCase):
 
         # 3. TS control-flow keyword `if (err instanceof EngramError) {` at client.ts:171
         bad_ts_if = text.replace(
-            "[`mcpCall`](../../sdks/typescript/src/client.ts#L316)",
+            "[`mcpCall`](../../sdks/typescript/src/client.ts#L376)",
             "[`if`](../../sdks/typescript/src/client.ts#L171)",
         )
         with self.assertRaisesRegex(ValueError, "stale link \\(source\\).*client.ts:171"):
@@ -424,7 +424,7 @@ class BpmnChecks(unittest.TestCase):
 
         # 4. Rust fn embedded inside a Python multiline string fixture (test_generate_mcp_reference.py:135)
         bad_py_str = text.replace(
-            "[`mcpCall`](../../sdks/typescript/src/client.ts#L316)",
+            "[`mcpCall`](../../sdks/typescript/src/client.ts#L376)",
             "[`required_features`](../../scripts/test_generate_mcp_reference.py#L135)",
         )
         with self.assertRaisesRegex(ValueError, "stale link \\(source\\).*test_generate_mcp_reference.py:135"):
@@ -668,21 +668,21 @@ class BpmnChecks(unittest.TestCase):
              "[`fake`](../../scripts/_fake_rs_doc.rs#L2)", "not a test declaration"),
             ("rs_stringify", "[`test_mcp_dream_candidate_review_and_apply`](../../tests/dream_integration.rs#L516)",
              "[`test_mcp_dream_candidate_review_and_apply`](../../scripts/_fake_rs_stringify.rs#L2)", "not a test declaration"),
-            ("ts_nested", "[`mcpCall`](../../sdks/typescript/src/client.ts#L316)",
+            ("ts_nested", "[`mcpCall`](../../sdks/typescript/src/client.ts#L376)",
              "[`fake`](../../scripts/_fake_ts_nested.ts#L2)", "stale link \\(source\\)"),
             ("ts_quote", "[`throws EngramError on a tool error envelope (isError: true)`](../../sdks/typescript/src/contract.test.ts#L209)",
              "[`fake`](../../scripts/_fake_ts_quote.ts#L2)", "stale link \\(test\\)"),
             ("ts_regex_test", "[`throws EngramError on a tool error envelope (isError: true)`](../../sdks/typescript/src/contract.test.ts#L209)",
              "[`throws EngramError on a tool error envelope (isError: true)`](../../scripts/_fake_ts_regex.ts#L3)", "stale link \\(test\\)"),
-            ("ts_regex_src", "[`mcpCall`](../../sdks/typescript/src/client.ts#L316)",
+            ("ts_regex_src", "[`mcpCall`](../../sdks/typescript/src/client.ts#L376)",
              "[`mcpCall`](../../scripts/_fake_ts_regex_src.ts#L3)", "stale link \\(source\\)"),
-            ("sh_escaped", "[`mcpCall`](../../sdks/typescript/src/client.ts#L316)",
+            ("sh_escaped", "[`mcpCall`](../../sdks/typescript/src/client.ts#L376)",
              "[`fake`](../../scripts/_fake_sh_escaped.sh#L2)", "stale link \\(source\\)"),
-            ("sh_hyphen", "[`mcpCall`](../../sdks/typescript/src/client.ts#L316)",
+            ("sh_hyphen", "[`mcpCall`](../../sdks/typescript/src/client.ts#L376)",
              "[`fake`](../../scripts/_fake_sh_hyphen.sh#L2)", "stale link \\(source\\)"),
-            ("sh_multi", "[`mcpCall`](../../sdks/typescript/src/client.ts#L316)",
+            ("sh_multi", "[`mcpCall`](../../sdks/typescript/src/client.ts#L376)",
              "[`fake`](../../scripts/_fake_sh_multi.sh#L3)", "stale link \\(source\\)"),
-            ("sh_quote", "[`mcpCall`](../../sdks/typescript/src/client.ts#L316)",
+            ("sh_quote", "[`mcpCall`](../../sdks/typescript/src/client.ts#L376)",
              "[`fake`](../../scripts/_fake_sh_quote.sh#L2)", "stale link \\(source\\)"),
             ("sh_empty_delim", "[`verify_manifest`](../../scripts/sign-candidate-manifest.sh#L71)",
              "[`verify_manifest`](../../scripts/_fake_sh_empty.sh#L2)", "stale link \\(source\\)"),

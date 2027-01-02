@@ -170,6 +170,17 @@ pub(super) async fn handle_mcp(
                 outcome = McpOutcome::RateLimited;
                 include_retry_after = true;
                 rate_limited_response(request.id, is_notification)
+            } else if request.method == methods::CALL_TOOL && request.id.is_none() {
+                outcome = McpOutcome::ParseError;
+                (
+                    StatusCode::BAD_REQUEST,
+                    serde_json::to_value(McpResponse::error(
+                        None,
+                        -32600,
+                        "Invalid Request: tools/call requires a non-null id".to_string(),
+                    ))
+                    .unwrap_or(serde_json::Value::Null),
+                )
             } else if is_notification {
                 (StatusCode::ACCEPTED, serde_json::Value::Null)
             } else {
@@ -284,6 +295,31 @@ fn permission_denial_for_http_request(
     request: &McpRequest,
     principal: &crate::auth::TransportPrincipal,
 ) -> Option<serde_json::Value> {
+    let is_anonymous = matches!(
+        principal,
+        crate::auth::TransportPrincipal::AnonymousLoopback(_)
+    );
+    if is_anonymous {
+        match request.method.as_str() {
+            methods::INITIALIZE
+            | methods::INITIALIZED
+            | methods::LIST_TOOLS
+            | methods::CALL_TOOL
+            | methods::LIST_RESOURCES
+            | methods::READ_RESOURCE
+            | methods::LIST_PROMPTS
+            | methods::GET_PROMPT => {}
+            _ => {
+                return Some(serde_json::json!({
+                    "error": {
+                        "code": "permission_denied",
+                        "message": "Anonymous loopback callers may only use read-only MCP methods and default-workspace read tools"
+                    }
+                }));
+            }
+        }
+    }
+
     if request.method != methods::CALL_TOOL {
         return None;
     }
@@ -292,7 +328,17 @@ fn permission_denial_for_http_request(
     // the bare arguments the dispatcher will receive (never the envelope).
     // This is a static pre-check; persistent scope grants are verified
     // separately by dispatch before the tool runs.
-    let (tool_name, arguments) = crate::mcp::permission::tool_call_parts(&request.params)?;
+    let Some((tool_name, arguments)) = crate::mcp::permission::tool_call_parts(&request.params)
+    else {
+        return is_anonymous.then(|| {
+            serde_json::json!({
+                "error": {
+                    "code": "permission_denied",
+                    "message": "Malformed tools/call request denied for anonymous loopback principal"
+                }
+            })
+        });
+    };
 
     crate::mcp::permission::check_transport_authorization(
         None,

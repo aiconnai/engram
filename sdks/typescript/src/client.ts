@@ -184,6 +184,66 @@ export class EngramClient implements McpCaller {
       }
 
       if (!resp.ok) {
+        const rawText = await resp.text().catch(() => "");
+        let parsedBody: unknown = null;
+        if (rawText) {
+          try {
+            parsedBody = JSON.parse(rawText);
+          } catch {
+            parsedBody = null;
+          }
+        }
+
+        if (parsedBody !== null && typeof parsedBody === "object") {
+          const bodyObj = parsedBody as Record<string, unknown>;
+          const errField = bodyObj.error;
+          if (errField !== null && typeof errField === "object") {
+            const errObj = errField as Record<string, unknown>;
+            // Check for JSON-RPC error carrying a JSON-encoded #33 payload in `message`.
+            if (typeof errObj.message === "string") {
+              try {
+                const nested = JSON.parse(errObj.message) as unknown;
+                if (
+                  nested !== null &&
+                  typeof nested === "object" &&
+                  (nested as Record<string, unknown>).error !== null &&
+                  typeof (nested as Record<string, unknown>).error === "object"
+                ) {
+                  const inner = (nested as { error: Record<string, unknown> })
+                    .error;
+                  const innerMsg =
+                    typeof inner.message === "string"
+                      ? inner.message
+                      : resp.statusText;
+                  const innerCode =
+                    typeof inner.code === "string" ? inner.code : undefined;
+                  throw new EngramError(
+                    `HTTP ${resp.status}: ${innerMsg}`,
+                    innerCode,
+                    inner.details ?? inner
+                  );
+                }
+              } catch (nestedErr: unknown) {
+                if (nestedErr instanceof EngramError) {
+                  throw nestedErr;
+                }
+              }
+            }
+
+            const msg =
+              typeof errObj.message === "string"
+                ? errObj.message
+                : resp.statusText;
+            const code =
+              errObj.code !== undefined ? String(errObj.code) : undefined;
+            const details =
+              errObj.data ??
+              errObj.details ??
+              (typeof errObj.code === "string" ? errObj : undefined);
+            throw new EngramError(`HTTP ${resp.status}: ${msg}`, code, details);
+          }
+        }
+
         throw new EngramError(`HTTP ${resp.status}: ${resp.statusText}`);
       }
 

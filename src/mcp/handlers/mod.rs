@@ -624,3 +624,5 @@ pub fn dispatch(ctx: &HandlerContext, tool_name: &str, params: Value) -> Value {
         _ => crate::mcp::error::ToolError::tool_not_found(tool_name).into_value(),
     }
 }
+
+pub(crate) mod path_confinement;

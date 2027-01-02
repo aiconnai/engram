@@ -2248,7 +2248,7 @@ Return all stored subject-predicate-object facts for a given subject entity.
 
 ### `memory_garden`
 
-Run full autonomous garden maintenance on a workspace: prunes stale memories, merges duplicates, archives cold entries, and compresses verbose content.
+Run autonomous garden maintenance on a workspace (defaults to dry_run=true; pass dry_run=false to apply). Prunes stale daily memories (Permanent tier is exempt), merges duplicates, archives cold entries, and compresses verbose content.
 
 - Tier: `advanced`
 - Group: `memory.lifecycle`
@@ -2259,6 +2259,7 @@ Run full autonomous garden maintenance on a workspace: prunes stale memories, me
 | Input | Type | Required | Summary |
 |-------|------|----------|---------|
 | `workspace` | `string` | no | Workspace to garden (default: "default"). |
+| `dry_run` | `boolean` | no | When true (default), previews actions without mutating the database. Pass false to apply. Default: `true`. |
 
 ### `memory_garden_preview`
 
@@ -4476,7 +4477,7 @@ Perform Point-In-Time Recovery (PITR) by replaying SQLite WAL delta frames into 
 | `target_frame` | `integer` | no | Target frame sequence number to stop recovery at (inclusive) |
 | `target_time` | `string` | no | Target timestamp (ISO-8601 / RFC3339) to stop recovery at Format: `date-time`. |
 | `commit_boundary_only` | `boolean` | no | Only apply frames up to the last transaction commit boundary Default: `true`. |
-| `verify_integrity` | `boolean` | no | Verify database integrity after recovery using PRAGMA integrity_check Default: `true`. |
+| `verify_integrity` | `boolean` | no | Mandatory PRAGMA integrity_check after recovery (passing false is rejected) Default: `true`. |
 
 ### `palace_navigate`
 
@@ -4586,7 +4587,7 @@ Manually trigger the Dream Phase (background consolidation) across all workspace
 |-------|------|----------|---------|
 | `workspace` | `string` | no | Optional workspace name to consolidate. Omit to run across all workspaces. |
 | `semantic_dedup_threshold` | `number` | no | Cosine similarity threshold for near-duplicate deduplication. Default: `0.92`. |
-| `dry_run` | `boolean` | no | When true, scans and reports without mutating database. Default: `false`. |
+| `dry_run` | `boolean` | no | When true (default), scans and reports without mutating database. Pass false to apply. Default: `true`. |
 
 ### `dream_consolidation_status`
 

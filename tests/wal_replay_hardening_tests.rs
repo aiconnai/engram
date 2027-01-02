@@ -1,5 +1,6 @@
 //! C2 hardening tests for WAL replay: preflight limits, integrity chain and
 //! target preservation.
+#![allow(deprecated)]
 //!
 //! Boundary cases at `MAX_ALLOWED_DB_PAGES`/`u32::MAX` are exercised only
 //! through the pure `preflight_replay` validator. Tests that touch the
@@ -52,10 +53,19 @@ fn file_bytes(path: &Path) -> Vec<u8> {
 }
 
 fn options_no_integrity() -> RecoveryOptions {
-    RecoveryOptions {
-        verify_integrity: false,
-        ..Default::default()
-    }
+    RecoveryOptions::default()
+}
+
+fn valid_sqlite_page_512() -> Vec<u8> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("valid512.db");
+    let conn = Connection::open(&path).expect("open valid512");
+    conn.execute_batch("PRAGMA page_size = 512; PRAGMA user_version = 1;")
+        .expect("init valid512");
+    drop(conn);
+    let bytes = fs::read(&path).expect("read valid512");
+    assert_eq!(bytes.len(), SMALL_PAGE as usize);
+    bytes
 }
 
 /// Fill SQLite-correct chained checksums (magic 0x377f0682: little-endian
@@ -129,8 +139,13 @@ fn recover_packs(target: &Path, packs: &[WalDeltaPack]) -> Result<(), WalReplica
 
 fn commit_frames(range: std::ops::RangeInclusive<u32>) -> Vec<WalFrame> {
     let last = *range.end();
+    let page = valid_sqlite_page_512();
     range
-        .map(|i| frame(i, 1, if i == last { 1 } else { 0 }, SMALL_PAGE))
+        .map(|i| {
+            let mut f = frame(i, 1, if i == last { 1 } else { 0 }, SMALL_PAGE);
+            f.data = page.clone();
+            f
+        })
         .collect()
 }
 
@@ -687,11 +702,13 @@ fn test_streamer_packs_carry_linked_chain_context() {
 // ── Review fix 3: cumulative decompressed bytes obey the budget ─────────────
 
 fn three_small_packs() -> Vec<WalDeltaPack> {
-    // Each pack: one 512-byte commit frame (~2.2 KB of JSON once decoded).
+    // Four 512-byte valid-SQLite commit frames (>4096 bytes of decoded JSON,
+    // while total frame bytes 2048 stay within the 4096-byte budget).
     let (p1, s1) = chained_pack(commit_frames(1..=1), SMALL_PAGE, 1, None);
     let (p2, s2) = chained_pack(commit_frames(2..=2), SMALL_PAGE, 1, Some(s1));
-    let (p3, _) = chained_pack(commit_frames(3..=3), SMALL_PAGE, 1, Some(s2));
-    vec![p1, p2, p3]
+    let (p3, s3) = chained_pack(commit_frames(3..=3), SMALL_PAGE, 1, Some(s2));
+    let (p4, _) = chained_pack(commit_frames(4..=4), SMALL_PAGE, 1, Some(s3));
+    vec![p1, p2, p3, p4]
 }
 
 #[test]

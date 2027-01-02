@@ -35,7 +35,7 @@ pub struct DreamPipelineConfig {
     pub enable_graph_optimization: bool,
     /// Whether to emit a thematic digest memory (default: true).
     pub enable_thematic_digest: bool,
-    /// Dry run mode: detect and report without mutating database (default: false).
+    /// Dry run mode: detect and report without mutating database (default: true).
     pub dry_run: bool,
 }
 
@@ -48,7 +48,7 @@ impl Default for DreamPipelineConfig {
             enable_deduplication: true,
             enable_graph_optimization: true,
             enable_thematic_digest: true,
-            dry_run: false,
+            dry_run: true,
         }
     }
 }

@@ -928,6 +928,9 @@ impl WalReplicationStreamer {
     }
 
     /// Extract new dirty frames, create a delta package, and advance replication offset.
+    #[deprecated(
+        note = "use prepare_delta + ack_delta for two-phase durability before advancing the replication cursor"
+    )]
     pub fn flush_delta(
         &mut self,
     ) -> std::result::Result<Option<WalDeltaPack>, WalReplicationError> {
