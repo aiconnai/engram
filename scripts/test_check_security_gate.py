@@ -259,6 +259,31 @@ class WorkflowChainTests(unittest.TestCase):
             proc = run_cli(["--matrix", str(MATRIX), "--required-contexts", str(contexts)])
         self.assertEqual(proc.returncode, 1)
 
+    def test_required_dependency_job_must_run_always(self) -> None:
+        text = WORKFLOW.read_text()
+        needle = "    if: always()\n    needs: [fmt, clippy, security-gate]"
+        self.assertEqual(text.count(needle), 1, "ci.yml test job must declare if: always() before needs")
+        mutated = text.replace(needle, "    needs: [fmt, clippy, security-gate]")
+        proc = self.run_with_workflow(mutated)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("if: always()", proc.stderr)
+
+    def test_required_dependency_job_must_fail_closed_on_upstream_results(self) -> None:
+        text = WORKFLOW.read_text()
+        for dep in ("fmt", "clippy", "security-gate"):
+            needle = f"needs.{dep}.result"
+            with self.subTest(dep=dep):
+                self.assertIn(needle, text, f"ci.yml test job missing upstream result guard for {dep}")
+                mutated = text.replace(needle, "needs.other.result")
+                proc = self.run_with_workflow(mutated)
+                self.assertEqual(proc.returncode, 1, f"mutating {dep} guard should fail check-security-gate")
+        softened = text.replace(
+            "      - name: Require upstream fmt, clippy, and security-gate\n",
+            "      - name: Require upstream fmt, clippy, and security-gate\n        continue-on-error: true\n",
+        )
+        self.assertNotEqual(softened, text)
+        self.assertEqual(self.run_with_workflow(softened).returncode, 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

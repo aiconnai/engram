@@ -618,7 +618,8 @@ lane_wiring_check "ci_script" scripts/ci.sh "$(cat scripts/ci.sh 2>/dev/null || 
 lane_wiring_check "ci_job_name" .github/workflows/ci.yml "$CI_TEST_JOB_BLOCK" 'name: Test \(ubuntu-latest\)' 'ci.yml test job keeps the required name "Test (ubuntu-latest)"'
 lane_wiring_check "ci_step" .github/workflows/ci.yml "$CI_LANE_STEP_BLOCK" 'run: bash docs/harness/bin/run-offline-lane\.sh' 'ci.yml required Test job step'
 if printf '%s\n' "$CI_LANE_STEP_BLOCK" | grep -Ec '^[[:space:]]*(continue-on-error|if):' >/dev/null \
-  || printf '%s\n' "$CI_TEST_JOB_BLOCK" | grep -Ec '^    (continue-on-error|if):' >/dev/null; then
+  || printf '%s\n' "$CI_TEST_JOB_BLOCK" | grep -Ec '^    continue-on-error:' >/dev/null \
+  || printf '%s\n' "$CI_TEST_JOB_BLOCK" | grep -Ev '^    if:[[:space:]]*always\(\)[[:space:]]*$' | grep -Eq '^    if:'; then
   fail "offline lane CI step or the Test job is conditional/continue-on-error; the lane must be unconditional" "offline_lane_wiring:ci_unconditional" ".github/workflows/ci.yml"
 else
   add_check "offline_lane_wiring:ci_unconditional" "pass" "offline lane CI step is unconditional" ".github/workflows/ci.yml"
