@@ -6,14 +6,18 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 
+use super::hydration::load_memories_with_tags;
+#[cfg(test)]
+use super::hydration::HYDRATION_CHUNK;
 use super::with_read_snapshot;
 use chrono::Utc;
-use rusqlite::{params_from_iter, Connection};
+use rusqlite::Connection;
 
 use super::bm25::bm25_search_complete_with_options;
 use super::{select_search_strategy, SearchConfig};
 use crate::error::{EngramError, Result};
 use crate::storage::filter::{parse_filter, SqlBuilder};
+#[cfg(test)]
 use crate::storage::queries::memory_from_row;
 use crate::types::{MatchInfo, Memory, MemoryId, SearchOptions, SearchResult, SearchStrategy};
 
@@ -210,9 +214,6 @@ fn keyword_only_search(
 const HNSW_MAX_CANDIDATES: usize = 4096;
 /// Growth factor applied to the candidate fetch on each widening round.
 const HNSW_WIDEN_FACTOR: usize = 4;
-/// Memories hydrated per SQL statement (well below SQLite's variable limit).
-const HYDRATION_CHUNK: usize = 500;
-
 /// Client-supplied limit as a count: negative means none, oversized saturates.
 fn limit_as_count(limit: i64) -> usize {
     usize::try_from(limit.max(0)).unwrap_or(usize::MAX)
@@ -424,13 +425,6 @@ fn semantic_only_search_with_hnsw(
         config,
     )
 }
-
-/// Columns `memory_from_row` needs to hydrate a finalist.
-const MEMORY_COLUMNS: &str = "m.id, m.content, m.memory_type, m.importance, m.access_count,
-                m.created_at, m.updated_at, m.last_accessed_at, m.owner_id,
-                m.visibility, m.version, m.has_embedding, m.metadata,
-                m.scope_type, m.scope_id, m.expires_at,
-                m.workspace, m.tier, m.lifecycle_state, m.summary_of_id";
 
 /// Ranking needs only the ID (the scan adds the vector).
 const RANKING_COLUMNS: &str = "m.id";
@@ -801,6 +795,7 @@ fn rank_current_vectors(
     // only; score the vector stored in the snapshot that hydrates the content.
     // The heap keeps the worst finalist on top. It is not pre-allocated because
     // `limit` comes from the client.
+    let score = metric.scorer(query.values);
     let mut best: BinaryHeap<RankedVector> = BinaryHeap::new();
     let mut sequence = 0;
     let mut buffer = Vec::new();
@@ -821,7 +816,7 @@ fn rank_current_vectors(
         else {
             continue;
         };
-        let similarity = metric.similarity(query.values, vector);
+        let similarity = score(vector);
         if similarity.is_finite() && similarity >= min_score {
             let boosted = match config.project_context_path.as_deref() {
                 Some(project_path) => row
@@ -884,44 +879,6 @@ fn hydrate_ranked(conn: &Connection, ranked: Vec<RankedVector>) -> Result<Vec<Se
             })
         })
         .collect()
-}
-
-/// Load memories and their tags with two statements per [`HYDRATION_CHUNK`] IDs.
-fn load_memories_with_tags(
-    conn: &Connection,
-    ids: &[MemoryId],
-) -> Result<HashMap<MemoryId, Memory>> {
-    let mut memories = HashMap::with_capacity(ids.len());
-    for chunk in ids.chunks(HYDRATION_CHUNK) {
-        let placeholders = vec!["?"; chunk.len()].join(", ");
-
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {MEMORY_COLUMNS} FROM memories m WHERE m.id IN ({placeholders})"
-        ))?;
-        let mut rows = stmt.query(params_from_iter(chunk))?;
-        while let Some(row) = rows.next()? {
-            let memory = memory_from_row(row)?;
-            memories.insert(memory.id, memory);
-        }
-
-        // `load_tags` has no ORDER BY: it walks the (memory_id, tag_id) primary
-        // key, so its tags come out by tag ID. State that order explicitly here.
-        let mut tag_stmt = conn.prepare(&format!(
-            "SELECT mt.memory_id, t.name FROM memory_tags mt
-             JOIN tags t ON t.id = mt.tag_id
-             WHERE mt.memory_id IN ({placeholders})
-             ORDER BY mt.memory_id, mt.tag_id"
-        ))?;
-        let mut tag_rows = tag_stmt.query(params_from_iter(chunk))?;
-        while let Some(row) = tag_rows.next()? {
-            let memory_id: MemoryId = row.get(0)?;
-            let tag: String = row.get(1)?;
-            if let Some(memory) = memories.get_mut(&memory_id) {
-                memory.tags.push(tag);
-            }
-        }
-    }
-    Ok(memories)
 }
 
 /// Hybrid search using Reciprocal Rank Fusion with optional HNSW acceleration
@@ -3128,6 +3085,75 @@ mod tests {
                             })
                             .unwrap();
                         assert_eq!(hits.len(), expected, "{strategy:?}, limit {limit}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn precomputed_query_norm_matches_naive_scan_on_edge_cases_and_all_metrics() {
+            const DIM: usize = 9;
+            let storage = Storage::open_in_memory().unwrap();
+            let conn = storage.connection();
+
+            let rows: [(MemoryId, [f32; DIM]); 9] = [
+                (1, [1.0, 0.5, -0.25, 0.75, -0.5, 0.25, 0.5, -0.75, 0.125]),
+                (2, [-0.5, 1.0, 0.25, -0.75, 0.5, -0.25, 0.125, 0.75, -0.5]),
+                (3, [0.0; DIM]),
+                (4, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1e18, -1e-30]),
+                (5, [1e-20; DIM]),
+                (6, [f32::NAN; DIM]),
+                (7, [f32::INFINITY; DIM]),
+                (8, [f32::NEG_INFINITY; DIM]),
+                (9, [1e30; DIM]),
+            ];
+            for (id, vector) in rows {
+                insert_row(&conn, id, "default", TIMESTAMP, &vector);
+            }
+            conn.execute_batch(
+                "UPDATE memories SET metadata = '{\"project_path\":\"/repo/a\"}' WHERE id = 1;
+                 INSERT OR IGNORE INTO tags (name) VALUES ('project-context');
+                 INSERT INTO memory_tags (memory_id, tag_id)
+                 SELECT 1, id FROM tags WHERE name = 'project-context';",
+            )
+            .unwrap();
+
+            let queries: [(&str, [f32; DIM]); 4] = [
+                ("zero", [0.0; DIM]),
+                (
+                    "unit remainder",
+                    [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+                ),
+                ("mixed", [1.0, -0.5, 0.25, 0.75, -1.25, 0.1, -0.3, 0.9, 0.4]),
+                ("overflow", [1e30; DIM]),
+            ];
+            let plain = SearchConfig::default();
+            let boosted = SearchConfig {
+                project_context_path: Some("/repo/a".to_string()),
+                ..Default::default()
+            };
+            let options = SearchOptions::default();
+
+            for (q_label, values) in queries {
+                for metric in [
+                    VectorMetric::Cosine,
+                    VectorMetric::DotProduct,
+                    VectorMetric::Euclidean,
+                ] {
+                    for (c_label, config) in [("plain", &plain), ("boosted", &boosted)] {
+                        let query = (anonymous(&values), metric);
+                        let actual =
+                            production_scan(&conn, None, query, 20, -1.0, &options, config)
+                                .unwrap();
+                        let expected =
+                            naive_scan(&conn, None, query, 20, -1.0, &options, config).unwrap();
+                        let context = format!("{q_label}, {metric:?}, {c_label}");
+                        assert_same(&actual, &expected, &context);
+
+                        if q_label == "zero" && metric == VectorMetric::Cosine {
+                            // Rows 6..=9 produce NaN via 0.0 * NaN or 0.0 * Inf and must be skipped.
+                            assert_eq!(ids_of(&actual), [1, 2, 3, 4, 5], "{context}");
+                        }
                     }
                 }
             }

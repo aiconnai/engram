@@ -187,16 +187,74 @@ export class EngramClient implements McpCaller {
         throw new EngramError(`HTTP ${resp.status}: ${resp.statusText}`);
       }
 
-      const result = (await resp.json()) as {
-        error?: { message?: string; code?: string | number; data?: unknown };
-        result?: unknown;
-      };
+      let rawResult: unknown;
+      try {
+        rawResult = await resp.json();
+      } catch {
+        throw new EngramError("Engram returned invalid JSON", "invalid_json");
+      }
 
-      if (result.error) {
+      if (
+        rawResult === null ||
+        typeof rawResult !== "object" ||
+        Array.isArray(rawResult)
+      ) {
         throw new EngramError(
-          result.error.message ?? "Unknown error",
-          result.error.code !== undefined ? String(result.error.code) : undefined,
-          result.error.data
+          "Engram returned an invalid JSON-RPC response",
+          "invalid_response"
+        );
+      }
+
+      const result = rawResult as Record<string, unknown>;
+      if (result.jsonrpc !== "2.0") {
+        throw new EngramError(
+          "Engram returned an invalid JSON-RPC response: invalid jsonrpc version",
+          "invalid_response"
+        );
+      }
+      if (!Object.prototype.hasOwnProperty.call(result, "id")) {
+        throw new EngramError(
+          "Engram returned an invalid JSON-RPC response: missing id",
+          "invalid_response"
+        );
+      }
+      if (result.id !== id) {
+        throw new EngramError(
+          `Engram returned an invalid JSON-RPC response: mismatched id ${String(result.id)}`,
+          "invalid_response"
+        );
+      }
+
+      const hasResult = Object.prototype.hasOwnProperty.call(result, "result");
+      const hasError = Object.prototype.hasOwnProperty.call(result, "error");
+      if (hasResult && hasError) {
+        throw new EngramError(
+          "Engram returned an invalid JSON-RPC response: contains both result and error",
+          "invalid_response"
+        );
+      }
+      if (hasError) {
+        const errValue = result.error;
+        if (errValue !== null && typeof errValue === "object") {
+          const errObj = errValue as {
+            message?: unknown;
+            code?: string | number;
+            data?: unknown;
+          };
+          throw new EngramError(
+            typeof errObj.message === "string"
+              ? errObj.message
+              : "Unknown error",
+            errObj.code !== undefined ? String(errObj.code) : undefined,
+            errObj.data
+          );
+        }
+        throw new EngramError(String(errValue));
+      }
+      if (!hasResult) {
+        throw new EngramError(
+          "Engram returned an invalid JSON-RPC response: missing result",
+          "invalid_response"
         );
       }
 

@@ -30,12 +30,18 @@ function okResponse(result: unknown = {}) {
     ok: true,
     status: 200,
     statusText: "OK",
-    json: () =>
-      Promise.resolve({
+    json: () => {
+      const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
+      const parsedId =
+        lastCall && typeof lastCall[1]?.body === "string"
+          ? JSON.parse(lastCall[1].body).id
+          : 1;
+      return Promise.resolve({
         jsonrpc: "2.0",
-        id: 1,
+        id: parsedId,
         result,
-      }),
+      });
+    },
   };
 }
 

@@ -8,8 +8,8 @@
 | Active plan | `docs/harness/progress/2026-10-26-remediation.md` |
 | Last review | `2026-12-26 — Subagente independente read-only (research, a0213dac..3dfaf277): docs/harness/reviews/2026-12-26-remediation-2026-10-26-post.md. REVIEW_VERDICT PASS (0 issues); parecer de agente, não substitui H1.` |
 | Last sensors | `docs/harness/.sensors-last (verified by sensors.sh verify-current)` |
-| Last commit | `3dfaf277b1668ccaced219d7bf8379ae3fc556ac` |
-| Last live-state check | `Pós-merge #296 (a0213dac): reconciliação da PR #295 com main; executar sensors.sh full, verify-current e check-live-state.sh --progress docs/harness/progress.md no HEAD final.` |
+| Last commit | `e8121cfdb159a279cd6d0fd10d127acf3602d815` |
+| Last live-state check | `Pós-merge #297 (e8121cfd) e #298 (b89bf2fc): reconciliação da PR #295 com main; executar sensors.sh full, verify-current e check-live-state.sh --progress docs/harness/progress.md no HEAD final.` |
 
 > Resumo vivo, **≤150 linhas** (task H6). Orçamentos, medição e regras de retenção:
 > [`context-budget.md`](./context-budget.md). O texto anterior deste arquivo foi movido
@@ -23,9 +23,9 @@
   pipeline, claims públicos). [SPEC](./SPEC.md); [plano](./plans/2026-10-26-remediation-plan.md);
   log ativo [`progress/2026-10-26-remediation.md`](./progress/2026-10-26-remediation.md).
 - **Handoff (2026-10-27), ler antes de agir**: [`progress/2026-10-27-remediation-handoff.md`](./progress/2026-10-27-remediation-handoff.md).
-- **Estado**: pré-tag `v0.24.1` (`#292`, `e7c2a50f`), refresh do estado vivo (`#293`, `c87ebf2b`), correções de busca/SDKs (`#294`, `6ec3d717`) e equivalência/reúso de buffer vetorial (`#296`, `a0213dac`) já estão em `main`. Esta branch (`#295`) reconcilia o handoff pós-`#293` sobre `a0213dac`.
-- **Busca vetorial (`#296`, `a0213dac`)**: K1–K4 chegaram em `main` via `b0c06a0c`→`a0213dac`; no [job Linux de `b0c06a0c`](https://github.com/aiconnai/engram/actions/runs/51855656868/job/160318563816) (10 mil memórias), medianas de 4,479 ms (híbrida) e 3,311 ms (semântica) valem para aquele runner e não medem ganho isolado. Log: [`#vector-scan-equivalence`](./progress/2026-10-26-remediation.md#vector-scan-equivalence).
-- **Limites**: reconciliação documental em PR `#295`, **parando antes do merge**. Merge em `main` exige todos os checks obrigatórios verdes no `HEAD` exato (nunca `--admin`); sem tag, GitHub Release, publicação em registries (`crates.io`, `PyPI`, `npm`, `Homebrew`), remoção de branches/worktrees, dados reais ou inferência paga do produto. Recibos humanos `H1` seguem pendentes (nunca fabricados) e pareceres de outro SHA não autorizam merge. [Escopo negativo](./WHAT_WE_DONT_DO.md) · [Gates](./GATES.md) · [SPEC](./SPEC.md).
+- **Estado**: pré-tag `v0.24.1` (`#292`, `e7c2a50f`), refresh do estado vivo (`#293`, `c87ebf2b`), correções de busca/SDKs (`#294`, `6ec3d717`), equivalência vetorial (`#296`, `a0213dac`), envelope/preflight dos SDKs (`#298`, `b89bf2fc`) e latência da busca híbrida (`#297`, `e8121cfd`) já estão em `main`. Esta branch (`#295`) reconcilia o handoff pós-`#293` sobre `e8121cfd`.
+- **Busca híbrida (`#297`, `e8121cfd`)**: log em [`#hybrid-search-10k`](./progress/2026-10-26-remediation.md#hybrid-search-10k) e [riscos/reversão](./canvas/2026-12-26-hybrid-search-10k.md); na rodada V01–V08 em Linux ARM64, variação pareada de −3,71%/−2,58% (3 processos) e −1,95% (4 processos); meta absoluta Linux x86-64 e V08 seguem abertos.
+- **Limites**: merge em `main` exige todos os checks obrigatórios verdes no `HEAD` exato (nunca `--admin`); sem tag, GitHub Release, publicação em registries (`crates.io`, `PyPI`, `npm`, `Homebrew`), remoção de branches/worktrees, dados reais ou inferência paga do produto. Recibos humanos `H1` seguem pendentes (nunca fabricados) e pareceres de outro SHA não autorizam merge. [Escopo negativo](./WHAT_WE_DONT_DO.md) · [Gates](./GATES.md) · [SPEC](./SPEC.md).
 - **Última evidência**: [reconciliação pós-`#296`](./progress/2026-10-26-remediation.md#post-296-handoff-reconciliation-2026-12-26); histórico [pós-`#293`](./progress/2026-10-26-remediation.md#pós-merge-293--retomada-e-validação-de-2026-12-25) (`c87ebf2b`, dry-runs `v0.24.1` [Core](https://github.com/aiconnai/engram/actions/runs/51782576857)/[SDKs](https://github.com/aiconnai/engram/actions/runs/51782581095) e [parecer retrospectivo `#293`](./reviews/2026-12-25-remediation-2026-10-26-post.md)) e [`#296`](./progress/2026-10-26-remediation.md#vector-scan-equivalence).
 - **Como retomar**: `bash docs/harness/bin/bootstrap.sh` → leitura obrigatória na ordem de
   `AGENTS.md`/`CLAUDE.md` (inalterada) → este arquivo → active plan →
