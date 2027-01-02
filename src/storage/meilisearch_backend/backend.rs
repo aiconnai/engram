@@ -20,6 +20,35 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
 
+/// Maximum batch size for Meilisearch ID listing and batch deletions.
+const MEILISEARCH_ID_BATCH_SIZE: usize = 1000;
+
+#[derive(serde::Deserialize)]
+struct DocumentIdRow {
+    id: serde_json::Value,
+}
+
+impl DocumentIdRow {
+    fn parse_id(&self) -> Option<MemoryId> {
+        self.id
+            .as_i64()
+            .or_else(|| self.id.as_str().and_then(|s| s.parse::<i64>().ok()))
+    }
+}
+
+fn ensure_task_succeeded(
+    action: &str,
+    task: meilisearch_sdk::tasks::Task,
+) -> Result<(), EngramError> {
+    match task {
+        meilisearch_sdk::tasks::Task::Succeeded { .. } => Ok(()),
+        other => Err(EngramError::Storage(format!(
+            "Meilisearch {action} task {} did not succeed: {other:?}",
+            other.get_uid()
+        ))),
+    }
+}
+
 pub struct MeilisearchBackend {
     pub(super) client: Client,
     pub(super) rt: Arc<Runtime>,
@@ -103,11 +132,13 @@ impl MeilisearchBackend {
                 .add_documents(&[doc], Some("id"))
                 .await
                 .map_err(|e| EngramError::Storage(e.to_string()))?;
-            self.client
+            let completed = self
+                .client
                 .index(MEMORIES_INDEX)
                 .wait_for_task(task, None, None)
                 .await
                 .map_err(|e| EngramError::Storage(e.to_string()))?;
+            ensure_task_succeeded("index_memory", completed)?;
             Ok(())
         })
     }
@@ -124,11 +155,13 @@ impl MeilisearchBackend {
                 .add_documents(&docs, Some("id"))
                 .await
                 .map_err(|e| EngramError::Storage(e.to_string()))?;
-            self.client
+            let completed = self
+                .client
                 .index(MEMORIES_INDEX)
                 .wait_for_task(task, None, None)
                 .await
                 .map_err(|e| EngramError::Storage(e.to_string()))?;
+            ensure_task_succeeded("index_memories", completed)?;
             Ok(())
         })
     }
@@ -141,6 +174,72 @@ impl MeilisearchBackend {
     /// Whether an API key is configured
     pub fn has_api_key(&self) -> bool {
         self.api_key.is_some()
+    }
+
+    /// List all document IDs currently stored in the Meilisearch `memories` index.
+    pub fn list_indexed_ids(&self) -> Result<Vec<MemoryId>, EngramError> {
+        self.rt.block_on(async {
+            let index = self.client.index(MEMORIES_INDEX);
+            let mut ids = Vec::new();
+            let mut offset = 0usize;
+
+            loop {
+                let mut query = meilisearch_sdk::documents::DocumentsQuery::new(&index);
+                query.with_fields(["id"]);
+                query.with_limit(MEILISEARCH_ID_BATCH_SIZE);
+                query.with_offset(offset);
+
+                let page = index
+                    .get_documents_with::<DocumentIdRow>(&query)
+                    .await
+                    .map_err(|e| EngramError::Storage(e.to_string()))?;
+
+                let fetched = page.results.len();
+                for row in page.results {
+                    if let Some(id) = row.parse_id() {
+                        ids.push(id);
+                    }
+                }
+
+                if fetched < MEILISEARCH_ID_BATCH_SIZE {
+                    break;
+                }
+                offset = offset.saturating_add(MEILISEARCH_ID_BATCH_SIZE);
+            }
+
+            Ok(ids)
+        })
+    }
+
+    /// Delete document IDs in bounded batches and wait for each Meilisearch task.
+    pub fn delete_memory_ids(&self, ids: &[MemoryId]) -> Result<usize, EngramError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+
+        self.rt.block_on(async {
+            let index = self.client.index(MEMORIES_INDEX);
+            for chunk in ids.chunks(MEILISEARCH_ID_BATCH_SIZE) {
+                let task = index
+                    .delete_documents(chunk)
+                    .await
+                    .map_err(|e| EngramError::Storage(e.to_string()))?;
+                let completed = index
+                    .wait_for_task(task, None, None)
+                    .await
+                    .map_err(|e| EngramError::Storage(e.to_string()))?;
+                ensure_task_succeeded("delete_memory_ids", completed)?;
+            }
+            Ok(ids.len())
+        })
+    }
+
+    /// Compare Meilisearch document counts against the real live memory count in SQLite.
+    pub fn health_check_against_sqlite(
+        &self,
+        sqlite_live_count: i64,
+    ) -> Result<HealthStatus, EngramError> {
+        super::health::health_check_with_source(self, Some(sqlite_live_count))
     }
 
     /// Get index statistics from Meilisearch
@@ -295,11 +394,13 @@ impl StorageBackend for MeilisearchBackend {
                 .delete_document(&id.to_string())
                 .await
                 .map_err(|e| EngramError::Storage(e.to_string()))?;
-            self.client
+            let completed = self
+                .client
                 .index(MEMORIES_INDEX)
                 .wait_for_task(task, None, None)
                 .await
                 .map_err(|e| EngramError::Storage(e.to_string()))?;
+            ensure_task_succeeded("delete_memory", completed)?;
             Ok(())
         })
     }
