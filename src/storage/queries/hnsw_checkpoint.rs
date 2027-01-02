@@ -66,6 +66,38 @@ pub fn get_latest_hnsw_checkpoint(
     .map_err(Into::into)
 }
 
+/// Get the latest HNSW checkpoint for a given model, dimension, and distance metric.
+pub fn get_latest_hnsw_checkpoint_for_metric(
+    conn: &Connection,
+    model: &str,
+    dimensions: usize,
+    metric: &str,
+) -> Result<Option<HnswCheckpointRecord>> {
+    conn.query_row(
+        "SELECT id, model, dimensions, metric, vector_count, checkpoint_blob, created_at
+         FROM hnsw_checkpoints
+         WHERE model = ?1 AND dimensions = ?2 AND metric = ?3
+         ORDER BY id DESC
+         LIMIT 1",
+        params![model, dimensions as i64, metric],
+        |row| {
+            let dim_i64: i64 = row.get(2)?;
+            let count_i64: i64 = row.get(4)?;
+            Ok(HnswCheckpointRecord {
+                id: row.get(0)?,
+                model: row.get(1)?,
+                dimensions: dim_i64 as usize,
+                metric: row.get(3)?,
+                vector_count: count_i64 as usize,
+                checkpoint_blob: row.get(5)?,
+                created_at: row.get(6)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
 /// Prune older checkpoints, keeping only the most recent `keep_count` entries per model and dimension.
 pub fn prune_old_hnsw_checkpoints(
     conn: &Connection,
@@ -83,6 +115,28 @@ pub fn prune_old_hnsw_checkpoints(
                LIMIT ?3
            )",
         params![model, dimensions as i64, keep_count as i64],
+    )?;
+    Ok(deleted)
+}
+
+/// Prune older checkpoints, keeping only the most recent `keep_count` entries per `(model, dimensions, metric)`.
+pub fn prune_old_hnsw_checkpoints_for_metric(
+    conn: &Connection,
+    model: &str,
+    dimensions: usize,
+    metric: &str,
+    keep_count: usize,
+) -> Result<usize> {
+    let deleted = conn.execute(
+        "DELETE FROM hnsw_checkpoints
+         WHERE model = ?1 AND dimensions = ?2 AND metric = ?3
+           AND id NOT IN (
+               SELECT id FROM hnsw_checkpoints
+               WHERE model = ?1 AND dimensions = ?2 AND metric = ?3
+               ORDER BY id DESC
+               LIMIT ?4
+           )",
+        params![model, dimensions as i64, metric, keep_count as i64],
     )?;
     Ok(deleted)
 }

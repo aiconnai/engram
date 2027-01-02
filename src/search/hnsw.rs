@@ -59,6 +59,30 @@ impl HnswConfig {
         }
     }
 
+    /// Create a new HNSW config from the runtime [`SearchConfig`](super::SearchConfig).
+    ///
+    /// Keeps `m`, `m_max0`, `ef_construction`, and `ef_search` aligned with
+    /// `SearchConfig` instead of falling back to `HnswConfig::new` defaults.
+    pub fn from_search_config(
+        dim: usize,
+        metric: VectorMetric,
+        search_config: &super::SearchConfig,
+    ) -> Self {
+        let m = search_config.hnsw_m.max(2);
+        let m_max0 = search_config.hnsw_m_max0.max(m);
+        let ef_construction = search_config.hnsw_ef_construction.max(1);
+        let ef_search = search_config.hnsw_ef_search.max(1);
+        Self {
+            dim,
+            m,
+            m_max0,
+            ef_construction,
+            ef_search,
+            metric,
+            ml: 1.0 / (m as f32).ln(),
+        }
+    }
+
     /// Set construction and search beam widths (`ef_construction` and `ef_search`).
     pub fn with_ef(mut self, ef_construction: usize, ef_search: usize) -> Self {
         self.ef_construction = ef_construction;
@@ -1092,5 +1116,17 @@ mod tests {
         let res = loaded.search(&[0.9, 0.1, 0.0], 4, None);
         assert!(res.iter().all(|c| c.id != 2));
         assert_eq!(res[0].id, 1);
+    }
+
+    #[test]
+    fn test_from_search_config_applies_default_parameters() {
+        let search_config = crate::search::SearchConfig::default();
+        let cfg = HnswConfig::from_search_config(384, VectorMetric::Cosine, &search_config);
+        assert_eq!(cfg.dim, 384);
+        assert_eq!(cfg.metric, VectorMetric::Cosine);
+        assert_eq!(cfg.m, 16);
+        assert_eq!(cfg.m_max0, 32);
+        assert_eq!(cfg.ef_construction, 128);
+        assert_eq!(cfg.ef_search, 64);
     }
 }

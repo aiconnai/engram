@@ -434,3 +434,140 @@ fn test_health_check_embedding_diagnostics_are_distinct() {
     // not again as missing-and-unqueued.
     assert_eq!(embeddings.details["missing_embedding_unqueued"], "0");
 }
+
+fn hnsw_checkpoint_health(backend: &SqliteBackend) -> crate::storage::DerivedIndexHealth {
+    backend
+        .health_check()
+        .unwrap()
+        .derived_indexes
+        .into_iter()
+        .find(|index| index.name == "hnsw_checkpoints")
+        .expect("hnsw_checkpoints health entry")
+}
+
+#[test]
+fn test_hnsw_checkpoint_health_reports_no_checkpoint_as_healthy() {
+    let backend = SqliteBackend::in_memory().unwrap();
+    let hnsw = hnsw_checkpoint_health(&backend);
+    assert_eq!(hnsw.kind, DerivedIndexKind::Embedding);
+    assert_eq!(hnsw.status, DerivedIndexStatus::Healthy);
+    assert_eq!(hnsw.details["state"], "no_checkpoint");
+    assert_eq!(hnsw.details["checkpoint_count"], "0");
+    assert_eq!(hnsw.indexed_count, 0);
+    assert_eq!(hnsw.pending_count, 0);
+    assert_eq!(hnsw.orphaned_count, 0);
+}
+
+#[test]
+fn test_hnsw_checkpoint_health_handles_missing_table() {
+    let backend = SqliteBackend::in_memory().unwrap();
+    backend
+        .storage()
+        .with_connection(|conn| {
+            conn.execute_batch("DROP TABLE hnsw_checkpoints;")?;
+            Ok(())
+        })
+        .unwrap();
+
+    let hnsw = hnsw_checkpoint_health(&backend);
+    assert_eq!(hnsw.kind, DerivedIndexKind::Embedding);
+    assert_eq!(hnsw.status, DerivedIndexStatus::Healthy);
+    assert_eq!(hnsw.details["state"], "no_checkpoint_table");
+    assert_eq!(hnsw.details["checkpoint_count"], "0");
+    assert_eq!(hnsw.indexed_count, 0);
+    assert_eq!(hnsw.pending_count, 0);
+    assert_eq!(hnsw.orphaned_count, 0);
+}
+
+#[test]
+fn test_hnsw_checkpoint_health_reports_informational_lag_without_false_degraded() {
+    let backend = SqliteBackend::in_memory().unwrap();
+    let m1 = backend
+        .create_memory(test_memory_input("hnsw health 1"))
+        .unwrap();
+    let m2 = backend
+        .create_memory(test_memory_input("hnsw health 2"))
+        .unwrap();
+
+    let blob = 1.0_f32.to_le_bytes().repeat(4);
+    let insert_emb = |conn: &rusqlite::Connection, id: i64| -> rusqlite::Result<()> {
+        conn.execute(
+            "INSERT INTO embeddings (memory_id, embedding, model, dimensions) VALUES (?1, ?2, 'tfidf', 4)",
+            params![id, blob],
+        )?;
+        conn.execute(
+            "UPDATE memories SET has_embedding = 1 WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    };
+
+    backend
+        .storage()
+        .with_connection(|conn| {
+            insert_emb(conn, m1.id)?;
+            insert_emb(conn, m2.id)?;
+            crate::storage::queries::save_hnsw_checkpoint(
+                conn,
+                "tfidf",
+                4,
+                "cosine",
+                2,
+                &[1, 2, 3],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let synced = hnsw_checkpoint_health(&backend);
+    assert_eq!(synced.status, DerivedIndexStatus::Healthy);
+    assert_eq!(synced.source_count, 2);
+    assert_eq!(synced.indexed_count, 2);
+    assert_eq!(synced.pending_count, 0);
+    assert_eq!(synced.orphaned_count, 0);
+    assert_eq!(synced.details["state"], "checkpoint_present");
+    assert_eq!(synced.details["checkpoint_lag_vectors"], "0");
+    assert_eq!(synced.details["checkpoint_scope"], "latest_persisted_row");
+    assert_eq!(synced.details["reconciled_on_warmup"], "true");
+    assert_eq!(synced.details["model"], "tfidf");
+    assert_eq!(synced.details["dimensions"], "4");
+    assert_eq!(synced.details["metric"], "cosine");
+
+    let m3 = backend
+        .create_memory(test_memory_input("hnsw health 3"))
+        .unwrap();
+    backend
+        .storage()
+        .with_connection(|conn| {
+            insert_emb(conn, m3.id)?;
+            Ok(())
+        })
+        .unwrap();
+
+    let ahead = hnsw_checkpoint_health(&backend);
+    assert_eq!(ahead.status, DerivedIndexStatus::Healthy);
+    assert_eq!(ahead.source_count, 3);
+    assert_eq!(ahead.indexed_count, 2);
+    assert_eq!(ahead.pending_count, 0);
+    assert_eq!(ahead.orphaned_count, 0);
+    assert_eq!(ahead.details["checkpoint_lag_vectors"], "1");
+
+    backend
+        .storage()
+        .with_connection(|conn| {
+            conn.execute(
+                "UPDATE memories SET valid_to = datetime('now') WHERE id IN (?1, ?2)",
+                params![m1.id, m2.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let behind = hnsw_checkpoint_health(&backend);
+    assert_eq!(behind.status, DerivedIndexStatus::Healthy);
+    assert_eq!(behind.source_count, 1);
+    assert_eq!(behind.indexed_count, 2);
+    assert_eq!(behind.pending_count, 0);
+    assert_eq!(behind.orphaned_count, 0);
+    assert_eq!(behind.details["checkpoint_lag_vectors"], "-1");
+}

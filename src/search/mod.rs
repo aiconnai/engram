@@ -162,10 +162,11 @@ impl Default for SearchConfig {
 
 /// Warm up and populate an HNSW index from SQLite checkpoints and stored embedding BLOBs.
 ///
-/// If a valid HNSW checkpoint exists for the `"default"` model/dimension/metric, it is restored in
-/// $O(1)$ time, incremental updates are applied, and any live SQLite vector missing from the
-/// checkpoint (for example committed prior to in-memory observer execution) is backfilled.
-/// Otherwise, all valid embeddings matching the index dimension are replayed into the index.
+/// If a valid HNSW checkpoint exists for the `"default"` `(model, dimensions, metric)` triple,
+/// the graph is deserialized in $O(N)$ (avoiding full BLOB decoding and graph reconstruction),
+/// incremental updates are applied, and any live SQLite vector missing from the checkpoint (for
+/// example committed prior to in-memory observer execution) is backfilled. Otherwise, all valid
+/// embeddings matching the index dimension are replayed into the index.
 ///
 /// Prefer [`warmup_hnsw_for_model`] in multi-model runtimes so checkpoints and vector replay are
 /// strictly scoped to `(model, dimensions, metric)`.
@@ -243,7 +244,12 @@ fn replay_hnsw_internal(
     *hnsw = HnswIndex::new(hnsw.config().clone());
 
     // 1. Try restoring from latest checkpoint matching (checkpoint_model, dim, metric)
-    match crate::storage::queries::get_latest_hnsw_checkpoint(conn, checkpoint_model, dim) {
+    match crate::storage::queries::get_latest_hnsw_checkpoint_for_metric(
+        conn,
+        checkpoint_model,
+        dim,
+        expected_metric_str,
+    ) {
         Ok(Some(ckpt)) => {
             if ckpt.metric != expected_metric_str {
                 tracing::warn!(
@@ -514,9 +520,13 @@ pub fn checkpoint_hnsw_to_db(
         hnsw.len(),
         &blob,
     )?;
-    if let Err(e) =
-        crate::storage::queries::prune_old_hnsw_checkpoints(conn, model, hnsw.config().dim, 2)
-    {
+    if let Err(e) = crate::storage::queries::prune_old_hnsw_checkpoints_for_metric(
+        conn,
+        model,
+        hnsw.config().dim,
+        metric_str,
+        2,
+    ) {
         tracing::warn!(
             model = %model,
             error = %crate::observability::redact::redacted(&e),
@@ -567,6 +577,70 @@ mod tests {
             ..SearchConfig::default()
         };
         assert!(opted_in.hnsw_enabled, "HNSW stays available via config");
+    }
+
+    #[test]
+    fn hnsw_checkpoints_are_isolated_and_pruned_per_metric() {
+        let storage = crate::storage::Storage::open_in_memory().unwrap();
+        let model = "tfidf";
+        let dim = 3usize;
+
+        let mut cosine = HnswIndex::new(HnswConfig::new(dim, VectorMetric::Cosine));
+        cosine.insert(1, &[1.0, 0.0, 0.0]);
+        let mut euclidean = HnswIndex::new(HnswConfig::new(dim, VectorMetric::Euclidean));
+        euclidean.insert(2, &[0.0, 1.0, 0.0]);
+
+        storage
+            .with_connection(|conn| {
+                // Save 1 euclidean checkpoint and 3 cosine checkpoints; pruning cosine to 2
+                // must never delete or hide the euclidean checkpoint.
+                let euclid_id = checkpoint_hnsw_to_db(conn, &euclidean, model)?;
+                let _c1 = checkpoint_hnsw_to_db(conn, &cosine, model)?;
+                let _c2 = checkpoint_hnsw_to_db(conn, &cosine, model)?;
+                let _c3 = checkpoint_hnsw_to_db(conn, &cosine, model)?;
+
+                let latest_euclid = crate::storage::queries::get_latest_hnsw_checkpoint_for_metric(
+                    conn,
+                    model,
+                    dim,
+                    "euclidean",
+                )?
+                .expect("euclidean checkpoint must survive cosine pruning");
+                assert_eq!(latest_euclid.id, euclid_id);
+                assert_eq!(latest_euclid.metric, "euclidean");
+
+                let latest_cosine = crate::storage::queries::get_latest_hnsw_checkpoint_for_metric(
+                    conn,
+                    model,
+                    dim,
+                    "cosine",
+                )?
+                .expect("latest cosine checkpoint must remain");
+                assert_eq!(latest_cosine.metric, "cosine");
+
+                let cosine_count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM hnsw_checkpoints WHERE model = ?1 AND dimensions = ?2 AND metric = 'cosine'",
+                    rusqlite::params![model, dim as i64],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(cosine_count, 2);
+
+                // Even strict prune_old_hnsw_checkpoints_for_metric(..., "cosine", 1) keeps euclidean.
+                let deleted = crate::storage::queries::prune_old_hnsw_checkpoints_for_metric(
+                    conn, model, dim, "cosine", 1,
+                )?;
+                assert_eq!(deleted, 1);
+                let survived_euclid =
+                    crate::storage::queries::get_latest_hnsw_checkpoint_for_metric(
+                        conn,
+                        model,
+                        dim,
+                        "euclidean",
+                    )?;
+                assert!(survived_euclid.is_some());
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
