@@ -1,0 +1,308 @@
+<?xml version='1.0' encoding='utf-8'?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Defs_P20" targetNamespace="https://aiconnai.com/engram/bpmn/P20" exporter="Engram | BPMN 2.0.2">
+  <bpmn:process id="P20" name="P20 | ATUAL • Ecossistema de clientes e contratos cross-SDK" isExecutable="false">
+    <bpmn:documentation>AS-IS • A crate pura crates/engram-types define os modelos compartilhados de domínio sem I/O (Memory, MemoryType incluindo Fact e Verbatim, MemoryTier, MemoryScope, EdgeType, SearchOptions, SearchStrategy e normalize_workspace), rastreados por docs/api/types-baseline.txt. Os SDKs Python (sdks/python/engram_client/client.py, mcp_result.py, errors.py, resources/* e integrações LangChain, LlamaIndex, CrewAI, OpenAI Threads e CouncilSkill) e TypeScript (sdks/typescript/src/client.ts, index.ts, council.ts, resources/* e integrações LangChain, LlamaIndex e Vercel AI SDK) enviam JSON-RPC tools/call em snake_case para POST /v1/mcp com Bearer e X-Tenant-Slug e IDs monotônicos. No erro, ambos levantam EngramError (cliente fechado no Python, AbortController/timeout no TS, HTTP != 2xx, erro JSON-RPC e isError); no sucesso, o SDK Python decodifica o JSON interno de CallToolResult (falhando também se o objeto traz chave error), enquanto o SDK TypeScript devolve o envelope MCP bruto para decodificação pelo chamador (verificado em sdks/typescript/src/contract.test.ts). No fluxo de governança offline, scripts/generate_mcp_reference.py lê ToolDef e required_features() do catálogo Rust e falha se houver feature órfã ou docs/MCP_TOOLS.md desatualizado; scripts/check-sdk-contract-alignment.py varre dinamicamente as corrotinas do SDK Python e estaticamente os sites mcpCall do SDK TypeScript contra o baseline catraca docs/quality/sdk-contract-drift-baseline.json (atualmente com known_drift vazio); scripts/check-advertised-contracts.py confere inventário de MCP, CLI, Cargo, SDKs, runtime MCP e SHA-256 de types-baseline.txt contra docs/contracts/advertised-surfaces.toml; e scripts/check-public-claims.py bloqueia contagens obsoletas, frases proibidas e divergências de tier nas páginas públicas. Evidência por elemento em ../rastreabilidade.md.</bpmn:documentation>
+    <bpmn:startEvent id="P20_start" name="Chamada de cliente SDK (Python ou TypeScript)">
+      <bpmn:outgoing>P20_f0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P20_serialize" name="Serializar tipos (engram-types) e opções em snake_case para tools/call">
+      <bpmn:incoming>P20_f0</bpmn:incoming>
+      <bpmn:outgoing>P20_f1</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P20_open" name="Cliente ativo e transporte HTTP 2xx?" gatewayDirection="Diverging" default="P20_f2">
+      <bpmn:incoming>P20_f1</bpmn:incoming>
+      <bpmn:outgoing>P20_f2</bpmn:outgoing>
+      <bpmn:outgoing>P20_f3</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="P20_open_stop" name="EngramError • cliente fechado, timeout ou HTTP != 2xx">
+      <bpmn:incoming>P20_f2</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P20_decode" name="Decodificar CallToolResult (Py) ou validar erro e devolver envelope (TS)">
+      <bpmn:incoming>P20_f3</bpmn:incoming>
+      <bpmn:outgoing>P20_f5</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P20_decode_err" attachedToRef="P20_decode" cancelActivity="true">
+      <bpmn:outgoing>P20_f4</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P20_decode_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P20_decode_stop" name="EngramError com mensagem da ferramenta">
+      <bpmn:incoming>P20_f4</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P20_sdk_end" name="Payload JSON decodificado (Python) ou envelope MCP bruto (TS)">
+      <bpmn:incoming>P20_f5</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P20_gates_start" name="Verificação offline de referência e contratos">
+      <bpmn:outgoing>P20_f6</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P20_reference" name="Extrair catálogo Rust e gerar ou checar docs/MCP_TOOLS.md">
+      <bpmn:incoming>P20_f6</bpmn:incoming>
+      <bpmn:outgoing>P20_f8</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P20_reference_err" attachedToRef="P20_reference" cancelActivity="true">
+      <bpmn:outgoing>P20_f7</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P20_reference_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P20_reference_stop" name="Falha na referência MCP">
+      <bpmn:incoming>P20_f7</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P20_sweep" name="Varrer métodos Python (execução) e sites TypeScript (estático)">
+      <bpmn:incoming>P20_f8</bpmn:incoming>
+      <bpmn:outgoing>P20_f9</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P20_align" name="Drift dos SDKs igual ao baseline catraca?" gatewayDirection="Diverging" default="P20_f10">
+      <bpmn:incoming>P20_f9</bpmn:incoming>
+      <bpmn:outgoing>P20_f10</bpmn:outgoing>
+      <bpmn:outgoing>P20_f12</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P20_align_act" name="Reprovar drift novo ou entrada obsoleta na catraca">
+      <bpmn:incoming>P20_f10</bpmn:incoming>
+      <bpmn:outgoing>P20_f11</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P20_align_stop" name="Falha de alinhamento cross-SDK">
+      <bpmn:incoming>P20_f11</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:exclusiveGateway id="P20_advertised" name="Inventário anunciado e types-baseline conferem?" gatewayDirection="Diverging" default="P20_f13">
+      <bpmn:incoming>P20_f12</bpmn:incoming>
+      <bpmn:outgoing>P20_f13</bpmn:outgoing>
+      <bpmn:outgoing>P20_f14</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="P20_advertised_stop" name="Falha no inventário anunciado ou types-baseline">
+      <bpmn:incoming>P20_f13</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:exclusiveGateway id="P20_claims" name="Contagens e alegações públicas conferem?" gatewayDirection="Diverging" default="P20_f15">
+      <bpmn:incoming>P20_f14</bpmn:incoming>
+      <bpmn:outgoing>P20_f15</bpmn:outgoing>
+      <bpmn:outgoing>P20_f16</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="P20_claims_stop" name="Falha em contagem pública, frase proibida ou tier">
+      <bpmn:incoming>P20_f15</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P20_end" name="SDKs, referência MCP, inventário e docs alinhados">
+      <bpmn:incoming>P20_f16</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="P20_f0" sourceRef="P20_start" targetRef="P20_serialize" />
+    <bpmn:sequenceFlow id="P20_f1" sourceRef="P20_serialize" targetRef="P20_open" />
+    <bpmn:sequenceFlow id="P20_f2" sourceRef="P20_open" targetRef="P20_open_stop" name="Não" />
+    <bpmn:sequenceFlow id="P20_f3" sourceRef="P20_open" targetRef="P20_decode" name="Sim" />
+    <bpmn:sequenceFlow id="P20_f4" sourceRef="P20_decode_err" targetRef="P20_decode_stop" name="JSON inválido, erro JSON-RPC ou isError" />
+    <bpmn:sequenceFlow id="P20_f5" sourceRef="P20_decode" targetRef="P20_sdk_end" />
+    <bpmn:sequenceFlow id="P20_f6" sourceRef="P20_gates_start" targetRef="P20_reference" />
+    <bpmn:sequenceFlow id="P20_f7" sourceRef="P20_reference_err" targetRef="P20_reference_stop" name="ToolDef inválido, feature órfã ou doc obsoleto" />
+    <bpmn:sequenceFlow id="P20_f8" sourceRef="P20_reference" targetRef="P20_sweep" />
+    <bpmn:sequenceFlow id="P20_f9" sourceRef="P20_sweep" targetRef="P20_align" />
+    <bpmn:sequenceFlow id="P20_f10" sourceRef="P20_align" targetRef="P20_align_act" name="Não" />
+    <bpmn:sequenceFlow id="P20_f11" sourceRef="P20_align_act" targetRef="P20_align_stop" />
+    <bpmn:sequenceFlow id="P20_f12" sourceRef="P20_align" targetRef="P20_advertised" name="Sim" />
+    <bpmn:sequenceFlow id="P20_f13" sourceRef="P20_advertised" targetRef="P20_advertised_stop" name="Não" />
+    <bpmn:sequenceFlow id="P20_f14" sourceRef="P20_advertised" targetRef="P20_claims" name="Sim" />
+    <bpmn:sequenceFlow id="P20_f15" sourceRef="P20_claims" targetRef="P20_claims_stop" name="Não" />
+    <bpmn:sequenceFlow id="P20_f16" sourceRef="P20_claims" targetRef="P20_end" name="Sim" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_P20" name="P20 | ATUAL • Ecossistema de clientes e contratos cross-SDK">
+    <bpmndi:BPMNPlane id="Plane_P20" bpmnElement="P20">
+      <bpmndi:BPMNShape id="DI_P20_start" bpmnElement="P20_start">
+        <dc:Bounds x="238" y="29" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="23" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P20_serialize" bpmnElement="P20_serialize">
+        <dc:Bounds x="122" y="130" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P20_open" bpmnElement="P20_open" isMarkerVisible="true">
+        <dc:Bounds x="231" y="258" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="259" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P20_open_stop" bpmnElement="P20_open_stop">
+        <dc:Bounds x="768" y="265" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="259" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P20_decode" bpmnElement="P20_decode">
+        <dc:Bounds x="122" y="366" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P20_decode_err" bpmnElement="P20_decode_err">
+        <dc:Bounds x="371" y="384" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P20_decode_stop" bpmnElement="P20_decode_stop">
+        <dc:Bounds x="768" y="383" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="377" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P20_sdk_end" bpmnElement="P20_sdk_end">
+        <dc:Bounds x="238" y="501" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="495" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P20_gates_start" bpmnElement="P20_gates_start">
+        <dc:Bounds x="238" y="615" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="609" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P20_reference" bpmnElement="P20_reference">
+        <dc:Bounds x="122" y="716" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P20_reference_err" bpmnElement="P20_reference_err">
+        <dc:Bounds x="371" y="734" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P20_reference_stop" bpmnElement="P20_reference_stop">
+        <dc:Bounds x="768" y="733" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="727" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P20_sweep" bpmnElement="P20_sweep">
+        <dc:Bounds x="122" y="834" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P20_align" bpmnElement="P20_align" isMarkerVisible="true">
+        <dc:Bounds x="231" y="962" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="963" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P20_align_act" bpmnElement="P20_align_act">
+        <dc:Bounds x="450" y="952" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P20_align_stop" bpmnElement="P20_align_stop">
+        <dc:Bounds x="768" y="969" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="963" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P20_advertised" bpmnElement="P20_advertised" isMarkerVisible="true">
+        <dc:Bounds x="231" y="1080" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="1081" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P20_advertised_stop" bpmnElement="P20_advertised_stop">
+        <dc:Bounds x="768" y="1087" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1081" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P20_claims" bpmnElement="P20_claims" isMarkerVisible="true">
+        <dc:Bounds x="231" y="1198" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="1199" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P20_claims_stop" bpmnElement="P20_claims_stop">
+        <dc:Bounds x="768" y="1205" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1199" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P20_end" bpmnElement="P20_end">
+        <dc:Bounds x="238" y="1323" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1317" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_P20_f0" bpmnElement="P20_f0">
+        <di:waypoint x="254" y="61" />
+        <di:waypoint x="254" y="130" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P20_f1" bpmnElement="P20_f1">
+        <di:waypoint x="254" y="196" />
+        <di:waypoint x="254" y="258" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P20_f2" bpmnElement="P20_f2">
+        <di:waypoint x="277" y="281" />
+        <di:waypoint x="768" y="281" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="450" y="251" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P20_f3" bpmnElement="P20_f3">
+        <di:waypoint x="254" y="304" />
+        <di:waypoint x="254" y="366" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="323" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P20_f4" bpmnElement="P20_f4">
+        <di:waypoint x="401" y="399" />
+        <di:waypoint x="768" y="399" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="369" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P20_f5" bpmnElement="P20_f5">
+        <di:waypoint x="254" y="432" />
+        <di:waypoint x="254" y="501" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P20_f6" bpmnElement="P20_f6">
+        <di:waypoint x="254" y="647" />
+        <di:waypoint x="254" y="716" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P20_f7" bpmnElement="P20_f7">
+        <di:waypoint x="401" y="749" />
+        <di:waypoint x="768" y="749" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="719" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P20_f8" bpmnElement="P20_f8">
+        <di:waypoint x="254" y="782" />
+        <di:waypoint x="254" y="834" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P20_f9" bpmnElement="P20_f9">
+        <di:waypoint x="254" y="900" />
+        <di:waypoint x="254" y="962" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P20_f10" bpmnElement="P20_f10">
+        <di:waypoint x="277" y="985" />
+        <di:waypoint x="450" y="985" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="955" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P20_f11" bpmnElement="P20_f11">
+        <di:waypoint x="714" y="985" />
+        <di:waypoint x="768" y="985" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P20_f12" bpmnElement="P20_f12">
+        <di:waypoint x="254" y="1008" />
+        <di:waypoint x="254" y="1080" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="1032" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P20_f13" bpmnElement="P20_f13">
+        <di:waypoint x="277" y="1103" />
+        <di:waypoint x="768" y="1103" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="450" y="1073" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P20_f14" bpmnElement="P20_f14">
+        <di:waypoint x="254" y="1126" />
+        <di:waypoint x="254" y="1198" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="1150" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P20_f15" bpmnElement="P20_f15">
+        <di:waypoint x="277" y="1221" />
+        <di:waypoint x="768" y="1221" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="450" y="1191" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P20_f16" bpmnElement="P20_f16">
+        <di:waypoint x="254" y="1244" />
+        <di:waypoint x="254" y="1323" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="1271" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

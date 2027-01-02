@@ -1,0 +1,544 @@
+<?xml version='1.0' encoding='utf-8'?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Defs_P19" targetNamespace="https://aiconnai.com/engram/bpmn/P19" exporter="Engram | BPMN 2.0.2">
+  <bpmn:process id="P19" name="P19 | ATUAL • Daemon watcher, streaming em tempo real e Langfuse" isExecutable="false">
+    <bpmn:documentation>AS-IS • Seis fluxos independentes distinguem os contratos reais de transporte, status local e Langfuse: (1) daemon engram-watcher coleta fs_watcher, browser (cópia temporária) e app_focus em fila limitada a 1.024 itens / 16 MiB UTF-8 com Drop, envia tools/call memory_create a POST /v1/mcp (limite 1 MiB, confirmação id &gt; 0) e drena 500 ms no Ctrl-C; (2) SSE GET /v1/events (Host/Origin/CORS loopback keyless ou Bearer, replay do ring buffer de 500 eventos via Last-Event-Id + live) e WebSocket /ws (Bearer quando configurado ou anonymous_loopback() em loopback keyless em realtime/auth.rs:15-27; allowlist exata ENGRAM_WS_ALLOWED_ORIGINS aplicada quando header Origin está presente, ausente aceito em realtime/origin.rs:9-20; semáforo 503, somente live com fechamento 1009/1008 e limpeza RAII); (3) gRPC McpService::Subscribe autentica Bearer ou AnonymousLoopback e valida authorize_subscription (sem Host/Origin/CORS e sem replay Last-Event-Id); (4) Langfuse via LangfuseConfig::try_from_env (langfuse_sync/extract_patterns/memory_from_trace) valida base_url (validate_outbound_url PublicOnly) e constrói LangfuseClient::try_new falível via try_validated_client com saída direta (.no_proxy(), sem desvio por HTTP_PROXY/HTTPS_PROXY/ALL_PROXY), ValidatedDnsResolver em tempo de conexão, Policy::none(), timeouts limitados, limite de corpo de 16 MiB e validate_trace_id, gravando traces em memories (with_transaction) e sync_tasks; (5) langfuse_sync_status consulta apenas tarefas locais langfuse_sync em sync_tasks ocultando tarefas cloud, sem chamada remota nem validate_base_url; (6) langfuse_connect valida base_url e usa LangfuseClient::try_new (saída direta .no_proxy() + SSRF/DNS), truncando prefixo UTF-8 char-safe ao testar /api/public/health. Evidência por elemento em ../rastreabilidade.md.</bpmn:documentation>
+    <bpmn:startEvent id="P19_start" name="Evento local do watcher">
+      <bpmn:outgoing>P19_f0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P19_observe" name="Coletar fs_watcher, browser (cópia temporária) e app_focus">
+      <bpmn:incoming>P19_f0</bpmn:incoming>
+      <bpmn:outgoing>P19_f1</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P19_queue" name="Cabe na fila (1.024 itens / 16 MiB)?" gatewayDirection="Diverging" default="P19_f2">
+      <bpmn:incoming>P19_f1</bpmn:incoming>
+      <bpmn:outgoing>P19_f2</bpmn:outgoing>
+      <bpmn:outgoing>P19_f4</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P19_queue_act" name="Descartar sem bloquear e liberar bytes via Drop">
+      <bpmn:incoming>P19_f2</bpmn:incoming>
+      <bpmn:outgoing>P19_f3</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P19_queue_stop" name="Descartado por backpressure">
+      <bpmn:incoming>P19_f3</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P19_dispatch" name="Enviar tools/call memory_create a /v1/mcp e validar resposta">
+      <bpmn:incoming>P19_f4</bpmn:incoming>
+      <bpmn:outgoing>P19_f6</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P19_dispatch_err" attachedToRef="P19_dispatch" cancelActivity="true">
+      <bpmn:outgoing>P19_f5</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P19_dispatch_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P19_dispatch_stop" name="Falha contabilizada sem confirmação">
+      <bpmn:incoming>P19_f5</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P19_drain" name="Ao encerrar, drenar fila (500 ms) ou abortar sem vazar bytes">
+      <bpmn:incoming>P19_f6</bpmn:incoming>
+      <bpmn:outgoing>P19_f7</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P19_watcher_end" name="Memória confirmada (id &gt; 0) ou daemon encerrado">
+      <bpmn:incoming>P19_f7</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P19_stream_start" name="Conexão SSE /v1/events ou WebSocket /ws">
+      <bpmn:outgoing>P19_f8</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:exclusiveGateway id="P19_origin" name="Host/Origin/CORS (SSE) ou Bearer/loopback + Origin se presente (WS) OK?" gatewayDirection="Diverging" default="P19_f9">
+      <bpmn:incoming>P19_f8</bpmn:incoming>
+      <bpmn:outgoing>P19_f9</bpmn:outgoing>
+      <bpmn:outgoing>P19_f10</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="P19_origin_stop" name="401/403 • Host, Origin ou auth recusado">
+      <bpmn:incoming>P19_f9</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:exclusiveGateway id="P19_ws_scope" name="Workspace autorizado e há slot (WS)?" gatewayDirection="Diverging" default="P19_f11">
+      <bpmn:incoming>P19_f10</bpmn:incoming>
+      <bpmn:outgoing>P19_f11</bpmn:outgoing>
+      <bpmn:outgoing>P19_f12</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="P19_ws_scope_stop" name="400/403/503 • workspace negado ou cap">
+      <bpmn:incoming>P19_f11</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P19_stream" name="SSE: replay Last-Event-Id (500) + live; WS: live (1008/1009 RAII)">
+      <bpmn:incoming>P19_f12</bpmn:incoming>
+      <bpmn:outgoing>P19_f14</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P19_stream_err" attachedToRef="P19_stream" cancelActivity="true">
+      <bpmn:outgoing>P19_f13</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P19_stream_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P19_stream_stop" name="Conexão fechada com limpeza RAII">
+      <bpmn:incoming>P19_f13</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P19_stream_end" name="Eventos SSE/WS filtrados por workspace entregues">
+      <bpmn:incoming>P19_f14</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P19_grpc_start" name="Assinatura gRPC McpService::Subscribe">
+      <bpmn:outgoing>P19_f15</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:exclusiveGateway id="P19_grpc_auth" name="Bearer/anônimo e authorize_subscription OK?" gatewayDirection="Diverging" default="P19_f16">
+      <bpmn:incoming>P19_f15</bpmn:incoming>
+      <bpmn:outgoing>P19_f16</bpmn:outgoing>
+      <bpmn:outgoing>P19_f17</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="P19_grpc_auth_stop" name="UNAUTHENTICATED ou PERMISSION_DENIED">
+      <bpmn:incoming>P19_f16</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P19_grpc_stream" name="Entregar broadcast live filtrado por workspace (sem Origin/replay)">
+      <bpmn:incoming>P19_f17</bpmn:incoming>
+      <bpmn:outgoing>P19_f18</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P19_grpc_end" name="Stream gRPC Subscribe entregue">
+      <bpmn:incoming>P19_f18</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P19_langfuse_start" name="langfuse_sync via LangfuseConfig::try_from_env">
+      <bpmn:outgoing>P19_f19</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:exclusiveGateway id="P19_ssrf" name="URL e DNS de try_from_env passam validate_base_url/DNS?" gatewayDirection="Diverging" default="P19_f20">
+      <bpmn:incoming>P19_f19</bpmn:incoming>
+      <bpmn:outgoing>P19_f20</bpmn:outgoing>
+      <bpmn:outgoing>P19_f22</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P19_ssrf_act" name="validate_base_url/DNS recusa e retorna erro estruturado (sem pânico)">
+      <bpmn:incoming>P19_f20</bpmn:incoming>
+      <bpmn:outgoing>P19_f21</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P19_ssrf_stop" name="URL ou IP bloqueado com erro estruturado (sem pânico)">
+      <bpmn:incoming>P19_f21</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P19_langfuse" name="Buscar traces, gravar memórias e registrar tarefa langfuse_sync">
+      <bpmn:incoming>P19_f22</bpmn:incoming>
+      <bpmn:outgoing>P19_f24</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P19_langfuse_err" attachedToRef="P19_langfuse" cancelActivity="true">
+      <bpmn:outgoing>P19_f23</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P19_langfuse_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P19_langfuse_stop" name="Tarefa langfuse_sync marcada como failed">
+      <bpmn:incoming>P19_f23</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P19_end" name="Traces gravados e tarefa langfuse_sync registrada">
+      <bpmn:incoming>P19_f24</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P19_lf_stat_start" name="langfuse_sync_status (consulta local em sync_tasks)">
+      <bpmn:outgoing>P19_f25</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P19_lf_status" name="Consultar apenas tarefas langfuse_sync locais (oculta cloud)">
+      <bpmn:incoming>P19_f25</bpmn:incoming>
+      <bpmn:outgoing>P19_f26</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P19_lf_stat_end" name="Status local devolvido (sem chamada remota)">
+      <bpmn:incoming>P19_f26</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P19_lf_conn_start" name="langfuse_connect (parâmetros manuais)">
+      <bpmn:outgoing>P19_f27</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P19_lf_connect" name="Validar base_url (SSRF), testar /api/public/health e truncar prefixo UTF-8">
+      <bpmn:incoming>P19_f27</bpmn:incoming>
+      <bpmn:outgoing>P19_f29</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P19_lf_connect_err" attachedToRef="P19_lf_connect" cancelActivity="true">
+      <bpmn:outgoing>P19_f28</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P19_lf_connect_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P19_lf_connect_stop" name="Conexão Langfuse falhou">
+      <bpmn:incoming>P19_f28</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P19_lf_conn_end" name="Status de conexão Langfuse devolvido">
+      <bpmn:incoming>P19_f29</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="P19_f0" sourceRef="P19_start" targetRef="P19_observe" />
+    <bpmn:sequenceFlow id="P19_f1" sourceRef="P19_observe" targetRef="P19_queue" />
+    <bpmn:sequenceFlow id="P19_f2" sourceRef="P19_queue" targetRef="P19_queue_act" name="Não" />
+    <bpmn:sequenceFlow id="P19_f3" sourceRef="P19_queue_act" targetRef="P19_queue_stop" />
+    <bpmn:sequenceFlow id="P19_f4" sourceRef="P19_queue" targetRef="P19_dispatch" name="Sim" />
+    <bpmn:sequenceFlow id="P19_f5" sourceRef="P19_dispatch_err" targetRef="P19_dispatch_stop" name="Erro HTTP, &gt; 1 MiB ou id/isError" />
+    <bpmn:sequenceFlow id="P19_f6" sourceRef="P19_dispatch" targetRef="P19_drain" />
+    <bpmn:sequenceFlow id="P19_f7" sourceRef="P19_drain" targetRef="P19_watcher_end" />
+    <bpmn:sequenceFlow id="P19_f8" sourceRef="P19_stream_start" targetRef="P19_origin" />
+    <bpmn:sequenceFlow id="P19_f9" sourceRef="P19_origin" targetRef="P19_origin_stop" name="Não" />
+    <bpmn:sequenceFlow id="P19_f10" sourceRef="P19_origin" targetRef="P19_ws_scope" name="Sim" />
+    <bpmn:sequenceFlow id="P19_f11" sourceRef="P19_ws_scope" targetRef="P19_ws_scope_stop" name="Não" />
+    <bpmn:sequenceFlow id="P19_f12" sourceRef="P19_ws_scope" targetRef="P19_stream" name="Sim" />
+    <bpmn:sequenceFlow id="P19_f13" sourceRef="P19_stream_err" targetRef="P19_stream_stop" name="Frame &gt; limite (1009) ou idle (1008)" />
+    <bpmn:sequenceFlow id="P19_f14" sourceRef="P19_stream" targetRef="P19_stream_end" />
+    <bpmn:sequenceFlow id="P19_f15" sourceRef="P19_grpc_start" targetRef="P19_grpc_auth" />
+    <bpmn:sequenceFlow id="P19_f16" sourceRef="P19_grpc_auth" targetRef="P19_grpc_auth_stop" name="Não" />
+    <bpmn:sequenceFlow id="P19_f17" sourceRef="P19_grpc_auth" targetRef="P19_grpc_stream" name="Sim" />
+    <bpmn:sequenceFlow id="P19_f18" sourceRef="P19_grpc_stream" targetRef="P19_grpc_end" />
+    <bpmn:sequenceFlow id="P19_f19" sourceRef="P19_langfuse_start" targetRef="P19_ssrf" />
+    <bpmn:sequenceFlow id="P19_f20" sourceRef="P19_ssrf" targetRef="P19_ssrf_act" name="Não" />
+    <bpmn:sequenceFlow id="P19_f21" sourceRef="P19_ssrf_act" targetRef="P19_ssrf_stop" />
+    <bpmn:sequenceFlow id="P19_f22" sourceRef="P19_ssrf" targetRef="P19_langfuse" name="Sim" />
+    <bpmn:sequenceFlow id="P19_f23" sourceRef="P19_langfuse_err" targetRef="P19_langfuse_stop" name="Falha de API, auth ou limite" />
+    <bpmn:sequenceFlow id="P19_f24" sourceRef="P19_langfuse" targetRef="P19_end" />
+    <bpmn:sequenceFlow id="P19_f25" sourceRef="P19_lf_stat_start" targetRef="P19_lf_status" />
+    <bpmn:sequenceFlow id="P19_f26" sourceRef="P19_lf_status" targetRef="P19_lf_stat_end" />
+    <bpmn:sequenceFlow id="P19_f27" sourceRef="P19_lf_conn_start" targetRef="P19_lf_connect" />
+    <bpmn:sequenceFlow id="P19_f28" sourceRef="P19_lf_connect_err" targetRef="P19_lf_connect_stop" name="Credenciais ausentes ou erro HTTP" />
+    <bpmn:sequenceFlow id="P19_f29" sourceRef="P19_lf_connect" targetRef="P19_lf_conn_end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_P19" name="P19 | ATUAL • Daemon watcher, streaming em tempo real e Langfuse">
+    <bpmndi:BPMNPlane id="Plane_P19" bpmnElement="P19">
+      <bpmndi:BPMNShape id="DI_P19_start" bpmnElement="P19_start">
+        <dc:Bounds x="238" y="29" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="23" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_observe" bpmnElement="P19_observe">
+        <dc:Bounds x="122" y="130" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_queue" bpmnElement="P19_queue" isMarkerVisible="true">
+        <dc:Bounds x="231" y="258" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="259" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_queue_act" bpmnElement="P19_queue_act">
+        <dc:Bounds x="450" y="248" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_queue_stop" bpmnElement="P19_queue_stop">
+        <dc:Bounds x="768" y="265" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="259" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_dispatch" bpmnElement="P19_dispatch">
+        <dc:Bounds x="122" y="366" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_dispatch_err" bpmnElement="P19_dispatch_err">
+        <dc:Bounds x="371" y="384" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_dispatch_stop" bpmnElement="P19_dispatch_stop">
+        <dc:Bounds x="768" y="383" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="377" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_drain" bpmnElement="P19_drain">
+        <dc:Bounds x="122" y="484" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_watcher_end" bpmnElement="P19_watcher_end">
+        <dc:Bounds x="238" y="619" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="613" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_stream_start" bpmnElement="P19_stream_start">
+        <dc:Bounds x="238" y="733" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="727" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_origin" bpmnElement="P19_origin" isMarkerVisible="true">
+        <dc:Bounds x="231" y="844" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="845" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_origin_stop" bpmnElement="P19_origin_stop">
+        <dc:Bounds x="768" y="851" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="845" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_ws_scope" bpmnElement="P19_ws_scope" isMarkerVisible="true">
+        <dc:Bounds x="231" y="962" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="963" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_ws_scope_stop" bpmnElement="P19_ws_scope_stop">
+        <dc:Bounds x="768" y="969" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="963" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_stream" bpmnElement="P19_stream">
+        <dc:Bounds x="122" y="1070" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_stream_err" bpmnElement="P19_stream_err">
+        <dc:Bounds x="371" y="1088" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_stream_stop" bpmnElement="P19_stream_stop">
+        <dc:Bounds x="768" y="1087" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1081" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_stream_end" bpmnElement="P19_stream_end">
+        <dc:Bounds x="238" y="1205" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1199" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_grpc_start" bpmnElement="P19_grpc_start">
+        <dc:Bounds x="238" y="1319" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1313" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_grpc_auth" bpmnElement="P19_grpc_auth" isMarkerVisible="true">
+        <dc:Bounds x="231" y="1430" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="1431" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_grpc_auth_stop" bpmnElement="P19_grpc_auth_stop">
+        <dc:Bounds x="768" y="1437" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1431" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_grpc_stream" bpmnElement="P19_grpc_stream">
+        <dc:Bounds x="122" y="1538" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_grpc_end" bpmnElement="P19_grpc_end">
+        <dc:Bounds x="238" y="1673" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1667" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_langfuse_start" bpmnElement="P19_langfuse_start">
+        <dc:Bounds x="238" y="1787" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1781" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_ssrf" bpmnElement="P19_ssrf" isMarkerVisible="true">
+        <dc:Bounds x="231" y="1898" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="1899" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_ssrf_act" bpmnElement="P19_ssrf_act">
+        <dc:Bounds x="450" y="1888" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_ssrf_stop" bpmnElement="P19_ssrf_stop">
+        <dc:Bounds x="768" y="1905" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1899" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_langfuse" bpmnElement="P19_langfuse">
+        <dc:Bounds x="122" y="2006" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_langfuse_err" bpmnElement="P19_langfuse_err">
+        <dc:Bounds x="371" y="2024" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_langfuse_stop" bpmnElement="P19_langfuse_stop">
+        <dc:Bounds x="768" y="2023" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="2017" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_end" bpmnElement="P19_end">
+        <dc:Bounds x="238" y="2141" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2135" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_lf_stat_start" bpmnElement="P19_lf_stat_start">
+        <dc:Bounds x="238" y="2255" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2249" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_lf_status" bpmnElement="P19_lf_status">
+        <dc:Bounds x="122" y="2356" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_lf_stat_end" bpmnElement="P19_lf_stat_end">
+        <dc:Bounds x="238" y="2491" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2485" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_lf_conn_start" bpmnElement="P19_lf_conn_start">
+        <dc:Bounds x="238" y="2605" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2599" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_lf_connect" bpmnElement="P19_lf_connect">
+        <dc:Bounds x="122" y="2706" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_lf_connect_err" bpmnElement="P19_lf_connect_err">
+        <dc:Bounds x="371" y="2724" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_lf_connect_stop" bpmnElement="P19_lf_connect_stop">
+        <dc:Bounds x="768" y="2723" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="2717" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P19_lf_conn_end" bpmnElement="P19_lf_conn_end">
+        <dc:Bounds x="238" y="2841" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2835" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_P19_f0" bpmnElement="P19_f0">
+        <di:waypoint x="254" y="61" />
+        <di:waypoint x="254" y="130" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f1" bpmnElement="P19_f1">
+        <di:waypoint x="254" y="196" />
+        <di:waypoint x="254" y="258" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f2" bpmnElement="P19_f2">
+        <di:waypoint x="277" y="281" />
+        <di:waypoint x="450" y="281" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="251" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f3" bpmnElement="P19_f3">
+        <di:waypoint x="714" y="281" />
+        <di:waypoint x="768" y="281" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f4" bpmnElement="P19_f4">
+        <di:waypoint x="254" y="304" />
+        <di:waypoint x="254" y="366" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="323" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f5" bpmnElement="P19_f5">
+        <di:waypoint x="401" y="399" />
+        <di:waypoint x="768" y="399" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="369" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f6" bpmnElement="P19_f6">
+        <di:waypoint x="254" y="432" />
+        <di:waypoint x="254" y="484" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f7" bpmnElement="P19_f7">
+        <di:waypoint x="254" y="550" />
+        <di:waypoint x="254" y="619" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f8" bpmnElement="P19_f8">
+        <di:waypoint x="254" y="765" />
+        <di:waypoint x="254" y="844" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f9" bpmnElement="P19_f9">
+        <di:waypoint x="277" y="867" />
+        <di:waypoint x="768" y="867" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="450" y="837" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f10" bpmnElement="P19_f10">
+        <di:waypoint x="254" y="890" />
+        <di:waypoint x="254" y="962" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="914" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f11" bpmnElement="P19_f11">
+        <di:waypoint x="277" y="985" />
+        <di:waypoint x="768" y="985" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="450" y="955" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f12" bpmnElement="P19_f12">
+        <di:waypoint x="254" y="1008" />
+        <di:waypoint x="254" y="1070" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="1027" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f13" bpmnElement="P19_f13">
+        <di:waypoint x="401" y="1103" />
+        <di:waypoint x="768" y="1103" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="1073" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f14" bpmnElement="P19_f14">
+        <di:waypoint x="254" y="1136" />
+        <di:waypoint x="254" y="1205" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f15" bpmnElement="P19_f15">
+        <di:waypoint x="254" y="1351" />
+        <di:waypoint x="254" y="1430" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f16" bpmnElement="P19_f16">
+        <di:waypoint x="277" y="1453" />
+        <di:waypoint x="768" y="1453" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="450" y="1423" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f17" bpmnElement="P19_f17">
+        <di:waypoint x="254" y="1476" />
+        <di:waypoint x="254" y="1538" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="1495" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f18" bpmnElement="P19_f18">
+        <di:waypoint x="254" y="1604" />
+        <di:waypoint x="254" y="1673" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f19" bpmnElement="P19_f19">
+        <di:waypoint x="254" y="1819" />
+        <di:waypoint x="254" y="1898" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f20" bpmnElement="P19_f20">
+        <di:waypoint x="277" y="1921" />
+        <di:waypoint x="450" y="1921" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="1891" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f21" bpmnElement="P19_f21">
+        <di:waypoint x="714" y="1921" />
+        <di:waypoint x="768" y="1921" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f22" bpmnElement="P19_f22">
+        <di:waypoint x="254" y="1944" />
+        <di:waypoint x="254" y="2006" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="1963" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f23" bpmnElement="P19_f23">
+        <di:waypoint x="401" y="2039" />
+        <di:waypoint x="768" y="2039" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="2009" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f24" bpmnElement="P19_f24">
+        <di:waypoint x="254" y="2072" />
+        <di:waypoint x="254" y="2141" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f25" bpmnElement="P19_f25">
+        <di:waypoint x="254" y="2287" />
+        <di:waypoint x="254" y="2356" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f26" bpmnElement="P19_f26">
+        <di:waypoint x="254" y="2422" />
+        <di:waypoint x="254" y="2491" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f27" bpmnElement="P19_f27">
+        <di:waypoint x="254" y="2637" />
+        <di:waypoint x="254" y="2706" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f28" bpmnElement="P19_f28">
+        <di:waypoint x="401" y="2739" />
+        <di:waypoint x="768" y="2739" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="2709" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P19_f29" bpmnElement="P19_f29">
+        <di:waypoint x="254" y="2772" />
+        <di:waypoint x="254" y="2841" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

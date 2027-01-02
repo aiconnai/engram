@@ -1,0 +1,663 @@
+<?xml version='1.0' encoding='utf-8'?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Defs_P18" targetNamespace="https://aiconnai.com/engram/bpmn/P18" exporter="Engram | BPMN 2.0.2">
+  <bpmn:process id="P18" name="P18 | ATUAL • Replicação WAL, portabilidade, snapshots e atestação" isExecutable="false">
+    <bpmn:documentation>AS-IS • Sete fluxos independentes separam replicação WAL, recuperação ativa via VACUUM INTO, Markdown, criação, inspeção, carga de snapshots .egm e atestação Merkle: (1) extração WAL e PITR sobre cópia fechada validam cabeçalho/cadeia de checksums, recusam artefatos SQLite ativos (Invariante #27), impõem preflight_replay até 64 GiB (Invariante #25), aplicam replay em staging 0600 com fsync e PRAGMA integrity_check configurável (verify_integrity=true padrão em sync.rs:377-386) e substituem o destino por rename atômico; (2) quando replication_recover recebe origem ativa sem target_frame/target_time/source_wal_path (sync.rs:394-409), salta o replay WAL e copia o estado committed via WalRecoveryEngine::recover_active_database (VACUUM INTO) para alvo não-ativo; (3) portabilidade Markdown valida ENGRAM_EXPORT_BASE_DIR, navega por descritores O_DIRECTORY|O_NOFOLLOW recusando symlinks/hardlinks/ACLs/SQLite ativo e bloqueia sobrescrita cross-workspace (GHSA-6q7w-w273-gq6p); (4) na criação de snapshots, tanto snapshot_create (MCP) quanto engram-cli snapshot create recusam artefatos SQLite ativos (Invariante #27), usam publicação atômica relativa a descritor de diretório (fs_safe.rs: openat/O_NOFOLLOW, temporário exclusivo 0600 em staging privado 0700 com RAII StagingCleanupGuard, fsync e renameat) e exportam arestas de crossrefs em lotes de 500 IDs; o handler MCP snapshot_create adicionalmente autoriza o workspace efetivo, rejeita qualquer chave opcional não-string (incluindo JSON null) e suporta Encrypt-then-Sign v1.1 (manifest.sig + payload.sig cobrindo payload.enc ou entradas JSON), enquanto engram-cli snapshot create aceita apenas output/workspace/description e gera arquivos v1.0 sem criptografia nem assinatura; (5) SnapshotLoader::inspect (e CLI inspect com refuse_active_sqlite_artifact) abre arquivo regular relativo a descritor (O_NOFOLLOW|O_NONBLOCK + fstat), aplica teto externo de 512 MiB, contagem &lt;= 32 entradas, validate_header_consistency(), rejeição de duplicatas/colisão de caixa/symlinks e lê manifest.json (&lt;= 256 MiB/entrada, sem verificar assinatura ou content_hash); (6) SnapshotLoader::load abre via descritor seguro recusando SQLite ativo, aplica orçamentos de arquivo/contagem (512 MiB agregado, 32 externas / 16 internas, prazo de 60 s), validate_header_consistency() e sanitização externa/interna (&lt;= 256 MiB por entrada, Invariante #26), falha fechado se manifest.signed=true sem verify_key (CLI usa --decrypt-key-stdin com Zeroizing per R-5.1.1 e --verify-key público; MCP rejeita JSON null/não-string) ou sem payload.sig válido na v1.1+ (exceção documentada v1.0 com garantia mais fraca), valida contagens, conteúdo não-vazio (inclusive no DryRun), unicidade de IDs e integridade referencial de graph_edges.json antes de abrir transação, executa alocação atômica de Isolate (&lt;= 64 chars), Replace (via delete_memory) e Merge (recalculando compute_content_hash canônico e reativando arestas soft-deleted ou preservando ativas) em transação SQLite única, e no MCP com feature attestation grava attestation_log apenas fora de DryRun atestando diretamente os bytes consumidos na carga única (&lt;= 100 MiB; arquivos acima desse teto registram aviso e pulam atestação sem reabrir o caminho); (7) AttestationChain encadeia registros v2 e provas Merkle v2. Evidência por elemento em ../rastreabilidade.md.</bpmn:documentation>
+    <bpmn:startEvent id="P18_start" name="Extração WAL ou PITR sobre cópia fechada">
+      <bpmn:outgoing>P18_f0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P18_wal_extract" name="Validar cabeçalho WAL, cadeia e empacotar delta">
+      <bpmn:incoming>P18_f0</bpmn:incoming>
+      <bpmn:outgoing>P18_f2</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P18_wal_extract_err" attachedToRef="P18_wal_extract" cancelActivity="true">
+      <bpmn:outgoing>P18_f1</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P18_wal_extract_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P18_wal_extract_stop" name="Delta WAL rejeitado">
+      <bpmn:incoming>P18_f1</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:exclusiveGateway id="P18_lock_guard" name="Alvo e origem fechada fora do SQLite ativo?" gatewayDirection="Diverging" default="P18_f3">
+      <bpmn:incoming>P18_f2</bpmn:incoming>
+      <bpmn:outgoing>P18_f3</bpmn:outgoing>
+      <bpmn:outgoing>P18_f5</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P18_lock_guard_act" name="Recusar descritor cru ou PITR em banco aberto">
+      <bpmn:incoming>P18_f3</bpmn:incoming>
+      <bpmn:outgoing>P18_f4</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P18_lock_guard_stop" name="Recusa por proteção de locks POSIX">
+      <bpmn:incoming>P18_f4</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:exclusiveGateway id="P18_preflight" name="Cadeia, páginas e 64 GiB válidos?" gatewayDirection="Diverging" default="P18_f6">
+      <bpmn:incoming>P18_f5</bpmn:incoming>
+      <bpmn:outgoing>P18_f6</bpmn:outgoing>
+      <bpmn:outgoing>P18_f8</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P18_preflight_act" name="Recusar replay antes de tocar destino">
+      <bpmn:incoming>P18_f6</bpmn:incoming>
+      <bpmn:outgoing>P18_f7</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P18_preflight_stop" name="Replay recusado sem alterar disco">
+      <bpmn:incoming>P18_f7</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P18_stage_replay" name="Aplicar em staging 0600, fsync e integrity_check (se verify_integrity)">
+      <bpmn:incoming>P18_f8</bpmn:incoming>
+      <bpmn:outgoing>P18_f10</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P18_stage_replay_err" attachedToRef="P18_stage_replay" cancelActivity="true">
+      <bpmn:outgoing>P18_f9</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P18_stage_replay_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P18_stage_replay_stop" name="Alvo preservado e staging removido">
+      <bpmn:incoming>P18_f9</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P18_stage_commit" name="Substituir destino por rename atômico e fsync">
+      <bpmn:incoming>P18_f10</bpmn:incoming>
+      <bpmn:outgoing>P18_f11</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P18_end" name="Banco recuperado em modo 0600">
+      <bpmn:incoming>P18_f11</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P18_active_start" name="replication_recover de origem ativa (sem PITR)">
+      <bpmn:outgoing>P18_f12</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P18_active_vac" name="Copiar estado committed via VACUUM INTO para alvo não-ativo">
+      <bpmn:incoming>P18_f12</bpmn:incoming>
+      <bpmn:outgoing>P18_f14</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P18_active_vac_err" attachedToRef="P18_active_vac" cancelActivity="true">
+      <bpmn:outgoing>P18_f13</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P18_active_vac_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P18_active_vac_stop" name="Recuperação ativa recusada">
+      <bpmn:incoming>P18_f13</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P18_active_end" name="Snapshot consistente do banco ativo gravado">
+      <bpmn:incoming>P18_f14</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P18_md_start" name="Exportação ou importação Markdown">
+      <bpmn:outgoing>P18_f15</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:exclusiveGateway id="P18_md_fs" name="Caminho seguro, sem symlink nem SQLite?" gatewayDirection="Diverging" default="P18_f16">
+      <bpmn:incoming>P18_f15</bpmn:incoming>
+      <bpmn:outgoing>P18_f16</bpmn:outgoing>
+      <bpmn:outgoing>P18_f18</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P18_md_fs_act" name="Recusar traversal, link, ACL permissiva ou banco ativo">
+      <bpmn:incoming>P18_f16</bpmn:incoming>
+      <bpmn:outgoing>P18_f17</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P18_md_fs_stop" name="Operação Markdown recusada">
+      <bpmn:incoming>P18_f17</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:exclusiveGateway id="P18_md_ws" name="Lote autorizado no workspace salvo?" gatewayDirection="Diverging" default="P18_f19">
+      <bpmn:incoming>P18_f18</bpmn:incoming>
+      <bpmn:outgoing>P18_f19</bpmn:outgoing>
+      <bpmn:outgoing>P18_f21</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P18_md_ws_act" name="Bloquear sobrescrita cross-workspace antes de gravar">
+      <bpmn:incoming>P18_f19</bpmn:incoming>
+      <bpmn:outgoing>P18_f20</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P18_md_ws_stop" name="Importação bloqueada sem mutação">
+      <bpmn:incoming>P18_f20</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P18_md_apply" name="Exportar vault ou aplicar importação Markdown">
+      <bpmn:incoming>P18_f21</bpmn:incoming>
+      <bpmn:outgoing>P18_f22</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P18_md_end" name="Portabilidade Markdown concluída">
+      <bpmn:incoming>P18_f22</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P18_build_start" name="Criação de snapshot .egm (snapshot_create)">
+      <bpmn:outgoing>P18_f23</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P18_snap_build" name="Gerar .egm (v1.1 com payload.sig para assinados e arestas de crossrefs)">
+      <bpmn:incoming>P18_f23</bpmn:incoming>
+      <bpmn:outgoing>P18_f24</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P18_build_end" name="Arquivo .egm gerado">
+      <bpmn:incoming>P18_f24</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P18_insp_start" name="Inspeção de snapshot .egm (SnapshotLoader::inspect)">
+      <bpmn:outgoing>P18_f25</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P18_snap_inspect" name="Listar nomes ZIP e ler manifest.json (&lt;= 256 MiB/entrada; sem sig/hash)">
+      <bpmn:incoming>P18_f25</bpmn:incoming>
+      <bpmn:outgoing>P18_f27</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P18_snap_inspect_err" attachedToRef="P18_snap_inspect" cancelActivity="true">
+      <bpmn:outgoing>P18_f26</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P18_snap_inspect_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P18_snap_inspect_stop" name="Inspeção recusada">
+      <bpmn:incoming>P18_f26</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P18_insp_end" name="Metadados SnapshotInfo devolvidos">
+      <bpmn:incoming>P18_f27</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P18_port_start" name="Carga de snapshot .egm (SnapshotLoader::load)">
+      <bpmn:outgoing>P18_f28</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:exclusiveGateway id="P18_snap_guard" name="Entradas sanitizadas, &lt;= 256 MiB/entrada, manifest.sig+payload.sig e contagens OK?" gatewayDirection="Diverging" default="P18_f29">
+      <bpmn:incoming>P18_f28</bpmn:incoming>
+      <bpmn:outgoing>P18_f29</bpmn:outgoing>
+      <bpmn:outgoing>P18_f31</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P18_snap_guard_act" name="Recusar traversal, bomba, chave ou hash inválido">
+      <bpmn:incoming>P18_f29</bpmn:incoming>
+      <bpmn:outgoing>P18_f30</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P18_snap_guard_stop" name="Snapshot rejeitado sem carga">
+      <bpmn:incoming>P18_f30</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P18_snap_load" name="Carregar .egm em transação única (delete_memory no Replace, Merge por escopo)">
+      <bpmn:incoming>P18_f31</bpmn:incoming>
+      <bpmn:outgoing>P18_f33</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P18_snap_load_err" attachedToRef="P18_snap_load" cancelActivity="true">
+      <bpmn:outgoing>P18_f32</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P18_snap_load_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P18_snap_load_stop" name="Carga de snapshot abortada">
+      <bpmn:incoming>P18_f32</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P18_port_end" name="Snapshot carregado ou simulado">
+      <bpmn:incoming>P18_f33</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P18_attest_start" name="Atestação direta ou hook pós-carga MCP/ingestão">
+      <bpmn:outgoing>P18_f34</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P18_attest" name="Encadear atestação v2, verificar cadeia (verifying_key opc.) e Merkle">
+      <bpmn:incoming>P18_f34</bpmn:incoming>
+      <bpmn:outgoing>P18_f36</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P18_attest_err" attachedToRef="P18_attest" cancelActivity="true">
+      <bpmn:outgoing>P18_f35</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P18_attest_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P18_attest_stop" name="Atestação recusada ou erro de leitura">
+      <bpmn:incoming>P18_f35</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P18_attest_end" name="Cadeia Merkle/Ed25519 registrada ou verificada">
+      <bpmn:incoming>P18_f36</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="P18_f0" sourceRef="P18_start" targetRef="P18_wal_extract" />
+    <bpmn:sequenceFlow id="P18_f1" sourceRef="P18_wal_extract_err" targetRef="P18_wal_extract_stop" name="Cabeçalho ou pack inválido" />
+    <bpmn:sequenceFlow id="P18_f2" sourceRef="P18_wal_extract" targetRef="P18_lock_guard" />
+    <bpmn:sequenceFlow id="P18_f3" sourceRef="P18_lock_guard" targetRef="P18_lock_guard_act" name="Não" />
+    <bpmn:sequenceFlow id="P18_f4" sourceRef="P18_lock_guard_act" targetRef="P18_lock_guard_stop" />
+    <bpmn:sequenceFlow id="P18_f5" sourceRef="P18_lock_guard" targetRef="P18_preflight" name="Sim" />
+    <bpmn:sequenceFlow id="P18_f6" sourceRef="P18_preflight" targetRef="P18_preflight_act" name="Não" />
+    <bpmn:sequenceFlow id="P18_f7" sourceRef="P18_preflight_act" targetRef="P18_preflight_stop" />
+    <bpmn:sequenceFlow id="P18_f8" sourceRef="P18_preflight" targetRef="P18_stage_replay" name="Sim" />
+    <bpmn:sequenceFlow id="P18_f9" sourceRef="P18_stage_replay_err" targetRef="P18_stage_replay_stop" name="I/O, side file ou integridade" />
+    <bpmn:sequenceFlow id="P18_f10" sourceRef="P18_stage_replay" targetRef="P18_stage_commit" />
+    <bpmn:sequenceFlow id="P18_f11" sourceRef="P18_stage_commit" targetRef="P18_end" />
+    <bpmn:sequenceFlow id="P18_f12" sourceRef="P18_active_start" targetRef="P18_active_vac" />
+    <bpmn:sequenceFlow id="P18_f13" sourceRef="P18_active_vac_err" targetRef="P18_active_vac_stop" name="Alvo ativo ou erro SQLite" />
+    <bpmn:sequenceFlow id="P18_f14" sourceRef="P18_active_vac" targetRef="P18_active_end" />
+    <bpmn:sequenceFlow id="P18_f15" sourceRef="P18_md_start" targetRef="P18_md_fs" />
+    <bpmn:sequenceFlow id="P18_f16" sourceRef="P18_md_fs" targetRef="P18_md_fs_act" name="Não" />
+    <bpmn:sequenceFlow id="P18_f17" sourceRef="P18_md_fs_act" targetRef="P18_md_fs_stop" />
+    <bpmn:sequenceFlow id="P18_f18" sourceRef="P18_md_fs" targetRef="P18_md_ws" name="Sim" />
+    <bpmn:sequenceFlow id="P18_f19" sourceRef="P18_md_ws" targetRef="P18_md_ws_act" name="Não" />
+    <bpmn:sequenceFlow id="P18_f20" sourceRef="P18_md_ws_act" targetRef="P18_md_ws_stop" />
+    <bpmn:sequenceFlow id="P18_f21" sourceRef="P18_md_ws" targetRef="P18_md_apply" name="Sim" />
+    <bpmn:sequenceFlow id="P18_f22" sourceRef="P18_md_apply" targetRef="P18_md_end" />
+    <bpmn:sequenceFlow id="P18_f23" sourceRef="P18_build_start" targetRef="P18_snap_build" />
+    <bpmn:sequenceFlow id="P18_f24" sourceRef="P18_snap_build" targetRef="P18_build_end" />
+    <bpmn:sequenceFlow id="P18_f25" sourceRef="P18_insp_start" targetRef="P18_snap_inspect" />
+    <bpmn:sequenceFlow id="P18_f26" sourceRef="P18_snap_inspect_err" targetRef="P18_snap_inspect_stop" name="ZIP inválido ou entrada &gt; 256 MiB" />
+    <bpmn:sequenceFlow id="P18_f27" sourceRef="P18_snap_inspect" targetRef="P18_insp_end" />
+    <bpmn:sequenceFlow id="P18_f28" sourceRef="P18_port_start" targetRef="P18_snap_guard" />
+    <bpmn:sequenceFlow id="P18_f29" sourceRef="P18_snap_guard" targetRef="P18_snap_guard_act" name="Não" />
+    <bpmn:sequenceFlow id="P18_f30" sourceRef="P18_snap_guard_act" targetRef="P18_snap_guard_stop" />
+    <bpmn:sequenceFlow id="P18_f31" sourceRef="P18_snap_guard" targetRef="P18_snap_load" name="Sim" />
+    <bpmn:sequenceFlow id="P18_f32" sourceRef="P18_snap_load_err" targetRef="P18_snap_load_stop" name="Erro ao carregar snapshot" />
+    <bpmn:sequenceFlow id="P18_f33" sourceRef="P18_snap_load" targetRef="P18_port_end" />
+    <bpmn:sequenceFlow id="P18_f34" sourceRef="P18_attest_start" targetRef="P18_attest" />
+    <bpmn:sequenceFlow id="P18_f35" sourceRef="P18_attest_err" targetRef="P18_attest_stop" name="Entrada ou JSON inválido" />
+    <bpmn:sequenceFlow id="P18_f36" sourceRef="P18_attest" targetRef="P18_attest_end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_P18" name="P18 | ATUAL • Replicação WAL, portabilidade, snapshots e atestação">
+    <bpmndi:BPMNPlane id="Plane_P18" bpmnElement="P18">
+      <bpmndi:BPMNShape id="DI_P18_start" bpmnElement="P18_start">
+        <dc:Bounds x="238" y="29" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="23" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_wal_extract" bpmnElement="P18_wal_extract">
+        <dc:Bounds x="122" y="130" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_wal_extract_err" bpmnElement="P18_wal_extract_err">
+        <dc:Bounds x="371" y="148" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_wal_extract_stop" bpmnElement="P18_wal_extract_stop">
+        <dc:Bounds x="768" y="147" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="141" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_lock_guard" bpmnElement="P18_lock_guard" isMarkerVisible="true">
+        <dc:Bounds x="231" y="258" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="259" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_lock_guard_act" bpmnElement="P18_lock_guard_act">
+        <dc:Bounds x="450" y="248" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_lock_guard_stop" bpmnElement="P18_lock_guard_stop">
+        <dc:Bounds x="768" y="265" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="259" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_preflight" bpmnElement="P18_preflight" isMarkerVisible="true">
+        <dc:Bounds x="231" y="376" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="377" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_preflight_act" bpmnElement="P18_preflight_act">
+        <dc:Bounds x="450" y="366" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_preflight_stop" bpmnElement="P18_preflight_stop">
+        <dc:Bounds x="768" y="383" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="377" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_stage_replay" bpmnElement="P18_stage_replay">
+        <dc:Bounds x="122" y="484" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_stage_replay_err" bpmnElement="P18_stage_replay_err">
+        <dc:Bounds x="371" y="502" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_stage_replay_stop" bpmnElement="P18_stage_replay_stop">
+        <dc:Bounds x="768" y="501" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="495" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_stage_commit" bpmnElement="P18_stage_commit">
+        <dc:Bounds x="122" y="602" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_end" bpmnElement="P18_end">
+        <dc:Bounds x="238" y="737" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="731" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_active_start" bpmnElement="P18_active_start">
+        <dc:Bounds x="238" y="851" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="845" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_active_vac" bpmnElement="P18_active_vac">
+        <dc:Bounds x="122" y="952" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_active_vac_err" bpmnElement="P18_active_vac_err">
+        <dc:Bounds x="371" y="970" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_active_vac_stop" bpmnElement="P18_active_vac_stop">
+        <dc:Bounds x="768" y="969" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="963" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_active_end" bpmnElement="P18_active_end">
+        <dc:Bounds x="238" y="1087" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1081" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_md_start" bpmnElement="P18_md_start">
+        <dc:Bounds x="238" y="1201" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1195" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_md_fs" bpmnElement="P18_md_fs" isMarkerVisible="true">
+        <dc:Bounds x="231" y="1312" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="1313" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_md_fs_act" bpmnElement="P18_md_fs_act">
+        <dc:Bounds x="450" y="1302" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_md_fs_stop" bpmnElement="P18_md_fs_stop">
+        <dc:Bounds x="768" y="1319" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1313" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_md_ws" bpmnElement="P18_md_ws" isMarkerVisible="true">
+        <dc:Bounds x="231" y="1430" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="1431" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_md_ws_act" bpmnElement="P18_md_ws_act">
+        <dc:Bounds x="450" y="1420" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_md_ws_stop" bpmnElement="P18_md_ws_stop">
+        <dc:Bounds x="768" y="1437" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1431" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_md_apply" bpmnElement="P18_md_apply">
+        <dc:Bounds x="122" y="1538" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_md_end" bpmnElement="P18_md_end">
+        <dc:Bounds x="238" y="1673" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1667" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_build_start" bpmnElement="P18_build_start">
+        <dc:Bounds x="238" y="1787" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1781" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_snap_build" bpmnElement="P18_snap_build">
+        <dc:Bounds x="122" y="1888" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_build_end" bpmnElement="P18_build_end">
+        <dc:Bounds x="238" y="2023" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2017" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_insp_start" bpmnElement="P18_insp_start">
+        <dc:Bounds x="238" y="2137" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2131" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_snap_inspect" bpmnElement="P18_snap_inspect">
+        <dc:Bounds x="122" y="2238" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_snap_inspect_err" bpmnElement="P18_snap_inspect_err">
+        <dc:Bounds x="371" y="2256" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_snap_inspect_stop" bpmnElement="P18_snap_inspect_stop">
+        <dc:Bounds x="768" y="2255" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="2249" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_insp_end" bpmnElement="P18_insp_end">
+        <dc:Bounds x="238" y="2373" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2367" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_port_start" bpmnElement="P18_port_start">
+        <dc:Bounds x="238" y="2487" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2481" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_snap_guard" bpmnElement="P18_snap_guard" isMarkerVisible="true">
+        <dc:Bounds x="231" y="2598" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="2599" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_snap_guard_act" bpmnElement="P18_snap_guard_act">
+        <dc:Bounds x="450" y="2588" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_snap_guard_stop" bpmnElement="P18_snap_guard_stop">
+        <dc:Bounds x="768" y="2605" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="2599" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_snap_load" bpmnElement="P18_snap_load">
+        <dc:Bounds x="122" y="2706" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_snap_load_err" bpmnElement="P18_snap_load_err">
+        <dc:Bounds x="371" y="2724" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_snap_load_stop" bpmnElement="P18_snap_load_stop">
+        <dc:Bounds x="768" y="2723" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="2717" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_port_end" bpmnElement="P18_port_end">
+        <dc:Bounds x="238" y="2841" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2835" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_attest_start" bpmnElement="P18_attest_start">
+        <dc:Bounds x="238" y="2955" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2949" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_attest" bpmnElement="P18_attest">
+        <dc:Bounds x="122" y="3056" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_attest_err" bpmnElement="P18_attest_err">
+        <dc:Bounds x="371" y="3074" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_attest_stop" bpmnElement="P18_attest_stop">
+        <dc:Bounds x="768" y="3073" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="3067" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P18_attest_end" bpmnElement="P18_attest_end">
+        <dc:Bounds x="238" y="3191" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="3185" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_P18_f0" bpmnElement="P18_f0">
+        <di:waypoint x="254" y="61" />
+        <di:waypoint x="254" y="130" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f1" bpmnElement="P18_f1">
+        <di:waypoint x="401" y="163" />
+        <di:waypoint x="768" y="163" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="133" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f2" bpmnElement="P18_f2">
+        <di:waypoint x="254" y="196" />
+        <di:waypoint x="254" y="258" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f3" bpmnElement="P18_f3">
+        <di:waypoint x="277" y="281" />
+        <di:waypoint x="450" y="281" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="251" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f4" bpmnElement="P18_f4">
+        <di:waypoint x="714" y="281" />
+        <di:waypoint x="768" y="281" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f5" bpmnElement="P18_f5">
+        <di:waypoint x="254" y="304" />
+        <di:waypoint x="254" y="376" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="328" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f6" bpmnElement="P18_f6">
+        <di:waypoint x="277" y="399" />
+        <di:waypoint x="450" y="399" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="369" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f7" bpmnElement="P18_f7">
+        <di:waypoint x="714" y="399" />
+        <di:waypoint x="768" y="399" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f8" bpmnElement="P18_f8">
+        <di:waypoint x="254" y="422" />
+        <di:waypoint x="254" y="484" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="441" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f9" bpmnElement="P18_f9">
+        <di:waypoint x="401" y="517" />
+        <di:waypoint x="768" y="517" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="487" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f10" bpmnElement="P18_f10">
+        <di:waypoint x="254" y="550" />
+        <di:waypoint x="254" y="602" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f11" bpmnElement="P18_f11">
+        <di:waypoint x="254" y="668" />
+        <di:waypoint x="254" y="737" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f12" bpmnElement="P18_f12">
+        <di:waypoint x="254" y="883" />
+        <di:waypoint x="254" y="952" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f13" bpmnElement="P18_f13">
+        <di:waypoint x="401" y="985" />
+        <di:waypoint x="768" y="985" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="955" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f14" bpmnElement="P18_f14">
+        <di:waypoint x="254" y="1018" />
+        <di:waypoint x="254" y="1087" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f15" bpmnElement="P18_f15">
+        <di:waypoint x="254" y="1233" />
+        <di:waypoint x="254" y="1312" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f16" bpmnElement="P18_f16">
+        <di:waypoint x="277" y="1335" />
+        <di:waypoint x="450" y="1335" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="1305" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f17" bpmnElement="P18_f17">
+        <di:waypoint x="714" y="1335" />
+        <di:waypoint x="768" y="1335" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f18" bpmnElement="P18_f18">
+        <di:waypoint x="254" y="1358" />
+        <di:waypoint x="254" y="1430" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="1382" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f19" bpmnElement="P18_f19">
+        <di:waypoint x="277" y="1453" />
+        <di:waypoint x="450" y="1453" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="1423" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f20" bpmnElement="P18_f20">
+        <di:waypoint x="714" y="1453" />
+        <di:waypoint x="768" y="1453" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f21" bpmnElement="P18_f21">
+        <di:waypoint x="254" y="1476" />
+        <di:waypoint x="254" y="1538" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="1495" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f22" bpmnElement="P18_f22">
+        <di:waypoint x="254" y="1604" />
+        <di:waypoint x="254" y="1673" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f23" bpmnElement="P18_f23">
+        <di:waypoint x="254" y="1819" />
+        <di:waypoint x="254" y="1888" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f24" bpmnElement="P18_f24">
+        <di:waypoint x="254" y="1954" />
+        <di:waypoint x="254" y="2023" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f25" bpmnElement="P18_f25">
+        <di:waypoint x="254" y="2169" />
+        <di:waypoint x="254" y="2238" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f26" bpmnElement="P18_f26">
+        <di:waypoint x="401" y="2271" />
+        <di:waypoint x="768" y="2271" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="2241" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f27" bpmnElement="P18_f27">
+        <di:waypoint x="254" y="2304" />
+        <di:waypoint x="254" y="2373" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f28" bpmnElement="P18_f28">
+        <di:waypoint x="254" y="2519" />
+        <di:waypoint x="254" y="2598" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f29" bpmnElement="P18_f29">
+        <di:waypoint x="277" y="2621" />
+        <di:waypoint x="450" y="2621" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="2591" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f30" bpmnElement="P18_f30">
+        <di:waypoint x="714" y="2621" />
+        <di:waypoint x="768" y="2621" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f31" bpmnElement="P18_f31">
+        <di:waypoint x="254" y="2644" />
+        <di:waypoint x="254" y="2706" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="2663" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f32" bpmnElement="P18_f32">
+        <di:waypoint x="401" y="2739" />
+        <di:waypoint x="768" y="2739" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="2709" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f33" bpmnElement="P18_f33">
+        <di:waypoint x="254" y="2772" />
+        <di:waypoint x="254" y="2841" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f34" bpmnElement="P18_f34">
+        <di:waypoint x="254" y="2987" />
+        <di:waypoint x="254" y="3056" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f35" bpmnElement="P18_f35">
+        <di:waypoint x="401" y="3089" />
+        <di:waypoint x="768" y="3089" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="3059" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P18_f36" bpmnElement="P18_f36">
+        <di:waypoint x="254" y="3122" />
+        <di:waypoint x="254" y="3191" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

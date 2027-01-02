@@ -15,6 +15,11 @@ fn update_memory_inner(conn: &Connection, id: i64, input: &UpdateMemoryInput) ->
     let mut values: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(now.clone())];
 
     if let Some(ref content) = input.content {
+        if content.trim().is_empty() {
+            return Err(EngramError::InvalidInput(
+                "Memory content cannot be empty or whitespace-only".to_string(),
+            ));
+        }
         updates.push("content = ?".to_string());
         values.push(Box::new(content.clone()));
         // Recalculate dedup hash when content changes

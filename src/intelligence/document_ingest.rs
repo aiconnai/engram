@@ -233,6 +233,219 @@ impl<'a> DocumentIngestor<'a> {
         path: impl AsRef<Path>,
         config: IngestConfig,
     ) -> Result<IngestResult> {
+        self.ingest_file_with_bytes(path, config).map(|(r, _)| r)
+    }
+
+    /// Open a document regular file safely without following final symlinks,
+    /// blocking on FIFOs, or racing concurrent SQLite opens (Invariant #27).
+    #[allow(clippy::unnecessary_cast)]
+    fn open_document_file_safe(
+        &self,
+        path: &Path,
+    ) -> Result<crate::storage::active_artifacts::GuardedFile> {
+        let raw_guard = crate::storage::active_artifacts::acquire_raw_path_guard(path)?;
+        self.storage.refuse_active_sqlite_artifact(path)?;
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use rustix::fs::{self as rfs, AtFlags, FileType, Mode, OFlags};
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::MetadataExt;
+            use std::path::Component;
+
+            let protected = crate::storage::active_artifacts::collect_active_protected_inodes(
+                Some(self.storage),
+            );
+
+            let file_name = path.file_name().ok_or_else(|| {
+                EngramError::InvalidInput(format!("File not found: {}", path.display()))
+            })?;
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let canon_parent = fs::canonicalize(parent).map_err(|_| {
+                EngramError::InvalidInput(format!("File not found: {}", path.display()))
+            })?;
+
+            let root_fd = rfs::openat(
+                rfs::CWD,
+                c"/",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| {
+                EngramError::Storage(format!(
+                    "Failed to open root dir: {}",
+                    std::io::Error::from(e)
+                ))
+            })?;
+            let mut dir = fs::File::from(root_fd);
+            for comp in canon_parent.components() {
+                match comp {
+                    Component::RootDir => {}
+                    Component::Normal(name) => {
+                        let cname = CString::new(name.as_bytes()).map_err(|_| {
+                            EngramError::InvalidInput(
+                                "Document path contains null byte".to_string(),
+                            )
+                        })?;
+                        let next = rfs::openat(
+                            &dir,
+                            &cname,
+                            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                            Mode::empty(),
+                        )
+                        .map_err(|e| {
+                            EngramError::Storage(format!(
+                                "Failed to traverse directory: {}",
+                                std::io::Error::from(e)
+                            ))
+                        })?;
+                        dir = fs::File::from(next);
+                    }
+                    _ => {
+                        return Err(EngramError::InvalidInput(
+                            "Document path contains invalid component".to_string(),
+                        ));
+                    }
+                }
+            }
+
+            let leaf = CString::new(file_name.as_bytes()).map_err(|_| {
+                EngramError::InvalidInput("Document file name contains null byte".to_string())
+            })?;
+            let st = match rfs::statat(&dir, &leaf, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(s) => s,
+                Err(e) if e == rustix::io::Errno::NOENT => {
+                    return Err(EngramError::InvalidInput(format!(
+                        "File not found: {}",
+                        path.display()
+                    )));
+                }
+                Err(e) => {
+                    return Err(EngramError::Storage(format!(
+                        "Failed to read file metadata: {}",
+                        std::io::Error::from(e)
+                    )));
+                }
+            };
+            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+                return Err(EngramError::InvalidInput(
+                    "Document target must be a regular file (symlinks and special files are disallowed)".to_string(),
+                ));
+            }
+            if st.st_nlink > 1 {
+                return Err(EngramError::InvalidInput(
+                    "Document target must not have multiple hard links".to_string(),
+                ));
+            }
+            if protected.contains(&(st.st_dev as u64, st.st_ino as u64)) {
+                return Err(EngramError::InvalidInput(
+                    "refusing to ingest active Engram SQLite artifact".to_string(),
+                ));
+            }
+
+            let fd = rfs::openat(
+                &dir,
+                &leaf,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .map_err(|e| {
+                EngramError::Storage(format!("Failed to open file: {}", std::io::Error::from(e)))
+            })?;
+            let file = fs::File::from(fd);
+            let meta = file.metadata().map_err(|e| {
+                EngramError::Storage(format!("Failed to read file metadata: {}", e))
+            })?;
+            if !meta.is_file()
+                || meta.nlink() != 1
+                || meta.dev() != st.st_dev as u64
+                || meta.ino() != st.st_ino as u64
+                || protected.contains(&(meta.dev(), meta.ino()))
+            {
+                return Err(EngramError::InvalidInput(
+                    "Document file changed or is not a safe regular file".to_string(),
+                ));
+            }
+            Ok(crate::storage::active_artifacts::GuardedFile::new(
+                file, raw_guard,
+            ))
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let pre_meta = fs::symlink_metadata(path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    EngramError::InvalidInput(format!("File not found: {}", path.display()))
+                } else {
+                    EngramError::Storage(format!("Failed to read file metadata: {}", e))
+                }
+            })?;
+            if !pre_meta.file_type().is_file() {
+                return Err(EngramError::InvalidInput(
+                    "Document target must be a regular file".to_string(),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let protected = crate::storage::active_artifacts::collect_active_protected_inodes(
+                    Some(self.storage),
+                );
+                if pre_meta.nlink() != 1 {
+                    return Err(EngramError::InvalidInput(
+                        "Document target must not have multiple hard links".to_string(),
+                    ));
+                }
+                if protected.contains(&(pre_meta.dev(), pre_meta.ino())) {
+                    return Err(EngramError::InvalidInput(
+                        "refusing to ingest active Engram SQLite artifact".to_string(),
+                    ));
+                }
+            }
+            let file = fs::File::open(path)
+                .map_err(|e| EngramError::Storage(format!("Failed to open file: {}", e)))?;
+            let opened = file.metadata().map_err(|e| {
+                EngramError::Storage(format!("Failed to read file metadata: {}", e))
+            })?;
+            if !opened.is_file() {
+                return Err(EngramError::InvalidInput(
+                    "Document target must be a regular file".to_string(),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let protected = crate::storage::active_artifacts::collect_active_protected_inodes(
+                    Some(self.storage),
+                );
+                if opened.nlink() != 1
+                    || opened.dev() != pre_meta.dev()
+                    || opened.ino() != pre_meta.ino()
+                    || protected.contains(&(opened.dev(), opened.ino()))
+                {
+                    return Err(EngramError::InvalidInput(
+                        "Document file changed or is not a safe regular file".to_string(),
+                    ));
+                }
+            }
+            Ok(crate::storage::active_artifacts::GuardedFile::new(
+                file, raw_guard,
+            ))
+        }
+    }
+
+    /// Ingest a document file and return both the ingest summary and the exact
+    /// bounded bytes consumed from the opened descriptor (so callers can attest
+    /// the consumed bytes without reopening the pathname).
+    pub(crate) fn ingest_file_with_bytes(
+        &self,
+        path: impl AsRef<Path>,
+        config: IngestConfig,
+    ) -> Result<(IngestResult, Vec<u8>)> {
         let path = path.as_ref();
         let start = Instant::now();
         let mut warnings = Vec::new();
@@ -249,16 +462,10 @@ impl<'a> DocumentIngestor<'a> {
             ));
         }
 
-        // Check file exists
-        if !path.exists() {
-            return Err(EngramError::InvalidInput(format!(
-                "File not found: {}",
-                path.display()
-            )));
-        }
-
-        // Check file size
-        let metadata = fs::metadata(path)
+        // Open safely via handle-relative no-follow/nonblock descriptor and inspect fstat.
+        let file = self.open_document_file_safe(path)?;
+        let metadata = file
+            .metadata()
             .map_err(|e| EngramError::Storage(format!("Failed to read file metadata: {}", e)))?;
 
         // Determine format
@@ -281,9 +488,7 @@ impl<'a> DocumentIngestor<'a> {
             )));
         }
 
-        // Read at most the configured limit plus one byte so growth after metadata stays bounded.
-        let file = fs::File::open(path)
-            .map_err(|e| EngramError::Storage(format!("Failed to open file: {}", e)))?;
+        // Read at most the configured limit plus one byte from the ALREADY-OPENED descriptor.
         let mut content = Vec::new();
         file.take(max_input_bytes.saturating_add(1))
             .read_to_end(&mut content)
@@ -342,14 +547,17 @@ impl<'a> DocumentIngestor<'a> {
 
         let duration_ms = start.elapsed().as_millis() as u64;
 
-        Ok(IngestResult {
-            document_id: doc_id,
-            chunks_created,
-            chunks_skipped,
-            chunks_total: chunks.len(),
-            duration_ms,
-            warnings,
-        })
+        Ok((
+            IngestResult {
+                document_id: doc_id,
+                chunks_created,
+                chunks_skipped,
+                chunks_total: chunks.len(),
+                duration_ms,
+                warnings,
+            },
+            content,
+        ))
     }
 
     /// Fetch existing chunk hashes for a document in a single pass
@@ -460,7 +668,7 @@ impl<'a> DocumentIngestor<'a> {
             media_url: None,
         };
 
-        self.storage.with_connection(|conn| {
+        self.storage.with_transaction(|conn| {
             create_memory(conn, &input)?;
             Ok(())
         })
@@ -838,6 +1046,9 @@ fn create_chunks(
         let section_chunks = chunk_text(&section.content, config.chunk_size, config.overlap);
 
         for chunk_content in section_chunks {
+            if chunk_content.trim().is_empty() {
+                continue;
+            }
             let chunk_hash = compute_hash(chunk_content.as_bytes());
 
             chunks.push(DocumentChunk {
@@ -859,7 +1070,7 @@ fn create_chunks(
 
 /// Chunk text with overlap using character indices (UTF-8 safe).
 fn chunk_text(text: &str, chunk_size: usize, overlap: usize) -> Vec<String> {
-    if text.is_empty() || chunk_size == 0 {
+    if text.trim().is_empty() || chunk_size == 0 {
         return vec![];
     }
 
@@ -1401,5 +1612,41 @@ trailer\n<< /Root 1 0 R >>\n%%EOF\n";
         assert!(matches!(err, EngramError::InvalidInput(_)));
         assert!(err.to_string().contains("PDF extraction failed"));
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn test_ingest_skips_whitespace_only_chunks_without_partial_failure() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("spaced.md");
+        // Small chunk_size + internal whitespace run produces whitespace-only raw windows
+        // that must be excluded rather than aborting ingestion mid-file (W0-05).
+        let text = format!(
+            "# Doc\n\nalpha beta{}gamma delta{}epsilon\n",
+            " ".repeat(40),
+            " ".repeat(40)
+        );
+        fs::write(&file_path, text).unwrap();
+
+        let storage = Storage::open_in_memory().unwrap();
+        let ingestor = DocumentIngestor::new(&storage);
+        let config = IngestConfig {
+            chunk_size: 16,
+            overlap: 4,
+            format: Some(DocumentFormat::Markdown),
+            ..Default::default()
+        };
+
+        let result = ingestor
+            .ingest_file(&file_path, config)
+            .expect("ingestion must succeed despite internal whitespace runs");
+        assert!(result.chunks_created >= 3);
+
+        let stored: i64 = storage
+            .with_connection(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
+                    .map_err(EngramError::Database)
+            })
+            .unwrap();
+        assert_eq!(stored as usize, result.chunks_created);
     }
 }

@@ -315,7 +315,7 @@ pub const TOOLS: &[ToolDef] = &[
         },
     ToolDef {
             name: "snapshot_create",
-            description: "Create a portable .egm snapshot of memories filtered by workspace, tags, date range, or importance. Optionally encrypt with AES-256-GCM or sign with Ed25519.",
+            description: "Create a portable .egm snapshot of memories filtered by workspace, tags, date range, or importance. Optionally encrypt with AES-256-GCM and/or sign with Ed25519.",
             schema: r#"{
                 "type": "object",
                 "properties": {
@@ -343,7 +343,8 @@ pub const TOOLS: &[ToolDef] = &[
                     "path": {"type": "string", "description": "Path to .egm file"},
                     "strategy": {"type": "string", "enum": ["merge", "replace", "isolate", "dry_run"], "description": "Load strategy"},
                     "target_workspace": {"type": "string", "description": "Target workspace (defaults to snapshot's workspace)"},
-                    "decrypt_key": {"type": "string", "description": "Hex-encoded 32-byte AES key for encrypted snapshots"}
+                    "decrypt_key": {"type": "string", "description": "Hex-encoded 32-byte AES key for encrypted snapshots"},
+                    "verify_key": {"type": "string", "description": "Hex-encoded 32-byte Ed25519 public key (required for signed snapshots)"}
                 },
                 "required": ["path", "strategy"]
             }"#,

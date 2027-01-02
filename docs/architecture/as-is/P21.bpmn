@@ -1,0 +1,440 @@
+<?xml version='1.0' encoding='utf-8'?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Defs_P21" targetNamespace="https://aiconnai.com/engram/bpmn/P21" exporter="Engram | BPMN 2.0.2">
+  <bpmn:process id="P21" name="P21 | ATUAL • Governança operacional do Harness de Agentes" isExecutable="false">
+    <bpmn:documentation>AS-IS • Cobre o ciclo completo H1–H6 e as rotinas operacionais O2/O4 além de P07 (CI local) e P08 (verify-current). bootstrap.sh (≤50 linhas, read-only), doctor.sh, check-live-state.sh, measure-context.py e check-doc-links.py guardam o orçamento de contexto H6; run-offline-lane.sh executa 13 suítes determinísticas fail-closed com pisos exatos e jsonschema obrigatório (H2). run-task.py aceita exclusivamente writer.adapter == "fake" (ADR agent-harness-hardening-v1), aplica lock exclusivo por repositório e delega execução a sandbox-adapter.py/sandbox_registry.py (Docker endurecido em socket unix local, imagem por digest, --pull never, --network none, read-only rootfs, leitura via docker inspect antes de start e sem fallback para o host). check-scope.py bloqueia desvios de escopo, TCB, symlinks e enfraquecimento de testes antes de criar commit candidato; o gate roda em checkout limpo separado (c&lt;M&gt;) com detecção de mutação (gate_mutated_checkout), e record-evidence.py grava/verifica evidence-v2, run-record e receipt fora da worktree via validate-evidence.py (protege contra o writer em sandbox e adulteração posterior, mas não equivale a assinatura contra um processo no host com o mesmo usuário). review-gate.sh exige cópia externa do script, escopo explícito e recibo humano fora de qualquer worktree/git dir (H1). merge-gate.py avalia 11 seções em modo estritamente read-only e retorna eligible apenas como insumo para decisão humana (nunca aprova nem faz merge). A segunda entrada cobre standing checks O4 (run-standing-checks.py: goal-v1, lock por goal, sandbox H3, alertas locais sem envio nem remediação) e retenção reversível O2 (retention-manifest.py: manifesto, backup content-addressed verificado antes de untrack --apply e restore por hash, sem reescrever histórico Git). Evidência por elemento em ../rastreabilidade.md.</bpmn:documentation>
+    <bpmn:startEvent id="P21_start" name="Sessão do harness iniciada">
+      <bpmn:outgoing>P21_f0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P21_context" name="Ler estado, orçamento H6 e rodar lane offline H2">
+      <bpmn:incoming>P21_f0</bpmn:incoming>
+      <bpmn:outgoing>P21_f2</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P21_context_err" attachedToRef="P21_context" cancelActivity="true">
+      <bpmn:outgoing>P21_f1</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P21_context_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P21_context_stop" name="Bloqueado antes de executar">
+      <bpmn:incoming>P21_f1</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P21_sandbox" name="Preparar tarefa fake-writer e inspecionar sandbox H3">
+      <bpmn:incoming>P21_f2</bpmn:incoming>
+      <bpmn:outgoing>P21_f4</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P21_sandbox_err" attachedToRef="P21_sandbox" cancelActivity="true">
+      <bpmn:outgoing>P21_f3</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P21_sandbox_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P21_sandbox_stop" name="Sem fallback para o host">
+      <bpmn:incoming>P21_f3</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P21_scope" name="Validar diff base..tree contra escopo, TCB e testes">
+      <bpmn:incoming>P21_f4</bpmn:incoming>
+      <bpmn:outgoing>P21_f5</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P21_scope_ok" name="Escopo e testes íntegros?" gatewayDirection="Diverging" default="P21_f6">
+      <bpmn:incoming>P21_f5</bpmn:incoming>
+      <bpmn:outgoing>P21_f6</bpmn:outgoing>
+      <bpmn:outgoing>P21_f8</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P21_scope_ok_act" name="Recusar sem criar commit candidato">
+      <bpmn:incoming>P21_f6</bpmn:incoming>
+      <bpmn:outgoing>P21_f7</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P21_scope_ok_stop" name="Candidato recusado (exit 4)">
+      <bpmn:incoming>P21_f7</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P21_gate" name="Rodar gate limpo, gravar e verificar evidência H4">
+      <bpmn:incoming>P21_f8</bpmn:incoming>
+      <bpmn:outgoing>P21_f10</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P21_gate_err" attachedToRef="P21_gate" cancelActivity="true">
+      <bpmn:outgoing>P21_f9</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P21_gate_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P21_gate_stop" name="Sem evidência verificada">
+      <bpmn:incoming>P21_f9</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P21_review" name="Conferir revisão externa e recibo H1 fora da worktree">
+      <bpmn:incoming>P21_f10</bpmn:incoming>
+      <bpmn:outgoing>P21_f11</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P21_review_ok" name="Recibo e revisão válidos?" gatewayDirection="Diverging" default="P21_f12">
+      <bpmn:incoming>P21_f11</bpmn:incoming>
+      <bpmn:outgoing>P21_f12</bpmn:outgoing>
+      <bpmn:outgoing>P21_f14</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P21_review_ok_act" name="Reter como PENDING ou FAIL">
+      <bpmn:incoming>P21_f12</bpmn:incoming>
+      <bpmn:outgoing>P21_f13</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P21_review_ok_stop" name="Revisão não aceita">
+      <bpmn:incoming>P21_f13</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P21_merge" name="Avaliar elegibilidade read-only nas 11 seções H5">
+      <bpmn:incoming>P21_f14</bpmn:incoming>
+      <bpmn:outgoing>P21_f15</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P21_eligible" name="Candidato elegível?" gatewayDirection="Diverging" default="P21_f16">
+      <bpmn:incoming>P21_f15</bpmn:incoming>
+      <bpmn:outgoing>P21_f16</bpmn:outgoing>
+      <bpmn:outgoing>P21_f18</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P21_eligible_act" name="Emitir recusa com motivos por seção">
+      <bpmn:incoming>P21_f16</bpmn:incoming>
+      <bpmn:outgoing>P21_f17</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P21_eligible_stop" name="Recusado para merge">
+      <bpmn:incoming>P21_f17</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P21_end" name="Elegível para decisão humana de merge">
+      <bpmn:incoming>P21_f18</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P21_ops_start" name="Rotina periódica O4 ou retenção O2">
+      <bpmn:outgoing>P21_f19</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P21_standing" name="Validar goals, travar por goal e rodar no sandbox O4">
+      <bpmn:incoming>P21_f19</bpmn:incoming>
+      <bpmn:outgoing>P21_f21</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P21_standing_err" attachedToRef="P21_standing" cancelActivity="true">
+      <bpmn:outgoing>P21_f20</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P21_standing_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P21_standing_stop" name="Alerta local com dono e runbook">
+      <bpmn:incoming>P21_f20</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P21_retention" name="Gerar manifesto, backup verificado e untrack O2">
+      <bpmn:incoming>P21_f21</bpmn:incoming>
+      <bpmn:outgoing>P21_f22</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P21_ret_ok" name="Backup e hashes íntegros?" gatewayDirection="Diverging" default="P21_f23">
+      <bpmn:incoming>P21_f22</bpmn:incoming>
+      <bpmn:outgoing>P21_f23</bpmn:outgoing>
+      <bpmn:outgoing>P21_f25</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P21_ret_ok_act" name="Recusar untrack ou restauração">
+      <bpmn:incoming>P21_f23</bpmn:incoming>
+      <bpmn:outgoing>P21_f24</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P21_ret_ok_stop" name="Retenção interrompida sem perda">
+      <bpmn:incoming>P21_f24</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P21_ops_end" name="Recibos O4 e artefatos O2 preservados">
+      <bpmn:incoming>P21_f25</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="P21_f0" sourceRef="P21_start" targetRef="P21_context" />
+    <bpmn:sequenceFlow id="P21_f1" sourceRef="P21_context_err" targetRef="P21_context_stop" name="Deriva, link quebrado ou lane falhou" />
+    <bpmn:sequenceFlow id="P21_f2" sourceRef="P21_context" targetRef="P21_sandbox" />
+    <bpmn:sequenceFlow id="P21_f3" sourceRef="P21_sandbox_err" targetRef="P21_sandbox_stop" name="Indisponível ou recusado" />
+    <bpmn:sequenceFlow id="P21_f4" sourceRef="P21_sandbox" targetRef="P21_scope" />
+    <bpmn:sequenceFlow id="P21_f5" sourceRef="P21_scope" targetRef="P21_scope_ok" />
+    <bpmn:sequenceFlow id="P21_f6" sourceRef="P21_scope_ok" targetRef="P21_scope_ok_act" name="Não" />
+    <bpmn:sequenceFlow id="P21_f7" sourceRef="P21_scope_ok_act" targetRef="P21_scope_ok_stop" />
+    <bpmn:sequenceFlow id="P21_f8" sourceRef="P21_scope_ok" targetRef="P21_gate" name="Sim" />
+    <bpmn:sequenceFlow id="P21_f9" sourceRef="P21_gate_err" targetRef="P21_gate_stop" name="Falha, mutação ou prova inválida" />
+    <bpmn:sequenceFlow id="P21_f10" sourceRef="P21_gate" targetRef="P21_review" />
+    <bpmn:sequenceFlow id="P21_f11" sourceRef="P21_review" targetRef="P21_review_ok" />
+    <bpmn:sequenceFlow id="P21_f12" sourceRef="P21_review_ok" targetRef="P21_review_ok_act" name="Não" />
+    <bpmn:sequenceFlow id="P21_f13" sourceRef="P21_review_ok_act" targetRef="P21_review_ok_stop" />
+    <bpmn:sequenceFlow id="P21_f14" sourceRef="P21_review_ok" targetRef="P21_merge" name="Sim" />
+    <bpmn:sequenceFlow id="P21_f15" sourceRef="P21_merge" targetRef="P21_eligible" />
+    <bpmn:sequenceFlow id="P21_f16" sourceRef="P21_eligible" targetRef="P21_eligible_act" name="Não" />
+    <bpmn:sequenceFlow id="P21_f17" sourceRef="P21_eligible_act" targetRef="P21_eligible_stop" />
+    <bpmn:sequenceFlow id="P21_f18" sourceRef="P21_eligible" targetRef="P21_end" name="Sim" />
+    <bpmn:sequenceFlow id="P21_f19" sourceRef="P21_ops_start" targetRef="P21_standing" />
+    <bpmn:sequenceFlow id="P21_f20" sourceRef="P21_standing_err" targetRef="P21_standing_stop" name="Falha, lock ou sandbox ausente" />
+    <bpmn:sequenceFlow id="P21_f21" sourceRef="P21_standing" targetRef="P21_retention" />
+    <bpmn:sequenceFlow id="P21_f22" sourceRef="P21_retention" targetRef="P21_ret_ok" />
+    <bpmn:sequenceFlow id="P21_f23" sourceRef="P21_ret_ok" targetRef="P21_ret_ok_act" name="Não" />
+    <bpmn:sequenceFlow id="P21_f24" sourceRef="P21_ret_ok_act" targetRef="P21_ret_ok_stop" />
+    <bpmn:sequenceFlow id="P21_f25" sourceRef="P21_ret_ok" targetRef="P21_ops_end" name="Sim" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_P21" name="P21 | ATUAL • Governança operacional do Harness de Agentes">
+    <bpmndi:BPMNPlane id="Plane_P21" bpmnElement="P21">
+      <bpmndi:BPMNShape id="DI_P21_start" bpmnElement="P21_start">
+        <dc:Bounds x="238" y="29" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="23" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_context" bpmnElement="P21_context">
+        <dc:Bounds x="122" y="130" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_context_err" bpmnElement="P21_context_err">
+        <dc:Bounds x="371" y="148" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_context_stop" bpmnElement="P21_context_stop">
+        <dc:Bounds x="768" y="147" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="141" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_sandbox" bpmnElement="P21_sandbox">
+        <dc:Bounds x="122" y="248" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_sandbox_err" bpmnElement="P21_sandbox_err">
+        <dc:Bounds x="371" y="266" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_sandbox_stop" bpmnElement="P21_sandbox_stop">
+        <dc:Bounds x="768" y="265" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="259" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_scope" bpmnElement="P21_scope">
+        <dc:Bounds x="122" y="366" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_scope_ok" bpmnElement="P21_scope_ok" isMarkerVisible="true">
+        <dc:Bounds x="231" y="494" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="495" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_scope_ok_act" bpmnElement="P21_scope_ok_act">
+        <dc:Bounds x="450" y="484" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_scope_ok_stop" bpmnElement="P21_scope_ok_stop">
+        <dc:Bounds x="768" y="501" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="495" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_gate" bpmnElement="P21_gate">
+        <dc:Bounds x="122" y="602" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_gate_err" bpmnElement="P21_gate_err">
+        <dc:Bounds x="371" y="620" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_gate_stop" bpmnElement="P21_gate_stop">
+        <dc:Bounds x="768" y="619" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="613" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_review" bpmnElement="P21_review">
+        <dc:Bounds x="122" y="720" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_review_ok" bpmnElement="P21_review_ok" isMarkerVisible="true">
+        <dc:Bounds x="231" y="848" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="849" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_review_ok_act" bpmnElement="P21_review_ok_act">
+        <dc:Bounds x="450" y="838" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_review_ok_stop" bpmnElement="P21_review_ok_stop">
+        <dc:Bounds x="768" y="855" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="849" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_merge" bpmnElement="P21_merge">
+        <dc:Bounds x="122" y="956" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_eligible" bpmnElement="P21_eligible" isMarkerVisible="true">
+        <dc:Bounds x="231" y="1084" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="1085" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_eligible_act" bpmnElement="P21_eligible_act">
+        <dc:Bounds x="450" y="1074" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_eligible_stop" bpmnElement="P21_eligible_stop">
+        <dc:Bounds x="768" y="1091" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1085" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_end" bpmnElement="P21_end">
+        <dc:Bounds x="238" y="1209" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1203" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_ops_start" bpmnElement="P21_ops_start">
+        <dc:Bounds x="238" y="1323" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1317" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_standing" bpmnElement="P21_standing">
+        <dc:Bounds x="122" y="1424" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_standing_err" bpmnElement="P21_standing_err">
+        <dc:Bounds x="371" y="1442" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_standing_stop" bpmnElement="P21_standing_stop">
+        <dc:Bounds x="768" y="1441" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1435" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_retention" bpmnElement="P21_retention">
+        <dc:Bounds x="122" y="1542" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_ret_ok" bpmnElement="P21_ret_ok" isMarkerVisible="true">
+        <dc:Bounds x="231" y="1670" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="1671" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_ret_ok_act" bpmnElement="P21_ret_ok_act">
+        <dc:Bounds x="450" y="1660" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_ret_ok_stop" bpmnElement="P21_ret_ok_stop">
+        <dc:Bounds x="768" y="1677" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1671" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P21_ops_end" bpmnElement="P21_ops_end">
+        <dc:Bounds x="238" y="1795" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1789" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_P21_f0" bpmnElement="P21_f0">
+        <di:waypoint x="254" y="61" />
+        <di:waypoint x="254" y="130" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P21_f1" bpmnElement="P21_f1">
+        <di:waypoint x="401" y="163" />
+        <di:waypoint x="768" y="163" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="133" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P21_f2" bpmnElement="P21_f2">
+        <di:waypoint x="254" y="196" />
+        <di:waypoint x="254" y="248" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P21_f3" bpmnElement="P21_f3">
+        <di:waypoint x="401" y="281" />
+        <di:waypoint x="768" y="281" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="251" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P21_f4" bpmnElement="P21_f4">
+        <di:waypoint x="254" y="314" />
+        <di:waypoint x="254" y="366" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P21_f5" bpmnElement="P21_f5">
+        <di:waypoint x="254" y="432" />
+        <di:waypoint x="254" y="494" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P21_f6" bpmnElement="P21_f6">
+        <di:waypoint x="277" y="517" />
+        <di:waypoint x="450" y="517" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="487" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P21_f7" bpmnElement="P21_f7">
+        <di:waypoint x="714" y="517" />
+        <di:waypoint x="768" y="517" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P21_f8" bpmnElement="P21_f8">
+        <di:waypoint x="254" y="540" />
+        <di:waypoint x="254" y="602" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="559" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P21_f9" bpmnElement="P21_f9">
+        <di:waypoint x="401" y="635" />
+        <di:waypoint x="768" y="635" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="605" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P21_f10" bpmnElement="P21_f10">
+        <di:waypoint x="254" y="668" />
+        <di:waypoint x="254" y="720" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P21_f11" bpmnElement="P21_f11">
+        <di:waypoint x="254" y="786" />
+        <di:waypoint x="254" y="848" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P21_f12" bpmnElement="P21_f12">
+        <di:waypoint x="277" y="871" />
+        <di:waypoint x="450" y="871" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="841" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P21_f13" bpmnElement="P21_f13">
+        <di:waypoint x="714" y="871" />
+        <di:waypoint x="768" y="871" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P21_f14" bpmnElement="P21_f14">
+        <di:waypoint x="254" y="894" />
+        <di:waypoint x="254" y="956" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="913" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P21_f15" bpmnElement="P21_f15">
+        <di:waypoint x="254" y="1022" />
+        <di:waypoint x="254" y="1084" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P21_f16" bpmnElement="P21_f16">
+        <di:waypoint x="277" y="1107" />
+        <di:waypoint x="450" y="1107" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="1077" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P21_f17" bpmnElement="P21_f17">
+        <di:waypoint x="714" y="1107" />
+        <di:waypoint x="768" y="1107" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P21_f18" bpmnElement="P21_f18">
+        <di:waypoint x="254" y="1130" />
+        <di:waypoint x="254" y="1209" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="1157" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P21_f19" bpmnElement="P21_f19">
+        <di:waypoint x="254" y="1355" />
+        <di:waypoint x="254" y="1424" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P21_f20" bpmnElement="P21_f20">
+        <di:waypoint x="401" y="1457" />
+        <di:waypoint x="768" y="1457" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="1427" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P21_f21" bpmnElement="P21_f21">
+        <di:waypoint x="254" y="1490" />
+        <di:waypoint x="254" y="1542" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P21_f22" bpmnElement="P21_f22">
+        <di:waypoint x="254" y="1608" />
+        <di:waypoint x="254" y="1670" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P21_f23" bpmnElement="P21_f23">
+        <di:waypoint x="277" y="1693" />
+        <di:waypoint x="450" y="1693" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="1663" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P21_f24" bpmnElement="P21_f24">
+        <di:waypoint x="714" y="1693" />
+        <di:waypoint x="768" y="1693" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P21_f25" bpmnElement="P21_f25">
+        <di:waypoint x="254" y="1716" />
+        <di:waypoint x="254" y="1795" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="1743" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

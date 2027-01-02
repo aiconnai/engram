@@ -102,10 +102,19 @@ pub fn list_memories_compact(
         }
     }
 
-    // Workspace filter
+    // Workspace filter (singular and/or plural)
     if let Some(ref workspace) = options.workspace {
         conditions.push("m.workspace = ?".to_string());
         params.push(Box::new(workspace.clone()));
+    }
+    if let Some(ref workspaces) = options.workspaces {
+        if !workspaces.is_empty() {
+            let placeholders: Vec<&str> = workspaces.iter().map(|_| "?").collect();
+            conditions.push(format!("m.workspace IN ({})", placeholders.join(", ")));
+            for ws in workspaces {
+                params.push(Box::new(ws.clone()));
+            }
+        }
     }
 
     // Tier filter

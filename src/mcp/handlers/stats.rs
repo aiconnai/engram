@@ -119,14 +119,79 @@ pub fn memory_soft_trim(ctx: &HandlerContext, params: Value) -> Value {
 }
 
 pub fn memory_list_compact(ctx: &HandlerContext, params: Value) -> Value {
+    use crate::mcp::error::ToolError;
     use crate::storage::list_memories_compact;
     use crate::types::ListOptions;
 
-    let options: ListOptions = serde_json::from_value(params.clone()).unwrap_or_default();
-    let preview_chars = params
-        .get("preview_chars")
-        .and_then(|v| v.as_u64())
-        .map(|v| v as usize);
+    if let Some(ws_val) = params.get("workspace") {
+        if !ws_val.is_null() && !ws_val.is_string() {
+            return ToolError::invalid_params("workspace must be a string").into_value();
+        }
+    }
+    if let Some(wss_val) = params.get("workspaces") {
+        if !wss_val.is_null()
+            && !wss_val
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty() && arr.iter().all(Value::is_string))
+        {
+            return ToolError::invalid_params("workspaces must be a non-empty array of strings")
+                .into_value();
+        }
+    }
+    if let Some(p) = ctx.principal.as_ref() {
+        if let Some(denial) = crate::mcp::permission::check_tool_authorization(
+            None,
+            "memory_list_compact",
+            &params,
+            Some(p),
+        ) {
+            return denial;
+        }
+    }
+
+    let mut options: ListOptions = match serde_json::from_value(params.clone()) {
+        Ok(opts) => opts,
+        Err(e) => return ToolError::invalid_params(e.to_string()).into_value(),
+    };
+    if let Some(raw_ws) = options.workspace.take() {
+        match crate::types::normalize_workspace(&raw_ws) {
+            Ok(norm) => options.workspace = Some(norm),
+            Err(e) => return ToolError::invalid_params(e.to_string()).into_value(),
+        }
+    }
+    if let Some(raw_list) = options.workspaces.take() {
+        let mut normalized = Vec::with_capacity(raw_list.len());
+        for raw_ws in raw_list {
+            match crate::types::normalize_workspace(&raw_ws) {
+                Ok(norm) => normalized.push(norm),
+                Err(e) => return ToolError::invalid_params(e.to_string()).into_value(),
+            }
+        }
+        options.workspaces = Some(normalized);
+    }
+    if let Some(p) = ctx.principal.as_ref() {
+        if !crate::mcp::permission::allows_all_workspaces(p) {
+            let has_scope = options.workspace.is_some()
+                || options
+                    .workspaces
+                    .as_ref()
+                    .is_some_and(|list| !list.is_empty());
+            if !has_scope {
+                return crate::mcp::permission::workspace_claim_denied("memory_list_compact", p);
+            }
+        }
+    }
+
+    let preview_chars = match params.get("preview_chars") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64() {
+            Some(n) => Some(n as usize),
+            None => {
+                return ToolError::invalid_params("preview_chars must be a non-negative integer")
+                    .into_value();
+            }
+        },
+    };
 
     ctx.storage
         .with_connection(|conn| {
@@ -136,7 +201,7 @@ pub fn memory_list_compact(ctx: &HandlerContext, params: Value) -> Value {
                 "memories": memories
             }))
         })
-        .unwrap_or_else(|e| json!({"error": e.to_string()}))
+        .unwrap_or_else(|e| ToolError::from(e).into_value())
 }
 
 pub fn memory_content_stats(ctx: &HandlerContext, params: Value) -> Value {

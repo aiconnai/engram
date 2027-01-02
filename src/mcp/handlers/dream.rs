@@ -26,7 +26,15 @@ use serde_json::{json, Value};
 
 /// Manually trigger an Autonomous Dream Phase consolidation pass.
 pub fn dream_run_now(ctx: &HandlerContext, params: Value) -> Value {
-    let workspace = params.get("workspace").and_then(|v| v.as_str());
+    let workspace = match crate::mcp::permission::authorize_effective_workspace(
+        "dream_run_now",
+        &params,
+        ctx.principal.as_ref(),
+        "workspace",
+    ) {
+        Ok(ws) => ws,
+        Err(denial) => return denial,
+    };
     let dry_run = params
         .get("dry_run")
         .and_then(|v| v.as_bool())
@@ -43,7 +51,7 @@ pub fn dream_run_now(ctx: &HandlerContext, params: Value) -> Value {
         ..Default::default()
     };
 
-    if let Some(ws) = workspace {
+    if let Some(ws) = workspace.as_deref() {
         match DreamPipeline::run_workspace(&ctx.storage, ws, &pipeline_config) {
             Ok(result) => json!({
                 "status": "success",
@@ -60,9 +68,14 @@ pub fn dream_run_now(ctx: &HandlerContext, params: Value) -> Value {
         match DreamPipeline::run_all(&ctx.storage, &pipeline_config) {
             Ok(pipeline_result) => {
                 let legacy_config = DreamConfig::default();
-                let legacy_report = run_once_all(&ctx.storage, &legacy_config);
+                let legacy_report = if dry_run {
+                    crate::dream::run_once_all_dry_run(&ctx.storage, &legacy_config)
+                } else {
+                    run_once_all(&ctx.storage, &legacy_config)
+                };
                 json!({
                     "status": "success",
+                    "dry_run": dry_run,
                     "report": legacy_report,
                     "consolidation": pipeline_result
                 })
@@ -77,15 +90,20 @@ pub fn dream_run_now(ctx: &HandlerContext, params: Value) -> Value {
 
 /// Retrieve metrics and status of dream consolidation.
 pub fn dream_consolidation_status(ctx: &HandlerContext, params: Value) -> Value {
-    let workspace = params
-        .get("workspace")
-        .and_then(|v| v.as_str())
-        .unwrap_or("default");
+    let workspace = match crate::mcp::permission::authorize_defaulted_workspace(
+        "dream_consolidation_status",
+        &params,
+        ctx.principal.as_ref(),
+        "workspace",
+    ) {
+        Ok(ws) => ws,
+        Err(denial) => return denial,
+    };
 
     match ctx.storage.with_connection(|conn| {
         let active_count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM memories WHERE workspace = ?1 AND lifecycle_state = 'active'",
-            params![workspace],
+            params![workspace.as_str()],
             |r| r.get(0),
         )?;
         let archived_count: i64 = conn.query_row(
@@ -104,7 +122,13 @@ pub fn dream_consolidation_status(ctx: &HandlerContext, params: Value) -> Value 
             |r| r.get(0),
         )?;
         let coactivation_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM coactivation_edges", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM coactivation_edges
+                 WHERE from_id IN (SELECT id FROM memories WHERE workspace = ?1)
+                   AND to_id IN (SELECT id FROM memories WHERE workspace = ?1)",
+                params![workspace.as_str()],
+                |r| r.get(0),
+            )
             .unwrap_or(0);
 
         Ok(json!({
@@ -126,12 +150,17 @@ pub fn dream_consolidation_status(ctx: &HandlerContext, params: Value) -> Value 
 
 /// Retrieve actionable distilled insights, procedural rules, and thematic summaries.
 pub fn dream_insights(ctx: &HandlerContext, params: Value) -> Value {
-    let workspace = params
-        .get("workspace")
-        .and_then(|v| v.as_str())
-        .unwrap_or("default");
+    let workspace = match crate::mcp::permission::authorize_defaulted_workspace(
+        "dream_insights",
+        &params,
+        ctx.principal.as_ref(),
+        "workspace",
+    ) {
+        Ok(ws) => ws,
+        Err(denial) => return denial,
+    };
 
-    match DreamPipeline::get_insights(&ctx.storage, workspace) {
+    match DreamPipeline::get_insights(&ctx.storage, &workspace) {
         Ok(insights) => json!({
             "status": "success",
             "insights": insights
@@ -145,11 +174,15 @@ pub fn dream_insights(ctx: &HandlerContext, params: Value) -> Value {
 
 /// Create a reviewable dream snapshot job and optionally run it immediately.
 pub fn dream_create(ctx: &HandlerContext, params: Value) -> Value {
-    let workspace = params
-        .get("workspace")
-        .and_then(|v| v.as_str())
-        .unwrap_or("default")
-        .to_string();
+    let workspace = match crate::mcp::permission::authorize_defaulted_workspace(
+        "dream_create",
+        &params,
+        ctx.principal.as_ref(),
+        "workspace",
+    ) {
+        Ok(ws) => ws,
+        Err(denial) => return denial,
+    };
     let run = params.get("run").and_then(|v| v.as_bool()).unwrap_or(true);
 
     if run {
@@ -216,11 +249,19 @@ pub fn dream_get(ctx: &HandlerContext, params: Value) -> Value {
 }
 
 pub fn dream_list(ctx: &HandlerContext, params: Value) -> Value {
-    let workspace = params.get("workspace").and_then(|v| v.as_str());
+    let workspace = match crate::mcp::permission::authorize_effective_workspace(
+        "dream_list",
+        &params,
+        ctx.principal.as_ref(),
+        "workspace",
+    ) {
+        Ok(ws) => ws,
+        Err(denial) => return denial,
+    };
     let status = params.get("status").and_then(|v| v.as_str());
     let limit = params.get("limit").and_then(|v| v.as_i64());
     ctx.storage
-        .with_connection(|conn| list_dream_jobs(conn, workspace, status, limit))
+        .with_connection(|conn| list_dream_jobs(conn, workspace.as_deref(), status, limit))
         .map(|jobs| json!({"jobs": jobs, "count": jobs.len()}))
         .unwrap_or_else(|e| ToolError::from(e).into_value())
 }
@@ -248,12 +289,22 @@ pub fn dream_archive(ctx: &HandlerContext, params: Value) -> Value {
 }
 
 pub fn dream_candidates_list(ctx: &HandlerContext, params: Value) -> Value {
-    let workspace = params.get("workspace").and_then(|v| v.as_str());
+    let workspace = match crate::mcp::permission::authorize_effective_workspace(
+        "dream_candidates_list",
+        &params,
+        ctx.principal.as_ref(),
+        "workspace",
+    ) {
+        Ok(ws) => ws,
+        Err(denial) => return denial,
+    };
     let job_id = params.get("job_id").and_then(|v| v.as_str());
     let review_state = params.get("review_state").and_then(|v| v.as_str());
     let limit = params.get("limit").and_then(|v| v.as_i64());
     ctx.storage
-        .with_connection(|conn| list_dream_candidates(conn, workspace, job_id, review_state, limit))
+        .with_connection(|conn| {
+            list_dream_candidates(conn, workspace.as_deref(), job_id, review_state, limit)
+        })
         .map(|candidates| json!({"candidates": candidates, "count": candidates.len()}))
         .unwrap_or_else(|e| json!({"error": e.to_string()}))
 }

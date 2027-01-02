@@ -49,6 +49,7 @@
 
 pub mod builder;
 pub mod crypto;
+pub(crate) mod fs_safe;
 pub mod loader;
 pub mod types;
 

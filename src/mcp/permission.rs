@@ -336,6 +336,63 @@ pub fn permission_denial_for_principal(
     principal_denial_for_call(tool_name, &Value::Null, principal, requested_workspace)
 }
 
+/// Resolve and authorize the effective optional workspace consumed by a handler.
+///
+/// Ensures that the workspace actually executed by the handler (including `None`
+/// meaning all-workspaces) is explicitly authorized for `principal`, preventing
+/// authorization bypasses where an alternative field (e.g. `filters.workspace`)
+/// passed dispatcher pre-checks while the handler fell back to all workspaces.
+pub(crate) fn authorize_effective_workspace(
+    tool_name: &str,
+    params: &Value,
+    principal: Option<&TransportPrincipal>,
+    field_name: &str,
+) -> std::result::Result<Option<String>, Value> {
+    let normalized = match params.get(field_name) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(ws)) => match crate::types::normalize_workspace(ws) {
+            Ok(norm) => Some(norm),
+            Err(e) => return Err(json!({"error": format!("Invalid {field_name}: {e}")})),
+        },
+        Some(_) => return Err(json!({"error": format!("{field_name} must be a string")})),
+    };
+    if let Some(p) = principal {
+        if normalized.is_none()
+            && matches!(p, crate::auth::TransportPrincipal::AnonymousLoopback(_))
+        {
+            return Err(workspace_claim_denied(tool_name, p));
+        }
+        if let Some(denial) = principal_denial_for_call(tool_name, params, p, normalized.as_deref())
+        {
+            return Err(denial);
+        }
+    }
+    Ok(normalized)
+}
+
+/// Resolve and authorize an effective workspace that defaults to `"default"` when omitted.
+pub(crate) fn authorize_defaulted_workspace(
+    tool_name: &str,
+    params: &Value,
+    principal: Option<&TransportPrincipal>,
+    field_name: &str,
+) -> std::result::Result<String, Value> {
+    let effective = match params.get(field_name) {
+        None | Some(Value::Null) => "default".to_string(),
+        Some(Value::String(ws)) => match crate::types::normalize_workspace(ws) {
+            Ok(norm) => norm,
+            Err(e) => return Err(json!({"error": format!("Invalid {field_name}: {e}")})),
+        },
+        Some(_) => return Err(json!({"error": format!("{field_name} must be a string")})),
+    };
+    if let Some(p) = principal {
+        if let Some(denial) = principal_denial_for_call(tool_name, params, p, Some(&effective)) {
+            return Err(denial);
+        }
+    }
+    Ok(effective)
+}
+
 fn principal_denial_for_call(
     tool_name: &str,
     params: &Value,
@@ -766,9 +823,40 @@ fn argument_views(params: &Value) -> Vec<&serde_json::Map<String, Value>> {
     params.as_object().into_iter().collect()
 }
 
-/// Every workspace `params` claims for `tool_name`: the top-level `workspace`
-/// and `workspaces`, `filters.workspace`, and the `workspace` of each item of
-/// the tool's batch arrays (see
+/// Whether `tool_name` actually parses and enforces `filters.workspace`.
+///
+/// Only these context-assembly tools honor `filters.workspace`; for all other
+/// tools a supplied `filters.workspace` is still validated against the
+/// principal's allowed workspaces (so disallowed values are denied), but it
+/// never satisfies the required workspace claim.
+fn tool_honors_filters_workspace(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "memory_build_context" | "memory_get_injection_prompt" | "memory_prepare_context"
+    )
+}
+
+/// Whether `tool_name` actually parses and enforces the plural `workspaces` array.
+///
+/// For all other tools, any supplied `workspaces` array is still validated
+/// against the principal's allowed workspaces (so disallowed values are denied),
+/// but it never satisfies the required workspace claim.
+fn tool_honors_plural_workspaces(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "memory_search"
+            | "memory_search_compact"
+            | "memory_list"
+            | "memory_build_context"
+            | "memory_get_injection_prompt"
+            | "memory_prepare_context"
+    )
+}
+
+/// Every workspace `params` claims for `tool_name`: the top-level `workspace`,
+/// `workspaces` (only for tools that enforce plural workspace filtering),
+/// `filters.workspace` (only for tools that honor it), and the `workspace` of
+/// each item of the tool's batch arrays (see
 /// [`workspace_item_arrays`](crate::mcp::workspace_guard::workspace_item_arrays)).
 pub(crate) fn requested_workspaces<'a>(tool_name: &str, params: &'a Value) -> Vec<&'a str> {
     let mut workspaces = Vec::new();
@@ -776,18 +864,22 @@ pub(crate) fn requested_workspaces<'a>(tool_name: &str, params: &'a Value) -> Ve
         if let Some(Value::String(ws)) = object.get("workspace") {
             workspaces.push(ws.as_str());
         }
-        if let Some(Value::Array(items)) = object.get("workspaces") {
-            if !items.is_empty() && items.iter().all(Value::is_string) {
-                for item in items {
-                    if let Value::String(ws) = item {
-                        workspaces.push(ws.as_str());
+        if tool_honors_plural_workspaces(tool_name) {
+            if let Some(Value::Array(items)) = object.get("workspaces") {
+                if !items.is_empty() && items.iter().all(Value::is_string) {
+                    for item in items {
+                        if let Value::String(ws) = item {
+                            workspaces.push(ws.as_str());
+                        }
                     }
                 }
             }
         }
-        if let Some(filters) = object.get("filters").and_then(Value::as_object) {
-            if let Some(Value::String(ws)) = filters.get("workspace") {
-                workspaces.push(ws.as_str());
+        if tool_honors_filters_workspace(tool_name) {
+            if let Some(filters) = object.get("filters").and_then(Value::as_object) {
+                if let Some(Value::String(ws)) = filters.get("workspace") {
+                    workspaces.push(ws.as_str());
+                }
             }
         }
         for item in batch_items(tool_name, object) {
@@ -844,14 +936,34 @@ fn object_has_disallowed_workspace_claim(
     if let Some(wss) = object.get("workspaces") {
         match wss {
             Value::Null => {}
-            Value::Array(items) if !items.is_empty() && items.iter().all(Value::is_string) => {}
+            Value::Array(items) if !items.is_empty() && items.iter().all(Value::is_string) => {
+                for item in items {
+                    if let Value::String(raw) = item {
+                        let allowed = crate::types::normalize_workspace(raw)
+                            .map(|norm| principal.allows_workspace(Some(&norm)))
+                            .unwrap_or(false);
+                        if !allowed {
+                            return true;
+                        }
+                    }
+                }
+            }
             _ => return true,
         }
     }
     if let Some(filters) = object.get("filters").and_then(Value::as_object) {
         if let Some(ws) = filters.get("workspace") {
-            if !ws.is_null() && !ws.is_string() {
-                return true;
+            match ws {
+                Value::Null => {}
+                Value::String(raw) => {
+                    let allowed = crate::types::normalize_workspace(raw)
+                        .map(|norm| principal.allows_workspace(Some(&norm)))
+                        .unwrap_or(false);
+                    if !allowed {
+                        return true;
+                    }
+                }
+                _ => return true,
             }
         }
     }

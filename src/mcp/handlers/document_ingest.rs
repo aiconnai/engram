@@ -46,28 +46,39 @@ pub fn ingest_document(ctx: &HandlerContext, params: Value) -> Value {
     }
 
     let ingestor = DocumentIngestor::new(&ctx.storage);
-    match ingestor.ingest_file(&input.path, config) {
-        Ok(result) => {
-            // Phase L: best-effort attestation for the ingested document.
+    match ingestor.ingest_file_with_bytes(&input.path, config) {
+        Ok((result, consumed_bytes)) => {
+            // Phase L: best-effort attestation bound directly to the exact bytes
+            // consumed during ingestion (never reopens the pathname).
             #[cfg(feature = "attestation")]
             {
+                use crate::attestation::chain::MAX_DOCUMENT_BYTES;
                 use crate::attestation::AttestationChain;
                 let chain = AttestationChain::new(ctx.storage.clone());
                 let doc_name = std::path::Path::new(&input.path)
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| input.path.clone());
-                // Read file bytes for attestation (best-effort — skip on I/O error).
-                if let Ok(bytes) = std::fs::read(&input.path) {
-                    if let Err(e) = chain.log_document(&bytes, &doc_name, None, &[], None) {
+                if consumed_bytes.len() <= MAX_DOCUMENT_BYTES {
+                    if let Err(e) = chain.log_document(&consumed_bytes, &doc_name, None, &[], None)
+                    {
                         tracing::warn!(
                             document = %crate::observability::redact::opaque(&doc_name),
                             error = %crate::observability::redact::redacted(&e),
                             "Attestation hook (ingest_document): failed to log document"
                         );
                     }
+                } else {
+                    tracing::warn!(
+                        document = %crate::observability::redact::opaque(&doc_name),
+                        bytes = consumed_bytes.len(),
+                        max_bytes = MAX_DOCUMENT_BYTES,
+                        "Attestation hook (ingest_document): skipped oversized document"
+                    );
                 }
             }
+            #[cfg(not(feature = "attestation"))]
+            let _ = consumed_bytes;
             json!(result)
         }
         Err(e) => json!({"error": e.to_string()}),

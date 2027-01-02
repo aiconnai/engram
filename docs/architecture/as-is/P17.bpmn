@@ -1,0 +1,404 @@
+<?xml version='1.0' encoding='utf-8'?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Defs_P17" targetNamespace="https://aiconnai.com/engram/bpmn/P17" exporter="Engram | BPMN 2.0.2">
+  <bpmn:process id="P17" name="P17 | ATUAL • Evolução agêntica, política, compressão e roteamento" isExecutable="false">
+    <bpmn:documentation>AS-IS • O subcomando engram-agent run e o handler memory_agent_metrics executam o ciclo síncrono observe→decide→act (MemoryAgent::tick) usando MemoryGardener em dry_run e GapDetector, limitando ações a max_actions_per_cycle sem mutar SQLite diretamente; já o subcomando engram-agent garden (sem --preview) chama MemoryGardener::garden diretamente sobre SQLite sem StorageLock. Extração de entidades, fatos SPO, análise emocional e UpdateDetector::detect_updates classificam candidatos acima de MIN_CONFIDENCE (0,3) sem autoaplicação; apply_update grava alterações de conteúdo, arquivamento ou tag needs-review, com log separado via create_update_log. Ferramentas em ID_SCOPED_TOOLS e memory_compress_aaak por memory_id exigem autorização do workspace persistido; memory_lifecycle_update com action=decay decai apenas um ID e exige workspace coincidente, enquanto memory_decay opera por workspace com dry_run padrão verdadeiro e recusa apply acima de 1000 memórias elegíveis, preservando lifecycle_state. Compressão semântica (SemanticCompressor) preserva tokens técnicos sem alterar a memória canônica; AAAK é seguro para Unicode (Invariante #28) e cai para [AAAK:v1:verbatim] no modo Lossless se a substituição não reverter exatamente. ModelRouter::resolve e inspect_model_routing resolvem rotas offline sem rede (Invariante #34), reportando FeatureDisabled, MissingSecret ou Unavailable com fallback_used=false (e neural_rerank placeholder como indisponível). memory_digest é somente leitura (llm_used=false) e retém context_build_bundle para principais restritos; memory_council consulta serviço HTTP via try_validated_client (DestinationPolicy::AllowLocalBlockMetadata, .no_proxy(), redirect::Policy::none(), ValidatedDnsResolver, timeout limitado 1–300s e leitura limitada de corpo) com persistência opcional em Checkpoint. Evidência por elemento em ../rastreabilidade.md.</bpmn:documentation>
+    <bpmn:startEvent id="P17_start" name="Ciclo agêntico, política ou atualização">
+      <bpmn:outgoing>P17_f0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P17_agent_tick" name="Executar ciclo observe→decide→act sem gravar">
+      <bpmn:incoming>P17_f0</bpmn:incoming>
+      <bpmn:outgoing>P17_f2</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P17_agent_tick_err" attachedToRef="P17_agent_tick" cancelActivity="true">
+      <bpmn:outgoing>P17_f1</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P17_agent_tick_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P17_agent_tick_stop" name="Falha no ciclo do agente">
+      <bpmn:incoming>P17_f1</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P17_extract" name="Extrair entidades, fatos, emoção e conflitos">
+      <bpmn:incoming>P17_f2</bpmn:incoming>
+      <bpmn:outgoing>P17_f3</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P17_id_scope" name="ID e workspace permitidos?" gatewayDirection="Diverging" default="P17_f4">
+      <bpmn:incoming>P17_f3</bpmn:incoming>
+      <bpmn:outgoing>P17_f4</bpmn:outgoing>
+      <bpmn:outgoing>P17_f6</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P17_id_scope_act" name="Recusar ID estrangeiro ou workspace divergente">
+      <bpmn:incoming>P17_f4</bpmn:incoming>
+      <bpmn:outgoing>P17_f5</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P17_id_scope_stop" name="Acesso negado sem mutação">
+      <bpmn:incoming>P17_f5</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P17_policy_score" name="Calcular política heuristic-v1 ou saliência">
+      <bpmn:incoming>P17_f6</bpmn:incoming>
+      <bpmn:outgoing>P17_f7</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P17_decay_limit" name="Decay dentro de 1000 memórias?" gatewayDirection="Diverging" default="P17_f8">
+      <bpmn:incoming>P17_f7</bpmn:incoming>
+      <bpmn:outgoing>P17_f8</bpmn:outgoing>
+      <bpmn:outgoing>P17_f10</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P17_decay_limit_act" name="Recusar apply excedente antes de gravar">
+      <bpmn:incoming>P17_f8</bpmn:incoming>
+      <bpmn:outgoing>P17_f9</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P17_decay_limit_stop" name="Recusa por limite síncrono">
+      <bpmn:incoming>P17_f9</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P17_apply_update" name="Gravar política conservadora ou aplicar atualização">
+      <bpmn:incoming>P17_f10</bpmn:incoming>
+      <bpmn:outgoing>P17_f12</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P17_apply_update_err" attachedToRef="P17_apply_update" cancelActivity="true">
+      <bpmn:outgoing>P17_f11</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P17_apply_update_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P17_apply_update_stop" name="Mutação revertida">
+      <bpmn:incoming>P17_f11</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P17_end" name="Ações decididas, política ou atualização concluída">
+      <bpmn:incoming>P17_f12</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P17_route_start" name="Compressão, roteamento, digest ou conselho">
+      <bpmn:outgoing>P17_f13</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P17_compress" name="Comprimir texto por semântica ou AAAK Unicode-safe">
+      <bpmn:incoming>P17_f13</bpmn:incoming>
+      <bpmn:outgoing>P17_f14</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P17_route" name="Resolver rota de modelo offline (RFC 0011)">
+      <bpmn:incoming>P17_f14</bpmn:incoming>
+      <bpmn:outgoing>P17_f15</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P17_route_ok" name="Feature ativa e segredo presente?" gatewayDirection="Diverging" default="P17_f16">
+      <bpmn:incoming>P17_f15</bpmn:incoming>
+      <bpmn:outgoing>P17_f16</bpmn:outgoing>
+      <bpmn:outgoing>P17_f18</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P17_route_ok_act" name="Reportar indisponibilidade sem fallback silencioso">
+      <bpmn:incoming>P17_f16</bpmn:incoming>
+      <bpmn:outgoing>P17_f17</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P17_route_ok_stop" name="Rota indisponível sem substituição">
+      <bpmn:incoming>P17_f17</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:exclusiveGateway id="P17_digest_scope" name="Contexto operacional permitido?" gatewayDirection="Diverging" default="P17_f19">
+      <bpmn:incoming>P17_f18</bpmn:incoming>
+      <bpmn:outgoing>P17_f19</bpmn:outgoing>
+      <bpmn:outgoing>P17_f21</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P17_digest_scope_act" name="Reter context_build_bundle e manter digest">
+      <bpmn:incoming>P17_f19</bpmn:incoming>
+      <bpmn:outgoing>P17_f20</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P17_digest_scope_stop" name="Digest sem contexto operacional">
+      <bpmn:incoming>P17_f20</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P17_synth_council" name="Montar digest, sintetizar sobreposição ou consultar conselho">
+      <bpmn:incoming>P17_f21</bpmn:incoming>
+      <bpmn:outgoing>P17_f23</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P17_synth_council_err" attachedToRef="P17_synth_council" cancelActivity="true">
+      <bpmn:outgoing>P17_f22</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P17_synth_council_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P17_synth_council_stop" name="Falha no digest ou conselho">
+      <bpmn:incoming>P17_f22</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P17_route_end" name="Saída comprimida, rota, digest ou veredito entregue">
+      <bpmn:incoming>P17_f23</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="P17_f0" sourceRef="P17_start" targetRef="P17_agent_tick" />
+    <bpmn:sequenceFlow id="P17_f1" sourceRef="P17_agent_tick_err" targetRef="P17_agent_tick_stop" name="Erro SQLite" />
+    <bpmn:sequenceFlow id="P17_f2" sourceRef="P17_agent_tick" targetRef="P17_extract" />
+    <bpmn:sequenceFlow id="P17_f3" sourceRef="P17_extract" targetRef="P17_id_scope" />
+    <bpmn:sequenceFlow id="P17_f4" sourceRef="P17_id_scope" targetRef="P17_id_scope_act" name="Não" />
+    <bpmn:sequenceFlow id="P17_f5" sourceRef="P17_id_scope_act" targetRef="P17_id_scope_stop" />
+    <bpmn:sequenceFlow id="P17_f6" sourceRef="P17_id_scope" targetRef="P17_policy_score" name="Sim" />
+    <bpmn:sequenceFlow id="P17_f7" sourceRef="P17_policy_score" targetRef="P17_decay_limit" />
+    <bpmn:sequenceFlow id="P17_f8" sourceRef="P17_decay_limit" targetRef="P17_decay_limit_act" name="Não" />
+    <bpmn:sequenceFlow id="P17_f9" sourceRef="P17_decay_limit_act" targetRef="P17_decay_limit_stop" />
+    <bpmn:sequenceFlow id="P17_f10" sourceRef="P17_decay_limit" targetRef="P17_apply_update" name="Sim" />
+    <bpmn:sequenceFlow id="P17_f11" sourceRef="P17_apply_update_err" targetRef="P17_apply_update_stop" name="Falha na transação" />
+    <bpmn:sequenceFlow id="P17_f12" sourceRef="P17_apply_update" targetRef="P17_end" />
+    <bpmn:sequenceFlow id="P17_f13" sourceRef="P17_route_start" targetRef="P17_compress" />
+    <bpmn:sequenceFlow id="P17_f14" sourceRef="P17_compress" targetRef="P17_route" />
+    <bpmn:sequenceFlow id="P17_f15" sourceRef="P17_route" targetRef="P17_route_ok" />
+    <bpmn:sequenceFlow id="P17_f16" sourceRef="P17_route_ok" targetRef="P17_route_ok_act" name="Não" />
+    <bpmn:sequenceFlow id="P17_f17" sourceRef="P17_route_ok_act" targetRef="P17_route_ok_stop" />
+    <bpmn:sequenceFlow id="P17_f18" sourceRef="P17_route_ok" targetRef="P17_digest_scope" name="Sim" />
+    <bpmn:sequenceFlow id="P17_f19" sourceRef="P17_digest_scope" targetRef="P17_digest_scope_act" name="Não" />
+    <bpmn:sequenceFlow id="P17_f20" sourceRef="P17_digest_scope_act" targetRef="P17_digest_scope_stop" />
+    <bpmn:sequenceFlow id="P17_f21" sourceRef="P17_digest_scope" targetRef="P17_synth_council" name="Sim" />
+    <bpmn:sequenceFlow id="P17_f22" sourceRef="P17_synth_council_err" targetRef="P17_synth_council_stop" name="Entrada ou HTTP inválido" />
+    <bpmn:sequenceFlow id="P17_f23" sourceRef="P17_synth_council" targetRef="P17_route_end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_P17" name="P17 | ATUAL • Evolução agêntica, política, compressão e roteamento">
+    <bpmndi:BPMNPlane id="Plane_P17" bpmnElement="P17">
+      <bpmndi:BPMNShape id="DI_P17_start" bpmnElement="P17_start">
+        <dc:Bounds x="238" y="29" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="23" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_agent_tick" bpmnElement="P17_agent_tick">
+        <dc:Bounds x="122" y="130" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_agent_tick_err" bpmnElement="P17_agent_tick_err">
+        <dc:Bounds x="371" y="148" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_agent_tick_stop" bpmnElement="P17_agent_tick_stop">
+        <dc:Bounds x="768" y="147" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="141" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_extract" bpmnElement="P17_extract">
+        <dc:Bounds x="122" y="248" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_id_scope" bpmnElement="P17_id_scope" isMarkerVisible="true">
+        <dc:Bounds x="231" y="376" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="377" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_id_scope_act" bpmnElement="P17_id_scope_act">
+        <dc:Bounds x="450" y="366" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_id_scope_stop" bpmnElement="P17_id_scope_stop">
+        <dc:Bounds x="768" y="383" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="377" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_policy_score" bpmnElement="P17_policy_score">
+        <dc:Bounds x="122" y="484" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_decay_limit" bpmnElement="P17_decay_limit" isMarkerVisible="true">
+        <dc:Bounds x="231" y="612" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="613" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_decay_limit_act" bpmnElement="P17_decay_limit_act">
+        <dc:Bounds x="450" y="602" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_decay_limit_stop" bpmnElement="P17_decay_limit_stop">
+        <dc:Bounds x="768" y="619" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="613" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_apply_update" bpmnElement="P17_apply_update">
+        <dc:Bounds x="122" y="720" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_apply_update_err" bpmnElement="P17_apply_update_err">
+        <dc:Bounds x="371" y="738" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_apply_update_stop" bpmnElement="P17_apply_update_stop">
+        <dc:Bounds x="768" y="737" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="731" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_end" bpmnElement="P17_end">
+        <dc:Bounds x="238" y="855" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="849" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_route_start" bpmnElement="P17_route_start">
+        <dc:Bounds x="238" y="969" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="963" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_compress" bpmnElement="P17_compress">
+        <dc:Bounds x="122" y="1070" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_route" bpmnElement="P17_route">
+        <dc:Bounds x="122" y="1188" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_route_ok" bpmnElement="P17_route_ok" isMarkerVisible="true">
+        <dc:Bounds x="231" y="1316" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="1317" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_route_ok_act" bpmnElement="P17_route_ok_act">
+        <dc:Bounds x="450" y="1306" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_route_ok_stop" bpmnElement="P17_route_ok_stop">
+        <dc:Bounds x="768" y="1323" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1317" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_digest_scope" bpmnElement="P17_digest_scope" isMarkerVisible="true">
+        <dc:Bounds x="231" y="1434" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="1435" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_digest_scope_act" bpmnElement="P17_digest_scope_act">
+        <dc:Bounds x="450" y="1424" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_digest_scope_stop" bpmnElement="P17_digest_scope_stop">
+        <dc:Bounds x="768" y="1441" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1435" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_synth_council" bpmnElement="P17_synth_council">
+        <dc:Bounds x="122" y="1542" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_synth_council_err" bpmnElement="P17_synth_council_err">
+        <dc:Bounds x="371" y="1560" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_synth_council_stop" bpmnElement="P17_synth_council_stop">
+        <dc:Bounds x="768" y="1559" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1553" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P17_route_end" bpmnElement="P17_route_end">
+        <dc:Bounds x="238" y="1677" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1671" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_P17_f0" bpmnElement="P17_f0">
+        <di:waypoint x="254" y="61" />
+        <di:waypoint x="254" y="130" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P17_f1" bpmnElement="P17_f1">
+        <di:waypoint x="401" y="163" />
+        <di:waypoint x="768" y="163" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="133" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P17_f2" bpmnElement="P17_f2">
+        <di:waypoint x="254" y="196" />
+        <di:waypoint x="254" y="248" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P17_f3" bpmnElement="P17_f3">
+        <di:waypoint x="254" y="314" />
+        <di:waypoint x="254" y="376" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P17_f4" bpmnElement="P17_f4">
+        <di:waypoint x="277" y="399" />
+        <di:waypoint x="450" y="399" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="369" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P17_f5" bpmnElement="P17_f5">
+        <di:waypoint x="714" y="399" />
+        <di:waypoint x="768" y="399" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P17_f6" bpmnElement="P17_f6">
+        <di:waypoint x="254" y="422" />
+        <di:waypoint x="254" y="484" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="441" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P17_f7" bpmnElement="P17_f7">
+        <di:waypoint x="254" y="550" />
+        <di:waypoint x="254" y="612" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P17_f8" bpmnElement="P17_f8">
+        <di:waypoint x="277" y="635" />
+        <di:waypoint x="450" y="635" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="605" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P17_f9" bpmnElement="P17_f9">
+        <di:waypoint x="714" y="635" />
+        <di:waypoint x="768" y="635" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P17_f10" bpmnElement="P17_f10">
+        <di:waypoint x="254" y="658" />
+        <di:waypoint x="254" y="720" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="677" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P17_f11" bpmnElement="P17_f11">
+        <di:waypoint x="401" y="753" />
+        <di:waypoint x="768" y="753" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="723" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P17_f12" bpmnElement="P17_f12">
+        <di:waypoint x="254" y="786" />
+        <di:waypoint x="254" y="855" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P17_f13" bpmnElement="P17_f13">
+        <di:waypoint x="254" y="1001" />
+        <di:waypoint x="254" y="1070" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P17_f14" bpmnElement="P17_f14">
+        <di:waypoint x="254" y="1136" />
+        <di:waypoint x="254" y="1188" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P17_f15" bpmnElement="P17_f15">
+        <di:waypoint x="254" y="1254" />
+        <di:waypoint x="254" y="1316" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P17_f16" bpmnElement="P17_f16">
+        <di:waypoint x="277" y="1339" />
+        <di:waypoint x="450" y="1339" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="1309" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P17_f17" bpmnElement="P17_f17">
+        <di:waypoint x="714" y="1339" />
+        <di:waypoint x="768" y="1339" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P17_f18" bpmnElement="P17_f18">
+        <di:waypoint x="254" y="1362" />
+        <di:waypoint x="254" y="1434" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="1386" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P17_f19" bpmnElement="P17_f19">
+        <di:waypoint x="277" y="1457" />
+        <di:waypoint x="450" y="1457" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="1427" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P17_f20" bpmnElement="P17_f20">
+        <di:waypoint x="714" y="1457" />
+        <di:waypoint x="768" y="1457" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P17_f21" bpmnElement="P17_f21">
+        <di:waypoint x="254" y="1480" />
+        <di:waypoint x="254" y="1542" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="1499" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P17_f22" bpmnElement="P17_f22">
+        <di:waypoint x="401" y="1575" />
+        <di:waypoint x="768" y="1575" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="1545" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P17_f23" bpmnElement="P17_f23">
+        <di:waypoint x="254" y="1608" />
+        <di:waypoint x="254" y="1677" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

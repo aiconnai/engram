@@ -39,7 +39,25 @@ pub(crate) fn create_memory_with_outcome(
 
 /// Check the persisted duplicate before returning its contents or ID, or
 /// changing it. The caller holds the same transaction through the decision.
+///
+/// Wrapped in `with_memory_savepoint` so callers that catch a per-item error
+/// inside a larger transaction (such as batch/archive loops) never commit a
+/// partial memory row without its tags, embedding job, version, or sync event.
 pub(crate) fn create_memory_guarded(
+    conn: &Connection,
+    input: &CreateMemoryInput,
+    authorize: impl FnOnce(&Memory) -> Result<()>,
+) -> Result<CreateMemoryOutcome> {
+    if input.content.trim().is_empty() {
+        return Err(EngramError::InvalidInput(
+            "Memory content cannot be empty or whitespace-only".to_string(),
+        ));
+    }
+
+    with_memory_savepoint(conn, || create_memory_guarded_inner(conn, input, authorize))
+}
+
+fn create_memory_guarded_inner(
     conn: &Connection,
     input: &CreateMemoryInput,
     authorize: impl FnOnce(&Memory) -> Result<()>,

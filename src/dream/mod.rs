@@ -219,6 +219,50 @@ pub fn run_once_workspace(
     Ok(workspace_report)
 }
 
+/// Preview a single consolidation pass for one workspace without writing to SQLite.
+pub(crate) fn run_once_workspace_dry_run(
+    storage: &Storage,
+    workspace: &str,
+    config: &DreamConfig,
+) -> Result<DreamWorkspaceReport> {
+    let consolidator = OfflineConsolidator::new(config.consolidation.clone());
+    let report = storage.with_connection(|conn| {
+        consolidator.preview_with_strategy(
+            conn,
+            workspace,
+            crate::intelligence::consolidation_offline::GroupingStrategy::ContentOverlap,
+        )
+    })?;
+    Ok((workspace, report).into())
+}
+
+/// Preview a dream pass across every workspace without acquiring `dream_locks`,
+/// archiving memories, creating digests, or persisting `dream_runs`.
+pub(crate) fn run_once_all_dry_run(storage: &Storage, config: &DreamConfig) -> DreamReport {
+    let started_at = Utc::now();
+    let mut workspaces = Vec::new();
+    let mut errors = Vec::new();
+
+    match storage.with_connection(crate::storage::queries::list_workspaces) {
+        Ok(list) => {
+            for stats in list {
+                match run_once_workspace_dry_run(storage, &stats.workspace, config) {
+                    Ok(report) => workspaces.push(report),
+                    Err(e) => errors.push(format!("{}: {}", stats.workspace, e)),
+                }
+            }
+        }
+        Err(e) => errors.push(format!("list_workspaces: {}", e)),
+    }
+
+    DreamReport {
+        started_at,
+        finished_at: Utc::now(),
+        workspaces,
+        errors,
+    }
+}
+
 /// Run a dream pass across every workspace known to storage.
 ///
 /// Acquires the system-wide advisory lock first; if another instance holds

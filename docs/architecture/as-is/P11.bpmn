@@ -1,0 +1,344 @@
+<?xml version='1.0' encoding='utf-8'?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Defs_P11" targetNamespace="https://aiconnai.com/engram/bpmn/P11" exporter="Engram | BPMN 2.0.2">
+  <bpmn:process id="P11" name="P11 | ATUAL • CRUD de memórias, tiers, blocos e contexto operacional" isExecutable="false">
+    <bpmn:documentation>AS-IS • Leitura (memory_get/memory_get_public/memory_list) exige acesso ao workspace antes do reforço de estabilidade e só incrementa access_count quando a escrita implícita é permitida. Atualização (memory_update/update_memory) valida invariantes de tier/TTL (Daily exige TTL; Permanent proíbe TTL), grava nova versão em memory_versions, re-enfileira embedding quando o conteúdo muda e invalida cache e HNSW após o commit. Exclusão individual e em lote (memory_delete/memory_delete_batch) autorizam o ID e toda a cadeia supersedes dentro da transação (mascarando membro estrangeiro como NotFound da raiz) e usam savepoint por item para impedir commit de falha reportada. Promoção (Daily para Permanent), ajuste de TTL e limpeza de expiradas publicam eventos de delta e atualizam derivados após o commit. Blocos de memória versionam edições em block_edit_log e truncam excesso em limite UTF-8. No segundo fluxo, o contexto operacional redige segredos de forma fail-closed, força retenção efêmera e bloqueia conteúdo bruto para comandos sensíveis, exige política explícita para reter ou recuperar artefato bruto com auditoria, persiste resumos de redutores determinísticos e monta bundles compactos sem bytes brutos. Evidência por elemento em ../rastreabilidade.md.</bpmn:documentation>
+    <bpmn:startEvent id="P11_start" name="Chamada MCP de CRUD, tier/TTL ou bloco">
+      <bpmn:outgoing>P11_f0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P11_input" name="Validar IDs, argumentos, paginação ou nome do bloco">
+      <bpmn:incoming>P11_f0</bpmn:incoming>
+      <bpmn:outgoing>P11_f2</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P11_input_err" attachedToRef="P11_input" cancelActivity="true">
+      <bpmn:outgoing>P11_f1</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P11_input_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P11_input_stop" name="Erro de parâmetros">
+      <bpmn:incoming>P11_f1</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:exclusiveGateway id="P11_idor" name="Workspace do ID, cadeia ou ferramenta autorizado?" gatewayDirection="Diverging" default="P11_f3">
+      <bpmn:incoming>P11_f2</bpmn:incoming>
+      <bpmn:outgoing>P11_f3</bpmn:outgoing>
+      <bpmn:outgoing>P11_f5</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P11_idor_act" name="Recusar na transação sem vazar nem mutar">
+      <bpmn:incoming>P11_f3</bpmn:incoming>
+      <bpmn:outgoing>P11_f4</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P11_idor_stop" name="Negado (NotFound ou permissão)">
+      <bpmn:incoming>P11_f4</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P11_read" name="Ler ou listar memórias vivas; reforçar só com escrita implícita">
+      <bpmn:incoming>P11_f5</bpmn:incoming>
+      <bpmn:outgoing>P11_f6</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P11_update" name="Versionar atualização, validar tier/TTL e re-enfileirar vetor">
+      <bpmn:incoming>P11_f6</bpmn:incoming>
+      <bpmn:outgoing>P11_f8</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P11_update_err" attachedToRef="P11_update" cancelActivity="true">
+      <bpmn:outgoing>P11_f7</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P11_update_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P11_update_stop" name="Atualização revertida sem escrita">
+      <bpmn:incoming>P11_f7</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P11_delete" name="Excluir individual ou em lote com savepoint, cascata e tombstones">
+      <bpmn:incoming>P11_f8</bpmn:incoming>
+      <bpmn:outgoing>P11_f9</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P11_lifecycle" name="Promover Daily para Permanent, ajustar TTL ou limpar expiradas">
+      <bpmn:incoming>P11_f9</bpmn:incoming>
+      <bpmn:outgoing>P11_f10</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P11_blocks" name="Gerir blocos versionados e truncar excedente em limite UTF-8">
+      <bpmn:incoming>P11_f10</bpmn:incoming>
+      <bpmn:outgoing>P11_f11</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P11_post" name="Invalidar cache de busca, retirar vetores HNSW e emitir realtime">
+      <bpmn:incoming>P11_f11</bpmn:incoming>
+      <bpmn:outgoing>P11_f12</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P11_end" name="Memória ou bloco lido, atualizado ou excluído">
+      <bpmn:incoming>P11_f12</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P11_ctx_start" name="Registro ou consulta de contexto operacional">
+      <bpmn:outgoing>P11_f13</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P11_redact" name="Redigir segredos e classificar comando sensível (fail-closed)">
+      <bpmn:incoming>P11_f13</bpmn:incoming>
+      <bpmn:outgoing>P11_f15</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P11_redact_err" attachedToRef="P11_redact" cancelActivity="true">
+      <bpmn:outgoing>P11_f14</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P11_redact_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P11_redact_stop" name="Persistência bloqueada sem fallback bruto">
+      <bpmn:incoming>P11_f14</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:exclusiveGateway id="P11_raw_gate" name="Política permite reter ou ler artefato bruto?" gatewayDirection="Diverging" default="P11_f16">
+      <bpmn:incoming>P11_f15</bpmn:incoming>
+      <bpmn:outgoing>P11_f16</bpmn:outgoing>
+      <bpmn:outgoing>P11_f18</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P11_raw_gate_act" name="Recusar conteúdo bruto e auditar decisão">
+      <bpmn:incoming>P11_f16</bpmn:incoming>
+      <bpmn:outgoing>P11_f17</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P11_raw_gate_stop" name="Retenção ou leitura bruta negada">
+      <bpmn:incoming>P11_f17</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P11_record" name="Persistir evento, resumo de redutor determinístico e ponteiro">
+      <bpmn:incoming>P11_f18</bpmn:incoming>
+      <bpmn:outgoing>P11_f19</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P11_bundle" name="Montar bundle operacional compacto excluindo conteúdo bruto">
+      <bpmn:incoming>P11_f19</bpmn:incoming>
+      <bpmn:outgoing>P11_f20</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P11_ctx_end" name="Contexto operacional persistido ou bundle devolvido">
+      <bpmn:incoming>P11_f20</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="P11_f0" sourceRef="P11_start" targetRef="P11_input" />
+    <bpmn:sequenceFlow id="P11_f1" sourceRef="P11_input_err" targetRef="P11_input_stop" name="Parâmetro ausente ou inválido" />
+    <bpmn:sequenceFlow id="P11_f2" sourceRef="P11_input" targetRef="P11_idor" />
+    <bpmn:sequenceFlow id="P11_f3" sourceRef="P11_idor" targetRef="P11_idor_act" name="Não" />
+    <bpmn:sequenceFlow id="P11_f4" sourceRef="P11_idor_act" targetRef="P11_idor_stop" />
+    <bpmn:sequenceFlow id="P11_f5" sourceRef="P11_idor" targetRef="P11_read" name="Sim" />
+    <bpmn:sequenceFlow id="P11_f6" sourceRef="P11_read" targetRef="P11_update" />
+    <bpmn:sequenceFlow id="P11_f7" sourceRef="P11_update_err" targetRef="P11_update_stop" name="Regra tier/TTL ou conflito WAL" />
+    <bpmn:sequenceFlow id="P11_f8" sourceRef="P11_update" targetRef="P11_delete" />
+    <bpmn:sequenceFlow id="P11_f9" sourceRef="P11_delete" targetRef="P11_lifecycle" />
+    <bpmn:sequenceFlow id="P11_f10" sourceRef="P11_lifecycle" targetRef="P11_blocks" />
+    <bpmn:sequenceFlow id="P11_f11" sourceRef="P11_blocks" targetRef="P11_post" />
+    <bpmn:sequenceFlow id="P11_f12" sourceRef="P11_post" targetRef="P11_end" />
+    <bpmn:sequenceFlow id="P11_f13" sourceRef="P11_ctx_start" targetRef="P11_redact" />
+    <bpmn:sequenceFlow id="P11_f14" sourceRef="P11_redact_err" targetRef="P11_redact_stop" name="Falha de redação fail-closed" />
+    <bpmn:sequenceFlow id="P11_f15" sourceRef="P11_redact" targetRef="P11_raw_gate" />
+    <bpmn:sequenceFlow id="P11_f16" sourceRef="P11_raw_gate" targetRef="P11_raw_gate_act" name="Não" />
+    <bpmn:sequenceFlow id="P11_f17" sourceRef="P11_raw_gate_act" targetRef="P11_raw_gate_stop" />
+    <bpmn:sequenceFlow id="P11_f18" sourceRef="P11_raw_gate" targetRef="P11_record" name="Sim" />
+    <bpmn:sequenceFlow id="P11_f19" sourceRef="P11_record" targetRef="P11_bundle" />
+    <bpmn:sequenceFlow id="P11_f20" sourceRef="P11_bundle" targetRef="P11_ctx_end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_P11" name="P11 | ATUAL • CRUD de memórias, tiers, blocos e contexto operacional">
+    <bpmndi:BPMNPlane id="Plane_P11" bpmnElement="P11">
+      <bpmndi:BPMNShape id="DI_P11_start" bpmnElement="P11_start">
+        <dc:Bounds x="238" y="29" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="23" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P11_input" bpmnElement="P11_input">
+        <dc:Bounds x="122" y="130" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P11_input_err" bpmnElement="P11_input_err">
+        <dc:Bounds x="371" y="148" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P11_input_stop" bpmnElement="P11_input_stop">
+        <dc:Bounds x="768" y="147" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="141" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P11_idor" bpmnElement="P11_idor" isMarkerVisible="true">
+        <dc:Bounds x="231" y="258" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="259" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P11_idor_act" bpmnElement="P11_idor_act">
+        <dc:Bounds x="450" y="248" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P11_idor_stop" bpmnElement="P11_idor_stop">
+        <dc:Bounds x="768" y="265" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="259" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P11_read" bpmnElement="P11_read">
+        <dc:Bounds x="122" y="366" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P11_update" bpmnElement="P11_update">
+        <dc:Bounds x="122" y="484" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P11_update_err" bpmnElement="P11_update_err">
+        <dc:Bounds x="371" y="502" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P11_update_stop" bpmnElement="P11_update_stop">
+        <dc:Bounds x="768" y="501" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="495" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P11_delete" bpmnElement="P11_delete">
+        <dc:Bounds x="122" y="602" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P11_lifecycle" bpmnElement="P11_lifecycle">
+        <dc:Bounds x="122" y="720" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P11_blocks" bpmnElement="P11_blocks">
+        <dc:Bounds x="122" y="838" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P11_post" bpmnElement="P11_post">
+        <dc:Bounds x="122" y="956" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P11_end" bpmnElement="P11_end">
+        <dc:Bounds x="238" y="1091" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1085" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P11_ctx_start" bpmnElement="P11_ctx_start">
+        <dc:Bounds x="238" y="1205" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1199" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P11_redact" bpmnElement="P11_redact">
+        <dc:Bounds x="122" y="1306" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P11_redact_err" bpmnElement="P11_redact_err">
+        <dc:Bounds x="371" y="1324" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P11_redact_stop" bpmnElement="P11_redact_stop">
+        <dc:Bounds x="768" y="1323" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1317" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P11_raw_gate" bpmnElement="P11_raw_gate" isMarkerVisible="true">
+        <dc:Bounds x="231" y="1434" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="1435" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P11_raw_gate_act" bpmnElement="P11_raw_gate_act">
+        <dc:Bounds x="450" y="1424" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P11_raw_gate_stop" bpmnElement="P11_raw_gate_stop">
+        <dc:Bounds x="768" y="1441" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1435" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P11_record" bpmnElement="P11_record">
+        <dc:Bounds x="122" y="1542" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P11_bundle" bpmnElement="P11_bundle">
+        <dc:Bounds x="122" y="1660" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P11_ctx_end" bpmnElement="P11_ctx_end">
+        <dc:Bounds x="238" y="1795" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1789" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_P11_f0" bpmnElement="P11_f0">
+        <di:waypoint x="254" y="61" />
+        <di:waypoint x="254" y="130" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P11_f1" bpmnElement="P11_f1">
+        <di:waypoint x="401" y="163" />
+        <di:waypoint x="768" y="163" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="133" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P11_f2" bpmnElement="P11_f2">
+        <di:waypoint x="254" y="196" />
+        <di:waypoint x="254" y="258" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P11_f3" bpmnElement="P11_f3">
+        <di:waypoint x="277" y="281" />
+        <di:waypoint x="450" y="281" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="251" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P11_f4" bpmnElement="P11_f4">
+        <di:waypoint x="714" y="281" />
+        <di:waypoint x="768" y="281" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P11_f5" bpmnElement="P11_f5">
+        <di:waypoint x="254" y="304" />
+        <di:waypoint x="254" y="366" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="323" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P11_f6" bpmnElement="P11_f6">
+        <di:waypoint x="254" y="432" />
+        <di:waypoint x="254" y="484" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P11_f7" bpmnElement="P11_f7">
+        <di:waypoint x="401" y="517" />
+        <di:waypoint x="768" y="517" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="487" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P11_f8" bpmnElement="P11_f8">
+        <di:waypoint x="254" y="550" />
+        <di:waypoint x="254" y="602" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P11_f9" bpmnElement="P11_f9">
+        <di:waypoint x="254" y="668" />
+        <di:waypoint x="254" y="720" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P11_f10" bpmnElement="P11_f10">
+        <di:waypoint x="254" y="786" />
+        <di:waypoint x="254" y="838" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P11_f11" bpmnElement="P11_f11">
+        <di:waypoint x="254" y="904" />
+        <di:waypoint x="254" y="956" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P11_f12" bpmnElement="P11_f12">
+        <di:waypoint x="254" y="1022" />
+        <di:waypoint x="254" y="1091" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P11_f13" bpmnElement="P11_f13">
+        <di:waypoint x="254" y="1237" />
+        <di:waypoint x="254" y="1306" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P11_f14" bpmnElement="P11_f14">
+        <di:waypoint x="401" y="1339" />
+        <di:waypoint x="768" y="1339" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="1309" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P11_f15" bpmnElement="P11_f15">
+        <di:waypoint x="254" y="1372" />
+        <di:waypoint x="254" y="1434" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P11_f16" bpmnElement="P11_f16">
+        <di:waypoint x="277" y="1457" />
+        <di:waypoint x="450" y="1457" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="1427" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P11_f17" bpmnElement="P11_f17">
+        <di:waypoint x="714" y="1457" />
+        <di:waypoint x="768" y="1457" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P11_f18" bpmnElement="P11_f18">
+        <di:waypoint x="254" y="1480" />
+        <di:waypoint x="254" y="1542" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="1499" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P11_f19" bpmnElement="P11_f19">
+        <di:waypoint x="254" y="1608" />
+        <di:waypoint x="254" y="1660" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P11_f20" bpmnElement="P11_f20">
+        <di:waypoint x="254" y="1726" />
+        <di:waypoint x="254" y="1795" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

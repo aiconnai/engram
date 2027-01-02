@@ -230,8 +230,8 @@ pub fn context_budget_check(ctx: &HandlerContext, params: Value) -> Value {
 }
 
 pub fn memory_archive_old(ctx: &HandlerContext, params: Value) -> Value {
-    use crate::storage::queries::{create_memory, list_memories};
-    use crate::types::{CreateMemoryInput, LifecycleState, ListOptions, MemoryTier, MemoryType};
+    use crate::storage::queries::create_memory;
+    use crate::types::{CreateMemoryInput, MemoryTier, MemoryType};
     use chrono::Utc;
 
     let max_age_days = params
@@ -246,7 +246,15 @@ pub fn memory_archive_old(ctx: &HandlerContext, params: Value) -> Value {
         .get("min_access_count")
         .and_then(|v| v.as_i64())
         .unwrap_or(5);
-    let workspace = params.get("workspace").and_then(|v| v.as_str());
+    let workspace = match crate::mcp::permission::authorize_effective_workspace(
+        "memory_archive_old",
+        &params,
+        ctx.principal.as_ref(),
+        "workspace",
+    ) {
+        Ok(ws) => ws,
+        Err(denial) => return denial,
+    };
     let dry_run = params
         .get("dry_run")
         .and_then(|v| v.as_bool())
@@ -257,32 +265,17 @@ pub fn memory_archive_old(ctx: &HandlerContext, params: Value) -> Value {
         Err(e) => return crate::mcp::error::ToolError::from(e).into_value(),
     };
 
-    ctx.storage
-        .with_connection(|conn| {
-            let options = ListOptions {
-                workspace: workspace.map(|s| s.to_string()),
-                limit: Some(1000),
-                include_archived: true,
-                ..Default::default()
-            };
-
-            let all_memories = list_memories(conn, &options)?;
-
-            let mut candidates = Vec::new();
-            for memory in all_memories {
-                if memory.created_at < cutoff_date
-                    && memory.importance <= max_importance
-                    && memory.access_count < min_access_count as i32
-                    && memory.lifecycle_state == LifecycleState::Archived
-                    && memory.memory_type != MemoryType::Summary
-                    && memory.memory_type != MemoryType::Checkpoint
-                    && !memory_has_live_summary(conn, memory.id)?
-                {
-                    candidates.push(memory);
-                }
-            }
-
-            if dry_run {
+    if dry_run {
+        return ctx
+            .storage
+            .with_connection(|conn| {
+                let candidates = collect_archive_compression_candidates(
+                    conn,
+                    workspace.as_deref(),
+                    cutoff_date,
+                    max_importance,
+                    min_access_count,
+                )?;
                 let summaries: Vec<_> = candidates
                     .iter()
                     .map(|m| {
@@ -297,12 +290,24 @@ pub fn memory_archive_old(ctx: &HandlerContext, params: Value) -> Value {
                     })
                     .collect();
 
-                return Ok(json!({
+                Ok(json!({
                     "dry_run": true,
                     "would_compress": candidates.len(),
                     "candidates": summaries
-                }));
-            }
+                }))
+            })
+            .unwrap_or_else(|e| json!({"error": e.to_string()}));
+    }
+
+    ctx.storage
+        .with_transaction(|conn| {
+            let candidates = collect_archive_compression_candidates(
+                conn,
+                workspace.as_deref(),
+                cutoff_date,
+                max_importance,
+                min_access_count,
+            )?;
 
             let mut compressed = 0;
             let mut errors: Vec<String> = Vec::new();
@@ -367,6 +372,40 @@ pub fn memory_archive_old(ctx: &HandlerContext, params: Value) -> Value {
             }))
         })
         .unwrap_or_else(|e| json!({"error": e.to_string()}))
+}
+
+fn collect_archive_compression_candidates(
+    conn: &rusqlite::Connection,
+    workspace: Option<&str>,
+    cutoff_date: chrono::DateTime<chrono::Utc>,
+    max_importance: f32,
+    min_access_count: i64,
+) -> crate::error::Result<Vec<crate::types::Memory>> {
+    use crate::storage::queries::list_memories;
+    use crate::types::{LifecycleState, ListOptions, MemoryType};
+
+    let options = ListOptions {
+        workspace: workspace.map(|s| s.to_string()),
+        limit: Some(1000),
+        include_archived: true,
+        ..Default::default()
+    };
+
+    let all_memories = list_memories(conn, &options)?;
+    let mut candidates = Vec::new();
+    for memory in all_memories {
+        if memory.created_at < cutoff_date
+            && memory.importance <= max_importance
+            && memory.access_count < min_access_count as i32
+            && memory.lifecycle_state == LifecycleState::Archived
+            && memory.memory_type != MemoryType::Summary
+            && memory.memory_type != MemoryType::Checkpoint
+            && !memory_has_live_summary(conn, memory.id)?
+        {
+            candidates.push(memory);
+        }
+    }
+    Ok(candidates)
 }
 
 fn memory_has_live_summary(

@@ -225,36 +225,103 @@ impl CoactivationTracker {
     /// Each qualifying edge has its strength multiplied by `(1 − decay_rate)`.
     /// Edges that fall below [`CoactivationConfig::min_strength`] are deleted.
     ///
-    /// Returns the number of edges affected (updated **or** deleted).
+    /// Returns the number of distinct edges affected (updated or deleted).
     pub fn weaken_unused(
         &self,
         conn: &Connection,
         decay_rate: f64,
         min_age_days: u32,
     ) -> Result<usize> {
-        let cutoff = Utc::now() - chrono::Duration::days(min_age_days as i64);
+        let dur = chrono::Duration::try_days(i64::from(min_age_days)).ok_or_else(|| {
+            EngramError::InvalidInput(format!("min_age_days out of range: {min_age_days}"))
+        })?;
+        let cutoff = Utc::now().checked_sub_signed(dur).ok_or_else(|| {
+            EngramError::InvalidInput(format!("min_age_days overflows timestamp: {min_age_days}"))
+        })?;
         let cutoff_str = cutoff.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let min_strength = self.config.min_strength;
 
-        // Apply decay to edges that haven't been touched recently.
-        let updated = conn
-            .execute(
-                "UPDATE coactivation_edges
-                 SET strength = strength * (1.0 - ?1)
-                 WHERE last_coactivated < ?2",
-                params![decay_rate, cutoff_str],
+        let affected: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM coactivation_edges
+                 WHERE last_coactivated < ?1 OR strength < ?2",
+                params![cutoff_str, min_strength],
+                |r| r.get(0),
             )
             .map_err(EngramError::Database)?;
+
+        // Apply decay to edges that haven't been touched recently.
+        conn.execute(
+            "UPDATE coactivation_edges
+             SET strength = strength * (1.0 - ?1)
+             WHERE last_coactivated < ?2",
+            params![decay_rate, cutoff_str],
+        )
+        .map_err(EngramError::Database)?;
 
         // Delete edges that fell below the minimum strength threshold.
-        let deleted = conn
-            .execute(
-                "DELETE FROM coactivation_edges WHERE strength < ?1",
-                params![min_strength],
+        conn.execute(
+            "DELETE FROM coactivation_edges WHERE strength < ?1",
+            params![min_strength],
+        )
+        .map_err(EngramError::Database)?;
+
+        Ok(usize::try_from(affected).unwrap_or(0))
+    }
+
+    /// Decay and prune co-activation edges scoped strictly to memories within `workspace`.
+    ///
+    /// Both endpoints (`from_id` and `to_id`) must belong to `workspace` so dreaming or
+    /// optimizing one workspace never decays or deletes edges belonging to another workspace.
+    /// Returns the number of distinct edges in `workspace` that were decayed or pruned.
+    #[cfg(any(feature = "dream-phase", test))]
+    pub(crate) fn weaken_unused_in_workspace(
+        &self,
+        conn: &Connection,
+        workspace: &str,
+        decay_rate: f64,
+        min_age_days: u32,
+    ) -> Result<usize> {
+        let dur = chrono::Duration::try_days(i64::from(min_age_days)).ok_or_else(|| {
+            EngramError::InvalidInput(format!("min_age_days out of range: {min_age_days}"))
+        })?;
+        let cutoff = Utc::now().checked_sub_signed(dur).ok_or_else(|| {
+            EngramError::InvalidInput(format!("min_age_days overflows timestamp: {min_age_days}"))
+        })?;
+        let cutoff_str = cutoff.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let min_strength = self.config.min_strength;
+
+        let affected: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM coactivation_edges
+                 WHERE (last_coactivated < ?1 OR strength < ?2)
+                   AND from_id IN (SELECT id FROM memories WHERE workspace = ?3)
+                   AND to_id IN (SELECT id FROM memories WHERE workspace = ?3)",
+                params![cutoff_str, min_strength, workspace],
+                |r| r.get(0),
             )
             .map_err(EngramError::Database)?;
 
-        Ok(updated + deleted)
+        conn.execute(
+            "UPDATE coactivation_edges
+             SET strength = strength * (1.0 - ?1)
+             WHERE last_coactivated < ?2
+               AND from_id IN (SELECT id FROM memories WHERE workspace = ?3)
+               AND to_id IN (SELECT id FROM memories WHERE workspace = ?3)",
+            params![decay_rate, cutoff_str, workspace],
+        )
+        .map_err(EngramError::Database)?;
+
+        conn.execute(
+            "DELETE FROM coactivation_edges
+             WHERE strength < ?1
+               AND from_id IN (SELECT id FROM memories WHERE workspace = ?2)
+               AND to_id IN (SELECT id FROM memories WHERE workspace = ?2)",
+            params![min_strength, workspace],
+        )
+        .map_err(EngramError::Database)?;
+
+        Ok(usize::try_from(affected).unwrap_or(0))
     }
 
     // -------------------------------------------------------------------------
@@ -735,6 +802,103 @@ mod tests {
             |r| r.get(0),
         );
         assert!(val52.is_err(), "Edge (5,2) should NOT exist");
+    }
+
+    #[test]
+    fn test_weaken_unused_in_workspace_isolates_other_workspaces() {
+        let storage = crate::storage::Storage::open_in_memory().expect("storage");
+        let t = CoactivationTracker::with_config(CoactivationConfig {
+            decay_rate: 0.1,
+            min_strength: 0.05,
+            ..Default::default()
+        });
+
+        let (a1, a2, a3, b1, b2) = storage
+            .with_transaction(|conn| {
+                let make = |content: &str, ws: &str| {
+                    crate::storage::queries::create_memory(
+                        conn,
+                        &crate::types::CreateMemoryInput {
+                            content: content.to_string(),
+                            workspace: Some(ws.to_string()),
+                            ..Default::default()
+                        },
+                    )
+                    .map(|m| m.id)
+                };
+                let a1 = make("alpha one", "ws_a")?;
+                let a2 = make("alpha two", "ws_a")?;
+                let a3 = make("alpha three", "ws_a")?;
+                let b1 = make("beta one", "ws_b")?;
+                let b2 = make("beta two", "ws_b")?;
+                let old_ts = "2020-01-01T00:00:00.000Z";
+                // 1) ws_a surviving edge (1.0 -> 0.9)
+                // 2) ws_a weak edge that decays below 0.05 and is deleted (0.052 -> 0.0468 -> deleted)
+                // 3) ws_b edge (must remain untouched at 1.0)
+                // 4) cross-workspace edge (a1, b1) (must remain untouched at 0.04 even below threshold!)
+                conn.execute(
+                    "INSERT INTO coactivation_edges (from_id, to_id, strength, coactivation_count, last_coactivated)
+                     VALUES (?1, ?2, 1.0, 1, ?9),
+                            (?3, ?4, 0.052, 1, ?9),
+                            (?5, ?6, 1.0, 1, ?9),
+                            (?7, ?8, 0.04, 1, ?9)",
+                    params![
+                        a1.min(a2),
+                        a1.max(a2),
+                        a2.min(a3),
+                        a2.max(a3),
+                        b1.min(b2),
+                        b1.max(b2),
+                        a1.min(b1),
+                        a1.max(b1),
+                        old_ts
+                    ],
+                )?;
+                Ok((a1, a2, a3, b1, b2))
+            })
+            .expect("seed");
+
+        let affected = storage
+            .with_transaction(|conn| t.weaken_unused_in_workspace(conn, "ws_a", 0.1, 1))
+            .expect("weaken ws_a");
+        // Distinct count must be 2 (decayed-and-deleted edge counted once, not twice).
+        assert_eq!(affected, 2);
+
+        storage
+            .with_connection(|conn| {
+                let sa = get_strength(conn, a1.min(a2), a1.max(a2));
+                let pruned = get_strength(conn, a2.min(a3), a2.max(a3));
+                let sb = get_strength(conn, b1.min(b2), b1.max(b2));
+                let cross = get_strength(conn, a1.min(b1), a1.max(b1));
+                assert!(
+                    (sa - 0.9).abs() < 1e-6,
+                    "ws_a should decay to 0.9, got {sa}"
+                );
+                assert_eq!(
+                    pruned, 0.0,
+                    "weak ws_a edge below min_strength must be pruned"
+                );
+                assert!(
+                    (sb - 1.0).abs() < 1e-6,
+                    "ws_b must remain untouched at 1.0, got {sb}"
+                );
+                assert!(
+                    (cross - 0.04).abs() < 1e-6,
+                    "cross-workspace edge must remain untouched at 0.04, got {cross}"
+                );
+                Ok(())
+            })
+            .expect("check");
+    }
+
+    #[test]
+    fn test_weaken_unused_rejects_overflowing_min_age_days() {
+        let storage = crate::storage::Storage::open_in_memory().expect("storage");
+        let t = CoactivationTracker::default();
+        let err = storage
+            .with_transaction(|conn| t.weaken_unused(conn, 0.1, u32::MAX))
+            .expect_err("overflowing min_age_days must return InvalidInput instead of panicking");
+        assert!(matches!(err, EngramError::InvalidInput(_)));
     }
 
     // -------------------------------------------------------------------------

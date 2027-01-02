@@ -11,6 +11,7 @@ use super::HandlerContext;
 const DEFAULT_COUNCIL_URL: &str = "http://127.0.0.1:8001";
 const DEFAULT_TIMEOUT_SECONDS: u64 = 90;
 const MAX_TIMEOUT_SECONDS: u64 = 300;
+const MAX_COUNCIL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Run a query through a remote llm-council backend and return its final verdict.
 pub fn memory_council(ctx: &HandlerContext, params: Value) -> Value {
@@ -19,24 +20,29 @@ pub fn memory_council(ctx: &HandlerContext, params: Value) -> Value {
         _ => return json!({"error": "prompt is required and must be a non-empty string"}),
     };
 
-    let conversation_id = params
+    let conversation_id = match params
         .get("conversation_id")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .map(str::to_string);
+    {
+        Some(raw) => match validate_conversation_id(raw) {
+            Ok(id) => Some(id),
+            Err(e) => return json!({"error": e}),
+        },
+        None => None,
+    };
 
-    let mut base_url = params
+    let raw_base_url = params
         .get("council_url")
         .and_then(Value::as_str)
         .map(str::to_string)
         .or_else(|| env::var("LLM_COUNCIL_URL").ok())
         .unwrap_or_else(|| DEFAULT_COUNCIL_URL.to_string());
 
-    if base_url.ends_with('/') {
-        while base_url.ends_with('/') {
-            base_url.pop();
-        }
-    }
+    let base_url = match validate_council_url(&raw_base_url) {
+        Ok(url) => url,
+        Err(e) => return json!({"error": e}),
+    };
 
     let timeout_secs = params
         .get("timeout_seconds")
@@ -54,10 +60,15 @@ pub fn memory_council(ctx: &HandlerContext, params: Value) -> Value {
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    let workspace = params
-        .get("workspace")
-        .and_then(Value::as_str)
-        .unwrap_or("default");
+    let workspace = match crate::mcp::permission::authorize_defaulted_workspace(
+        "memory_council",
+        &params,
+        ctx.principal.as_ref(),
+        "workspace",
+    ) {
+        Ok(ws) => ws,
+        Err(denial) => return denial,
+    };
 
     let tags = parse_tags(params.get("memory_tags"));
 
@@ -126,7 +137,7 @@ pub fn memory_council(ctx: &HandlerContext, params: Value) -> Value {
         memory_type: crate::types::MemoryType::Checkpoint,
         tags: mem_tags,
         metadata,
-        workspace: Some(workspace.to_string()),
+        workspace: Some(workspace),
         ..Default::default()
     };
 
@@ -167,15 +178,17 @@ struct CouncilResult {
 }
 
 async fn run_council(req: CouncilRequest) -> Result<CouncilResult, String> {
-    let client = crate::http_client::loopback_safe_builder()
-        .timeout(req.timeout)
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {e}"))?;
+    let client = crate::http_client::try_validated_client(
+        crate::http_client::DestinationPolicy::AllowLocalBlockMetadata,
+        Some(req.timeout),
+    )
+    .map_err(|e| format!("Failed to create HTTP client: {e}"))?;
 
     let conversation_id = if let Some(id) = req.conversation_id {
         id
     } else {
-        create_conversation(&client, &req.base_url).await?
+        let created = create_conversation(&client, &req.base_url).await?;
+        validate_conversation_id(&created)?
     };
 
     let message_result =
@@ -207,9 +220,25 @@ async fn run_council(req: CouncilRequest) -> Result<CouncilResult, String> {
     })
 }
 
+fn build_council_endpoint(base_url: &str, segments: &[&str]) -> Result<reqwest::Url, String> {
+    let mut url = reqwest::Url::parse(base_url)
+        .map_err(|e| format!("Invalid council_url '{base_url}': {e}"))?;
+    {
+        let mut path = url
+            .path_segments_mut()
+            .map_err(|_| "council_url cannot be a base URL".to_string())?;
+        path.pop_if_empty();
+        for seg in segments {
+            path.push(seg);
+        }
+    }
+    Ok(url)
+}
+
 async fn create_conversation(client: &reqwest::Client, base_url: &str) -> Result<String, String> {
+    let url = build_council_endpoint(base_url, &["api", "conversations"])?;
     let response = client
-        .post(format!("{base_url}/api/conversations"))
+        .post(url)
         .json(&json!({}))
         .send()
         .await
@@ -232,10 +261,12 @@ async fn post_message(
     conversation_id: &str,
     prompt: &str,
 ) -> Result<Value, String> {
+    let url = build_council_endpoint(
+        base_url,
+        &["api", "conversations", conversation_id, "message"],
+    )?;
     let response = client
-        .post(format!(
-            "{base_url}/api/conversations/{conversation_id}/message"
-        ))
+        .post(url)
         .json(&json!({"content": prompt}))
         .send()
         .await
@@ -248,10 +279,11 @@ async fn post_message(
 
 async fn parse_json_body(response: reqwest::Response) -> Result<Value, String> {
     let status = response.status();
-    let text = response
-        .text()
-        .await
-        .map_err(|e| format!("failed to read LLM Council response body: {e}"))?;
+    let bytes =
+        crate::http_client::read_response_body_bounded(response, MAX_COUNCIL_RESPONSE_BYTES)
+            .await
+            .map_err(|e| format!("failed to read LLM Council response body: {e}"))?;
+    let text = String::from_utf8_lossy(&bytes);
 
     if !status.is_success() {
         return Err(format!(
@@ -261,7 +293,7 @@ async fn parse_json_body(response: reqwest::Response) -> Result<Value, String> {
         ));
     }
 
-    serde_json::from_str(&text).map_err(|e| {
+    serde_json::from_slice(&bytes).map_err(|e| {
         format!(
             "failed to parse JSON response (`{}`): {}",
             truncate_for_error(&text, 300),
@@ -336,6 +368,39 @@ fn build_persist_metadata(result: &CouncilResult) -> HashMap<String, Value> {
 
 fn count_array_like(value: &Value) -> usize {
     value.as_array().map_or(0, std::vec::Vec::len)
+}
+
+fn validate_conversation_id(raw: &str) -> Result<String, String> {
+    let id = raw.trim();
+    if id.is_empty() || id.len() > 128 {
+        return Err(
+            "conversation_id must be a non-empty identifier up to 128 characters".to_string(),
+        );
+    }
+    if id == "."
+        || id == ".."
+        || id.contains("..")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(
+            "conversation_id may contain only ASCII letters, digits, '.', '-', and '_' without '.' or '..' segments"
+                .to_string(),
+        );
+    }
+    Ok(id.to_string())
+}
+
+fn validate_council_url(raw: &str) -> Result<String, String> {
+    crate::http_client::validate_outbound_url(
+        raw,
+        crate::http_client::DestinationPolicy::AllowLocalBlockMetadata,
+        true,
+        "council_url",
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(raw.trim().trim_end_matches('/').to_string())
 }
 
 fn truncate_for_error(input: &str, limit: usize) -> String {
@@ -445,5 +510,112 @@ mod tests {
         let ctx = test_ctx();
         let value = memory_council(&ctx, json!({"prompt": ""}));
         assert!(value.get("error").is_some());
+    }
+
+    #[test]
+    fn test_validate_conversation_id_rejects_traversal_and_injection() {
+        assert_eq!(
+            validate_conversation_id("conv_123-abc.1").unwrap(),
+            "conv_123-abc.1"
+        );
+        for bad in [
+            ".",
+            "..",
+            "../admin",
+            "a/b",
+            "conv?admin=1",
+            "conv#frag",
+            "conv with space",
+            &"a".repeat(129),
+        ] {
+            assert!(
+                validate_conversation_id(bad).is_err(),
+                "expected invalid conversation_id to be rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_council_url_allows_loopback_and_blocks_metadata() {
+        assert_eq!(
+            validate_council_url("http://127.0.0.1:8001/").unwrap(),
+            "http://127.0.0.1:8001"
+        );
+        assert_eq!(
+            validate_council_url("http://localhost:8001").unwrap(),
+            "http://localhost:8001"
+        );
+        assert_eq!(
+            validate_council_url("https://council.example.com").unwrap(),
+            "https://council.example.com"
+        );
+
+        for bad in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::ffff:169.254.169.254]/latest/meta-data",
+            "http://[::169.254.169.254]/latest/meta-data",
+            "http://[64:ff9b::169.254.169.254]/latest/meta-data",
+            "http://2852039166/latest/meta-data",
+            "http://[fe80::1]:8001",
+            "http://[fd00:ec2::254]/latest/meta-data",
+            "http://metadata.google.internal",
+            "http://0.0.0.0:8001",
+            "http://user:pass@127.0.0.1:8001",
+            "http://127.0.0.1:8001?foo=bar",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_council_url(bad).is_err(),
+                "expected unsafe council_url to be rejected: {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_run_council_rejects_malicious_server_returned_conversation_id() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"id":"."}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write");
+        });
+
+        let err = run_council(CouncilRequest {
+            prompt: "hello".to_string(),
+            conversation_id: None,
+            base_url: format!("http://{addr}"),
+            timeout: Duration::from_secs(5),
+        })
+        .await
+        .expect_err("single-dot conversation_id from server must be rejected");
+        assert!(err.contains("conversation_id"), "got: {err}");
+        server.await.expect("join");
+    }
+
+    #[test]
+    fn test_memory_council_rejects_unsafe_url_and_conversation_id() {
+        let ctx = test_ctx();
+        let bad_id = memory_council(
+            &ctx,
+            json!({"prompt": "test", "conversation_id": "../admin"}),
+        );
+        assert!(bad_id.get("error").is_some());
+
+        let bad_url = memory_council(
+            &ctx,
+            json!({"prompt": "test", "council_url": "http://169.254.169.254"}),
+        );
+        assert!(bad_url.get("error").is_some());
     }
 }

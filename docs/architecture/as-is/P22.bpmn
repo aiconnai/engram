@@ -1,0 +1,580 @@
+<?xml version='1.0' encoding='utf-8'?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Defs_P22" targetNamespace="https://aiconnai.com/engram/bpmn/P22" exporter="Engram | BPMN 2.0.2">
+  <bpmn:process id="P22" name="P22 | ATUAL • CI remoto, Security Gate e Releases Core/SDK" isExecutable="false">
+    <bpmn:documentation>AS-IS • Seis fluxos independentes refletem os gatilhos e dependências reais dos 16 workflows em .github/workflows/: (1) em ci.yml (PR/push), os 7 constituintes de segurança (audit, deny, security-exceptions, codeql-security, semgrep-security, gitleaks-security, agentshield-security) convergem sempre para security-gate (if: always(), mesmo quando algum constituinte falha), que valida supply chain e agrega veredito tri-state; somente Test (ubuntu-latest) declara needs: [fmt, clippy, security-gate] (sem if: always(), uma falha marca Test como skipped); (2) no mesmo evento PR/push (e push em main com paths/dispatch para pages.yml), Format, Clippy, Documentation, harness-contract, agent-evidence, python-sdk-live, typescript-sdk-live e pages rodam em paralelo sem depender de Security Gate; (3) por cron, dispatch ou PR report-only (fora de ci.yml), rodam nightly.yml (daily/weekly/manual: fuzz, Miri, cargo-mutants), quality-candidate.yml (âncora origin/main, report-only), standing-checks.yml (O4) e agentshield-loop.yml; (4) release.yml (Core: push tag v* ou workflow_dispatch com dry_run=true padrão) executa preflight de SHA/semver/tag-ref/modos/imutabilidade (sem verify-release-tag.sh nem bump-version.py), build com smoke test (test-release-binary.sh), engram-pdf-worker Linux-only, manifesto RSA-3072 e Sigstore, e publicação sob release-github após revalidação de artefatos; (5) release.yml com homebrew_only=true valida o preflight de tag exata/SHA (sem checagem de imutabilidade de novo release), pula o build Core, verifica a release existente (verify-github-release.sh), atualiza a fórmula sob release-homebrew e testa instalação via verify-homebrew-release.sh (release.yml:105-138,299-362); (6) sdk-release.yml (workflow_dispatch, dry_run=true padrão) exige tag ausente em dry-run, valida tag assinada (verify-release-tag.sh) e release GitHub no modo publish, depois deriva versões via bump-version.py --release-plan e empacota/publica Python (PyPI) e TypeScript (npm) sem engram-pdf-worker nem manifesto RSA-3072 do Core. Evidência por elemento em ../rastreabilidade.md.</bpmn:documentation>
+    <bpmn:startEvent id="P22_start" name="ci.yml (PR/push): constituintes de segurança -&gt; Security Gate -&gt; Test">
+      <bpmn:outgoing>P22_f0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P22_scanners" name="Executar 7 constituintes, SARIF e exceções as_of (falhas ainda fluem para security-gate via if:always)">
+      <bpmn:incoming>P22_f0</bpmn:incoming>
+      <bpmn:outgoing>P22_f1</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P22_supply" name="Verificar supply chain de workflows e ledger de imagens">
+      <bpmn:incoming>P22_f1</bpmn:incoming>
+      <bpmn:outgoing>P22_f2</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P22_supply_ok" name="Supply chain íntegra?" gatewayDirection="Diverging" default="P22_f3">
+      <bpmn:incoming>P22_f2</bpmn:incoming>
+      <bpmn:outgoing>P22_f3</bpmn:outgoing>
+      <bpmn:outgoing>P22_f5</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P22_supply_ok_act" name="Bloquear pin ou permissão insegura">
+      <bpmn:incoming>P22_f3</bpmn:incoming>
+      <bpmn:outgoing>P22_f4</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P22_supply_ok_stop" name="Security Gate bloqueado">
+      <bpmn:incoming>P22_f4</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P22_gate" name="Avaliar Security Gate agregado tri-state (if: always())">
+      <bpmn:incoming>P22_f5</bpmn:incoming>
+      <bpmn:outgoing>P22_f6</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P22_gate_ok" name="Security Gate, fmt e clippy OK?" gatewayDirection="Diverging" default="P22_f7">
+      <bpmn:incoming>P22_f6</bpmn:incoming>
+      <bpmn:outgoing>P22_f7</bpmn:outgoing>
+      <bpmn:outgoing>P22_f9</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P22_gate_ok_act" name="Impedir execução de Test (ubuntu-latest fica skipped)">
+      <bpmn:incoming>P22_f7</bpmn:incoming>
+      <bpmn:outgoing>P22_f8</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P22_gate_ok_stop" name="Test não executado (skipped)">
+      <bpmn:incoming>P22_f8</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P22_required" name="Rodar Test (ubuntu-latest) com lane H2 e contrato pdf-worker">
+      <bpmn:incoming>P22_f9</bpmn:incoming>
+      <bpmn:outgoing>P22_f11</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P22_required_err" attachedToRef="P22_required" cancelActivity="true">
+      <bpmn:outgoing>P22_f10</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P22_required_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P22_required_stop" name="Test (ubuntu-latest) falhou">
+      <bpmn:incoming>P22_f10</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P22_end" name="Security Gate e Test (ubuntu-latest) verdes">
+      <bpmn:incoming>P22_f11</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P22_par_start" name="ci.yml paralelos, PR auxiliares e Pages (push main/paths ou dispatch)">
+      <bpmn:outgoing>P22_f12</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P22_par_jobs" name="Format, Clippy, Documentation, harness-contract, agent-evidence, SDK live e pages.yml">
+      <bpmn:incoming>P22_f12</bpmn:incoming>
+      <bpmn:outgoing>P22_f14</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P22_par_jobs_err" attachedToRef="P22_par_jobs" cancelActivity="true">
+      <bpmn:outgoing>P22_f13</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P22_par_jobs_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P22_par_jobs_stop" name="Contexto paralelo falhou">
+      <bpmn:incoming>P22_f13</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P22_par_end" name="Jobs paralelos de PR/push ou Pages concluídos">
+      <bpmn:incoming>P22_f14</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P22_sched_start" name="Cron (nightly/standing/agentshield-loop), dispatch ou PR quality-candidate">
+      <bpmn:outgoing>P22_f15</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P22_nightly" name="Executar nightly (fuzz/Miri/mutants), quality-candidate report-only e O4">
+      <bpmn:incoming>P22_f15</bpmn:incoming>
+      <bpmn:outgoing>P22_f16</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P22_sched_end" name="Evidência agendada ou report-only registrada">
+      <bpmn:incoming>P22_f16</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P22_rel_start" name="Release Core (release.yml: tag v* ou dispatch normal)">
+      <bpmn:outgoing>P22_f17</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P22_preflight" name="Validar SHA, semver, tag/ref, modos de escrita e imutabilidade">
+      <bpmn:incoming>P22_f17</bpmn:incoming>
+      <bpmn:outgoing>P22_f18</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P22_pre_ok" name="Preflight Core (SHA, semver, modo e imutabilidade) válido?" gatewayDirection="Diverging" default="P22_f19">
+      <bpmn:incoming>P22_f18</bpmn:incoming>
+      <bpmn:outgoing>P22_f19</bpmn:outgoing>
+      <bpmn:outgoing>P22_f21</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P22_pre_ok_act" name="Abortar antes de compilar ou escrever">
+      <bpmn:incoming>P22_f19</bpmn:incoming>
+      <bpmn:outgoing>P22_f20</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P22_pre_ok_stop" name="Release Core recusado no preflight">
+      <bpmn:incoming>P22_f20</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P22_build" name="Compilar Core, smoke (test-release-binary), pdf-worker Linux e RSA-3072">
+      <bpmn:incoming>P22_f21</bpmn:incoming>
+      <bpmn:outgoing>P22_f23</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P22_build_err" attachedToRef="P22_build" cancelActivity="true">
+      <bpmn:outgoing>P22_f22</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P22_build_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P22_build_stop" name="Artefato Core rejeitado sem publicar">
+      <bpmn:incoming>P22_f22</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:exclusiveGateway id="P22_dryrun" name="Publicação ativa (tag v* ou dispatch sem dry_run)?" gatewayDirection="Diverging" default="P22_f24">
+      <bpmn:incoming>P22_f23</bpmn:incoming>
+      <bpmn:outgoing>P22_f24</bpmn:outgoing>
+      <bpmn:outgoing>P22_f26</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:task id="P22_dryrun_act" name="Validar matriz Core sem publicar no GitHub">
+      <bpmn:incoming>P22_f24</bpmn:incoming>
+      <bpmn:outgoing>P22_f25</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P22_dryrun_stop" name="Dry-run Core aprovado sem publicação">
+      <bpmn:incoming>P22_f25</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P22_publish" name="Revalidar artefatos pós-aprovação e publicar sob release-github">
+      <bpmn:incoming>P22_f26</bpmn:incoming>
+      <bpmn:outgoing>P22_f28</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P22_publish_err" attachedToRef="P22_publish" cancelActivity="true">
+      <bpmn:outgoing>P22_f27</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P22_publish_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P22_publish_stop" name="Publicação Core interrompida">
+      <bpmn:incoming>P22_f27</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P22_rel_end" name="Release Core publicado sob release-github">
+      <bpmn:incoming>P22_f28</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P22_hb_start" name="release.yml dispatch com homebrew_only=true">
+      <bpmn:outgoing>P22_f29</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P22_hb_update" name="Preflight de tag exata, pular build Core, atualizar fórmula (release-homebrew) e verify-homebrew-release">
+      <bpmn:incoming>P22_f29</bpmn:incoming>
+      <bpmn:outgoing>P22_f30</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P22_hb_end" name="Fórmula Homebrew atualizada e verificada">
+      <bpmn:incoming>P22_f30</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P22_sdk_rel_start" name="Release SDKs (sdk-release.yml: workflow_dispatch, dry_run=true padrão)">
+      <bpmn:outgoing>P22_f31</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P22_sdk_pre" name="Preflight SDK: dry-run sem tag vs publish (tag assinada + release) -&gt; bump-version --release-plan">
+      <bpmn:incoming>P22_f31</bpmn:incoming>
+      <bpmn:outgoing>P22_f32</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P22_sdk_build" name="Empacotar wheels PyPI/tarball npm e publicar sob release-pypi/npm se publish=true">
+      <bpmn:incoming>P22_f32</bpmn:incoming>
+      <bpmn:outgoing>P22_f33</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P22_sdk_rel_end" name="Dry-run SDK ou publicação PyPI/npm concluída">
+      <bpmn:incoming>P22_f33</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="P22_f0" sourceRef="P22_start" targetRef="P22_scanners" />
+    <bpmn:sequenceFlow id="P22_f1" sourceRef="P22_scanners" targetRef="P22_supply" />
+    <bpmn:sequenceFlow id="P22_f2" sourceRef="P22_supply" targetRef="P22_supply_ok" />
+    <bpmn:sequenceFlow id="P22_f3" sourceRef="P22_supply_ok" targetRef="P22_supply_ok_act" name="Não" />
+    <bpmn:sequenceFlow id="P22_f4" sourceRef="P22_supply_ok_act" targetRef="P22_supply_ok_stop" />
+    <bpmn:sequenceFlow id="P22_f5" sourceRef="P22_supply_ok" targetRef="P22_gate" name="Sim" />
+    <bpmn:sequenceFlow id="P22_f6" sourceRef="P22_gate" targetRef="P22_gate_ok" />
+    <bpmn:sequenceFlow id="P22_f7" sourceRef="P22_gate_ok" targetRef="P22_gate_ok_act" name="Não" />
+    <bpmn:sequenceFlow id="P22_f8" sourceRef="P22_gate_ok_act" targetRef="P22_gate_ok_stop" />
+    <bpmn:sequenceFlow id="P22_f9" sourceRef="P22_gate_ok" targetRef="P22_required" name="Sim" />
+    <bpmn:sequenceFlow id="P22_f10" sourceRef="P22_required_err" targetRef="P22_required_stop" name="Falha obrigatória em Test" />
+    <bpmn:sequenceFlow id="P22_f11" sourceRef="P22_required" targetRef="P22_end" />
+    <bpmn:sequenceFlow id="P22_f12" sourceRef="P22_par_start" targetRef="P22_par_jobs" />
+    <bpmn:sequenceFlow id="P22_f13" sourceRef="P22_par_jobs_err" targetRef="P22_par_jobs_stop" name="Falha em job independente" />
+    <bpmn:sequenceFlow id="P22_f14" sourceRef="P22_par_jobs" targetRef="P22_par_end" />
+    <bpmn:sequenceFlow id="P22_f15" sourceRef="P22_sched_start" targetRef="P22_nightly" />
+    <bpmn:sequenceFlow id="P22_f16" sourceRef="P22_nightly" targetRef="P22_sched_end" />
+    <bpmn:sequenceFlow id="P22_f17" sourceRef="P22_rel_start" targetRef="P22_preflight" />
+    <bpmn:sequenceFlow id="P22_f18" sourceRef="P22_preflight" targetRef="P22_pre_ok" />
+    <bpmn:sequenceFlow id="P22_f19" sourceRef="P22_pre_ok" targetRef="P22_pre_ok_act" name="Não" />
+    <bpmn:sequenceFlow id="P22_f20" sourceRef="P22_pre_ok_act" targetRef="P22_pre_ok_stop" />
+    <bpmn:sequenceFlow id="P22_f21" sourceRef="P22_pre_ok" targetRef="P22_build" name="Sim" />
+    <bpmn:sequenceFlow id="P22_f22" sourceRef="P22_build_err" targetRef="P22_build_stop" name="Build, smoke ou atestação falhou" />
+    <bpmn:sequenceFlow id="P22_f23" sourceRef="P22_build" targetRef="P22_dryrun" />
+    <bpmn:sequenceFlow id="P22_f24" sourceRef="P22_dryrun" targetRef="P22_dryrun_act" name="Não" />
+    <bpmn:sequenceFlow id="P22_f25" sourceRef="P22_dryrun_act" targetRef="P22_dryrun_stop" />
+    <bpmn:sequenceFlow id="P22_f26" sourceRef="P22_dryrun" targetRef="P22_publish" name="Sim" />
+    <bpmn:sequenceFlow id="P22_f27" sourceRef="P22_publish_err" targetRef="P22_publish_stop" name="Revalidação ou publicação falhou" />
+    <bpmn:sequenceFlow id="P22_f28" sourceRef="P22_publish" targetRef="P22_rel_end" />
+    <bpmn:sequenceFlow id="P22_f29" sourceRef="P22_hb_start" targetRef="P22_hb_update" />
+    <bpmn:sequenceFlow id="P22_f30" sourceRef="P22_hb_update" targetRef="P22_hb_end" />
+    <bpmn:sequenceFlow id="P22_f31" sourceRef="P22_sdk_rel_start" targetRef="P22_sdk_pre" />
+    <bpmn:sequenceFlow id="P22_f32" sourceRef="P22_sdk_pre" targetRef="P22_sdk_build" />
+    <bpmn:sequenceFlow id="P22_f33" sourceRef="P22_sdk_build" targetRef="P22_sdk_rel_end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_P22" name="P22 | ATUAL • CI remoto, Security Gate e Releases Core/SDK">
+    <bpmndi:BPMNPlane id="Plane_P22" bpmnElement="P22">
+      <bpmndi:BPMNShape id="DI_P22_start" bpmnElement="P22_start">
+        <dc:Bounds x="238" y="29" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="23" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_scanners" bpmnElement="P22_scanners">
+        <dc:Bounds x="122" y="130" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_supply" bpmnElement="P22_supply">
+        <dc:Bounds x="122" y="248" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_supply_ok" bpmnElement="P22_supply_ok" isMarkerVisible="true">
+        <dc:Bounds x="231" y="376" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="377" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_supply_ok_act" bpmnElement="P22_supply_ok_act">
+        <dc:Bounds x="450" y="366" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_supply_ok_stop" bpmnElement="P22_supply_ok_stop">
+        <dc:Bounds x="768" y="383" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="377" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_gate" bpmnElement="P22_gate">
+        <dc:Bounds x="122" y="484" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_gate_ok" bpmnElement="P22_gate_ok" isMarkerVisible="true">
+        <dc:Bounds x="231" y="612" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="613" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_gate_ok_act" bpmnElement="P22_gate_ok_act">
+        <dc:Bounds x="450" y="602" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_gate_ok_stop" bpmnElement="P22_gate_ok_stop">
+        <dc:Bounds x="768" y="619" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="613" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_required" bpmnElement="P22_required">
+        <dc:Bounds x="122" y="720" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_required_err" bpmnElement="P22_required_err">
+        <dc:Bounds x="371" y="738" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_required_stop" bpmnElement="P22_required_stop">
+        <dc:Bounds x="768" y="737" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="731" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_end" bpmnElement="P22_end">
+        <dc:Bounds x="238" y="855" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="849" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_par_start" bpmnElement="P22_par_start">
+        <dc:Bounds x="238" y="969" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="963" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_par_jobs" bpmnElement="P22_par_jobs">
+        <dc:Bounds x="122" y="1070" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_par_jobs_err" bpmnElement="P22_par_jobs_err">
+        <dc:Bounds x="371" y="1088" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_par_jobs_stop" bpmnElement="P22_par_jobs_stop">
+        <dc:Bounds x="768" y="1087" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1081" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_par_end" bpmnElement="P22_par_end">
+        <dc:Bounds x="238" y="1205" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1199" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_sched_start" bpmnElement="P22_sched_start">
+        <dc:Bounds x="238" y="1319" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1313" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_nightly" bpmnElement="P22_nightly">
+        <dc:Bounds x="122" y="1420" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_sched_end" bpmnElement="P22_sched_end">
+        <dc:Bounds x="238" y="1555" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1549" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_rel_start" bpmnElement="P22_rel_start">
+        <dc:Bounds x="238" y="1669" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1663" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_preflight" bpmnElement="P22_preflight">
+        <dc:Bounds x="122" y="1770" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_pre_ok" bpmnElement="P22_pre_ok" isMarkerVisible="true">
+        <dc:Bounds x="231" y="1898" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="1899" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_pre_ok_act" bpmnElement="P22_pre_ok_act">
+        <dc:Bounds x="450" y="1888" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_pre_ok_stop" bpmnElement="P22_pre_ok_stop">
+        <dc:Bounds x="768" y="1905" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1899" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_build" bpmnElement="P22_build">
+        <dc:Bounds x="122" y="2006" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_build_err" bpmnElement="P22_build_err">
+        <dc:Bounds x="371" y="2024" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_build_stop" bpmnElement="P22_build_stop">
+        <dc:Bounds x="768" y="2023" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="2017" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_dryrun" bpmnElement="P22_dryrun" isMarkerVisible="true">
+        <dc:Bounds x="231" y="2134" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="2135" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_dryrun_act" bpmnElement="P22_dryrun_act">
+        <dc:Bounds x="450" y="2124" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_dryrun_stop" bpmnElement="P22_dryrun_stop">
+        <dc:Bounds x="768" y="2141" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="2135" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_publish" bpmnElement="P22_publish">
+        <dc:Bounds x="122" y="2242" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_publish_err" bpmnElement="P22_publish_err">
+        <dc:Bounds x="371" y="2260" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_publish_stop" bpmnElement="P22_publish_stop">
+        <dc:Bounds x="768" y="2259" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="2253" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_rel_end" bpmnElement="P22_rel_end">
+        <dc:Bounds x="238" y="2377" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2371" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_hb_start" bpmnElement="P22_hb_start">
+        <dc:Bounds x="238" y="2491" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2485" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_hb_update" bpmnElement="P22_hb_update">
+        <dc:Bounds x="122" y="2592" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_hb_end" bpmnElement="P22_hb_end">
+        <dc:Bounds x="238" y="2727" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2721" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_sdk_rel_start" bpmnElement="P22_sdk_rel_start">
+        <dc:Bounds x="238" y="2841" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="2835" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_sdk_pre" bpmnElement="P22_sdk_pre">
+        <dc:Bounds x="122" y="2942" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_sdk_build" bpmnElement="P22_sdk_build">
+        <dc:Bounds x="122" y="3060" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P22_sdk_rel_end" bpmnElement="P22_sdk_rel_end">
+        <dc:Bounds x="238" y="3195" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="3189" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_P22_f0" bpmnElement="P22_f0">
+        <di:waypoint x="254" y="61" />
+        <di:waypoint x="254" y="130" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f1" bpmnElement="P22_f1">
+        <di:waypoint x="254" y="196" />
+        <di:waypoint x="254" y="248" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f2" bpmnElement="P22_f2">
+        <di:waypoint x="254" y="314" />
+        <di:waypoint x="254" y="376" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f3" bpmnElement="P22_f3">
+        <di:waypoint x="277" y="399" />
+        <di:waypoint x="450" y="399" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="369" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f4" bpmnElement="P22_f4">
+        <di:waypoint x="714" y="399" />
+        <di:waypoint x="768" y="399" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f5" bpmnElement="P22_f5">
+        <di:waypoint x="254" y="422" />
+        <di:waypoint x="254" y="484" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="441" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f6" bpmnElement="P22_f6">
+        <di:waypoint x="254" y="550" />
+        <di:waypoint x="254" y="612" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f7" bpmnElement="P22_f7">
+        <di:waypoint x="277" y="635" />
+        <di:waypoint x="450" y="635" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="605" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f8" bpmnElement="P22_f8">
+        <di:waypoint x="714" y="635" />
+        <di:waypoint x="768" y="635" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f9" bpmnElement="P22_f9">
+        <di:waypoint x="254" y="658" />
+        <di:waypoint x="254" y="720" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="677" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f10" bpmnElement="P22_f10">
+        <di:waypoint x="401" y="753" />
+        <di:waypoint x="768" y="753" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="723" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f11" bpmnElement="P22_f11">
+        <di:waypoint x="254" y="786" />
+        <di:waypoint x="254" y="855" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f12" bpmnElement="P22_f12">
+        <di:waypoint x="254" y="1001" />
+        <di:waypoint x="254" y="1070" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f13" bpmnElement="P22_f13">
+        <di:waypoint x="401" y="1103" />
+        <di:waypoint x="768" y="1103" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="1073" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f14" bpmnElement="P22_f14">
+        <di:waypoint x="254" y="1136" />
+        <di:waypoint x="254" y="1205" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f15" bpmnElement="P22_f15">
+        <di:waypoint x="254" y="1351" />
+        <di:waypoint x="254" y="1420" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f16" bpmnElement="P22_f16">
+        <di:waypoint x="254" y="1486" />
+        <di:waypoint x="254" y="1555" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f17" bpmnElement="P22_f17">
+        <di:waypoint x="254" y="1701" />
+        <di:waypoint x="254" y="1770" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f18" bpmnElement="P22_f18">
+        <di:waypoint x="254" y="1836" />
+        <di:waypoint x="254" y="1898" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f19" bpmnElement="P22_f19">
+        <di:waypoint x="277" y="1921" />
+        <di:waypoint x="450" y="1921" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="1891" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f20" bpmnElement="P22_f20">
+        <di:waypoint x="714" y="1921" />
+        <di:waypoint x="768" y="1921" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f21" bpmnElement="P22_f21">
+        <di:waypoint x="254" y="1944" />
+        <di:waypoint x="254" y="2006" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="1963" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f22" bpmnElement="P22_f22">
+        <di:waypoint x="401" y="2039" />
+        <di:waypoint x="768" y="2039" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="2009" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f23" bpmnElement="P22_f23">
+        <di:waypoint x="254" y="2072" />
+        <di:waypoint x="254" y="2134" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f24" bpmnElement="P22_f24">
+        <di:waypoint x="277" y="2157" />
+        <di:waypoint x="450" y="2157" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="282" y="2127" width="162" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f25" bpmnElement="P22_f25">
+        <di:waypoint x="714" y="2157" />
+        <di:waypoint x="768" y="2157" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f26" bpmnElement="P22_f26">
+        <di:waypoint x="254" y="2180" />
+        <di:waypoint x="254" y="2242" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="2199" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f27" bpmnElement="P22_f27">
+        <di:waypoint x="401" y="2275" />
+        <di:waypoint x="768" y="2275" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="2245" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f28" bpmnElement="P22_f28">
+        <di:waypoint x="254" y="2308" />
+        <di:waypoint x="254" y="2377" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f29" bpmnElement="P22_f29">
+        <di:waypoint x="254" y="2523" />
+        <di:waypoint x="254" y="2592" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f30" bpmnElement="P22_f30">
+        <di:waypoint x="254" y="2658" />
+        <di:waypoint x="254" y="2727" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f31" bpmnElement="P22_f31">
+        <di:waypoint x="254" y="2873" />
+        <di:waypoint x="254" y="2942" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f32" bpmnElement="P22_f32">
+        <di:waypoint x="254" y="3008" />
+        <di:waypoint x="254" y="3060" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P22_f33" bpmnElement="P22_f33">
+        <di:waypoint x="254" y="3126" />
+        <di:waypoint x="254" y="3195" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

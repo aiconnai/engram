@@ -84,6 +84,16 @@ impl From<rusqlite::Error> for EngramError {
     }
 }
 
+#[cfg(all(
+    feature = "http-client",
+    not(any(feature = "openai", feature = "multimodal", feature = "onnx-embed"))
+))]
+impl From<reqwest::Error> for EngramError {
+    fn from(err: reqwest::Error) -> Self {
+        EngramError::Http(err.to_string())
+    }
+}
+
 impl EngramError {
     /// Check if error is retryable
     pub fn is_retryable(&self) -> bool {

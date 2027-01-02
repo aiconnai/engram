@@ -1,0 +1,272 @@
+<?xml version='1.0' encoding='utf-8'?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Defs_P10" targetNamespace="https://aiconnai.com/engram/bpmn/P10" exporter="Engram | BPMN 2.0.2">
+  <bpmn:process id="P10" name="P10 | ATUAL • Identidades, escopos, auth e catálogo MCP" isExecutable="false">
+    <bpmn:documentation>AS-IS • UserManager valida senhas com Argon2id e ApiKeyManager autentica chaves eng_ por prefixo seguro de 12 bytes, hash SHA-256 com salt em tempo constante, usuário ativo e validade. TransportPrincipal distingue ProcessBearer, StoredToken e AnonymousLoopback (somente leitura no workspace default); stdio sem principal atua como dono local. HTTP e gRPC constroem ProcessBearer ou AnonymousLoopback pela chave do processo, enquanto StoredToken opera na camada de auth e despacho. O catálogo TOOL_DEFINITIONS (11 domínios, filtrado por features e tiers via get_tool_definitions_tiered) orienta workspace_guard: ferramentas context_* com alias workspace ou posições de schema ilegíveis falham fechadas para principais restritos. A superfície MCP também expõe resources/* (read_resource_as e ResourceSubscriptionManager::subscribe_as/unsubscribe_as com o mesmo confinamento de workspace e anti-IDOR indistinguível entre recurso ausente e estrangeiro), prompts/* (src/mcp/prompts.rs) e notifications/progress (src/mcp/progress.rs). Concessões em scope_grants verificam o caminho e seus ancestrais (admin &gt;= write &gt;= read) e negam em erro de consulta ou StoredToken sem identidade de agente. IDs de memória passam por ensure_memory_access no despacho e na transação (como workspace_move), retornando not_found idêntico para ausente ou estrangeiro (anti-IDOR); delete_workspace recusa apagar default. O registro de agentes faz upsert de capabilities/namespaces e desativa via status inactive. normalize_tool_output converte erros legados em string para RFC 0006, mas EngramHandler ainda usa from_tool_output sem normalização automática. A segunda entrada cobre identidades canônicas, normalização de aliases (Conflict quando já pertence a outra identidade) e escopo hierárquico de 5 níveis (global/org/user/session/agent) com herança estrita de ancestrais sem vazar irmãos. Evidência por elemento em ../rastreabilidade.md.</bpmn:documentation>
+    <bpmn:startEvent id="P10_start" name="Chamada autenticada ou consulta de catálogo">
+      <bpmn:outgoing>P10_f0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P10_token" name="Validar usuário, API key ou principal do transporte">
+      <bpmn:incoming>P10_f0</bpmn:incoming>
+      <bpmn:outgoing>P10_f1</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P10_auth" name="Credencial válida, ativa e vigente?" gatewayDirection="Diverging" default="P10_f2">
+      <bpmn:incoming>P10_f1</bpmn:incoming>
+      <bpmn:outgoing>P10_f2</bpmn:outgoing>
+      <bpmn:outgoing>P10_f3</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="P10_auth_stop" name="Recusa de autenticação">
+      <bpmn:incoming>P10_f2</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:exclusiveGateway id="P10_grant" name="Modo, workspace e scope_grant permitem?" gatewayDirection="Diverging" default="P10_f4">
+      <bpmn:incoming>P10_f3</bpmn:incoming>
+      <bpmn:outgoing>P10_f4</bpmn:outgoing>
+      <bpmn:outgoing>P10_f5</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="P10_grant_stop" name="permission_denied sem mutação">
+      <bpmn:incoming>P10_f4</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:exclusiveGateway id="P10_idor" name="IDs persistidos no workspace permitido?" gatewayDirection="Diverging" default="P10_f6">
+      <bpmn:incoming>P10_f5</bpmn:incoming>
+      <bpmn:outgoing>P10_f6</bpmn:outgoing>
+      <bpmn:outgoing>P10_f7</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="P10_idor_stop" name="not_found indistinguível (anti-IDOR)">
+      <bpmn:incoming>P10_f6</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P10_exec" name="Executar workspace, agente ou catálogo MCP">
+      <bpmn:incoming>P10_f7</bpmn:incoming>
+      <bpmn:outgoing>P10_f9</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P10_exec_err" attachedToRef="P10_exec" cancelActivity="true">
+      <bpmn:outgoing>P10_f8</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P10_exec_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P10_exec_stop" name="ToolError ou saída normalizável">
+      <bpmn:incoming>P10_f8</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P10_end" name="Resposta MCP e estado de acesso atualizados">
+      <bpmn:incoming>P10_f9</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P10_identity_start" name="Operação de identidade, alias ou escopo">
+      <bpmn:outgoing>P10_f10</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P10_normalize" name="Normalizar alias e validar caminho de escopo">
+      <bpmn:incoming>P10_f10</bpmn:incoming>
+      <bpmn:outgoing>P10_f11</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:exclusiveGateway id="P10_conflict" name="Alias sem conflito e caminho válido?" gatewayDirection="Diverging" default="P10_f12">
+      <bpmn:incoming>P10_f11</bpmn:incoming>
+      <bpmn:outgoing>P10_f12</bpmn:outgoing>
+      <bpmn:outgoing>P10_f13</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="P10_conflict_stop" name="Conflict ou InvalidInput">
+      <bpmn:incoming>P10_f12</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P10_link" name="Persistir identidade, vínculo ou busca por ancestrais">
+      <bpmn:incoming>P10_f13</bpmn:incoming>
+      <bpmn:outgoing>P10_f14</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P10_identity_end" name="Identidade resolvida ou escopo persistido">
+      <bpmn:incoming>P10_f14</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="P10_f0" sourceRef="P10_start" targetRef="P10_token" />
+    <bpmn:sequenceFlow id="P10_f1" sourceRef="P10_token" targetRef="P10_auth" />
+    <bpmn:sequenceFlow id="P10_f2" sourceRef="P10_auth" targetRef="P10_auth_stop" name="Não" />
+    <bpmn:sequenceFlow id="P10_f3" sourceRef="P10_auth" targetRef="P10_grant" name="Sim" />
+    <bpmn:sequenceFlow id="P10_f4" sourceRef="P10_grant" targetRef="P10_grant_stop" name="Não" />
+    <bpmn:sequenceFlow id="P10_f5" sourceRef="P10_grant" targetRef="P10_idor" name="Sim" />
+    <bpmn:sequenceFlow id="P10_f6" sourceRef="P10_idor" targetRef="P10_idor_stop" name="Não" />
+    <bpmn:sequenceFlow id="P10_f7" sourceRef="P10_idor" targetRef="P10_exec" name="Sim" />
+    <bpmn:sequenceFlow id="P10_f8" sourceRef="P10_exec_err" targetRef="P10_exec_stop" name="Erro de domínio ou legado" />
+    <bpmn:sequenceFlow id="P10_f9" sourceRef="P10_exec" targetRef="P10_end" />
+    <bpmn:sequenceFlow id="P10_f10" sourceRef="P10_identity_start" targetRef="P10_normalize" />
+    <bpmn:sequenceFlow id="P10_f11" sourceRef="P10_normalize" targetRef="P10_conflict" />
+    <bpmn:sequenceFlow id="P10_f12" sourceRef="P10_conflict" targetRef="P10_conflict_stop" name="Não" />
+    <bpmn:sequenceFlow id="P10_f13" sourceRef="P10_conflict" targetRef="P10_link" name="Sim" />
+    <bpmn:sequenceFlow id="P10_f14" sourceRef="P10_link" targetRef="P10_identity_end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_P10" name="P10 | ATUAL • Identidades, escopos, auth e catálogo MCP">
+    <bpmndi:BPMNPlane id="Plane_P10" bpmnElement="P10">
+      <bpmndi:BPMNShape id="DI_P10_start" bpmnElement="P10_start">
+        <dc:Bounds x="238" y="29" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="23" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P10_token" bpmnElement="P10_token">
+        <dc:Bounds x="122" y="130" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P10_auth" bpmnElement="P10_auth" isMarkerVisible="true">
+        <dc:Bounds x="231" y="258" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="259" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P10_auth_stop" bpmnElement="P10_auth_stop">
+        <dc:Bounds x="768" y="265" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="259" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P10_grant" bpmnElement="P10_grant" isMarkerVisible="true">
+        <dc:Bounds x="231" y="376" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="377" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P10_grant_stop" bpmnElement="P10_grant_stop">
+        <dc:Bounds x="768" y="383" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="377" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P10_idor" bpmnElement="P10_idor" isMarkerVisible="true">
+        <dc:Bounds x="231" y="494" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="495" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P10_idor_stop" bpmnElement="P10_idor_stop">
+        <dc:Bounds x="768" y="501" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="495" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P10_exec" bpmnElement="P10_exec">
+        <dc:Bounds x="122" y="602" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P10_exec_err" bpmnElement="P10_exec_err">
+        <dc:Bounds x="371" y="620" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P10_exec_stop" bpmnElement="P10_exec_stop">
+        <dc:Bounds x="768" y="619" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="613" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P10_end" bpmnElement="P10_end">
+        <dc:Bounds x="238" y="737" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="731" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P10_identity_start" bpmnElement="P10_identity_start">
+        <dc:Bounds x="238" y="851" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="845" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P10_normalize" bpmnElement="P10_normalize">
+        <dc:Bounds x="122" y="952" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P10_conflict" bpmnElement="P10_conflict" isMarkerVisible="true">
+        <dc:Bounds x="231" y="1080" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="1081" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P10_conflict_stop" bpmnElement="P10_conflict_stop">
+        <dc:Bounds x="768" y="1087" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1081" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P10_link" bpmnElement="P10_link">
+        <dc:Bounds x="122" y="1188" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P10_identity_end" bpmnElement="P10_identity_end">
+        <dc:Bounds x="238" y="1323" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1317" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_P10_f0" bpmnElement="P10_f0">
+        <di:waypoint x="254" y="61" />
+        <di:waypoint x="254" y="130" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P10_f1" bpmnElement="P10_f1">
+        <di:waypoint x="254" y="196" />
+        <di:waypoint x="254" y="258" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P10_f2" bpmnElement="P10_f2">
+        <di:waypoint x="277" y="281" />
+        <di:waypoint x="768" y="281" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="450" y="251" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P10_f3" bpmnElement="P10_f3">
+        <di:waypoint x="254" y="304" />
+        <di:waypoint x="254" y="376" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="328" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P10_f4" bpmnElement="P10_f4">
+        <di:waypoint x="277" y="399" />
+        <di:waypoint x="768" y="399" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="450" y="369" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P10_f5" bpmnElement="P10_f5">
+        <di:waypoint x="254" y="422" />
+        <di:waypoint x="254" y="494" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="446" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P10_f6" bpmnElement="P10_f6">
+        <di:waypoint x="277" y="517" />
+        <di:waypoint x="768" y="517" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="450" y="487" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P10_f7" bpmnElement="P10_f7">
+        <di:waypoint x="254" y="540" />
+        <di:waypoint x="254" y="602" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="559" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P10_f8" bpmnElement="P10_f8">
+        <di:waypoint x="401" y="635" />
+        <di:waypoint x="768" y="635" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="605" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P10_f9" bpmnElement="P10_f9">
+        <di:waypoint x="254" y="668" />
+        <di:waypoint x="254" y="737" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P10_f10" bpmnElement="P10_f10">
+        <di:waypoint x="254" y="883" />
+        <di:waypoint x="254" y="952" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P10_f11" bpmnElement="P10_f11">
+        <di:waypoint x="254" y="1018" />
+        <di:waypoint x="254" y="1080" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P10_f12" bpmnElement="P10_f12">
+        <di:waypoint x="277" y="1103" />
+        <di:waypoint x="768" y="1103" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="450" y="1073" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P10_f13" bpmnElement="P10_f13">
+        <di:waypoint x="254" y="1126" />
+        <di:waypoint x="254" y="1188" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="1145" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P10_f14" bpmnElement="P10_f14">
+        <di:waypoint x="254" y="1254" />
+        <di:waypoint x="254" y="1323" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

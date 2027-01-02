@@ -1,0 +1,247 @@
+<?xml version='1.0' encoding='utf-8'?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="Defs_P13" targetNamespace="https://aiconnai.com/engram/bpmn/P13" exporter="Engram | BPMN 2.0.2">
+  <bpmn:process id="P13" name="P13 | ATUAL • Grafo de conhecimento, temporal, DuckDB e Palácio Espacial" isExecutable="false">
+    <bpmn:documentation>AS-IS • Três superfícies independentes operam sobre o grafo sem execução em série: (1) operações SQLite de vínculos (crossrefs), entidades, triplas com template SQL estático, auto-linker semântico/temporal (feature emergent-graph), coativação Hebbiana com decaimento e poda, detecção de comunidades (label propagation e Louvain), predição de links, arestas temporais com auto-invalidação no mesmo escopo e detecção/resolução de conflitos (fail-closed contra conflito ausente ou já resolvido); memory_link/memory_unlink validam acesso aos dois IDs e auto_apply em memory_predict_links/graph_predict_links eleva o modo exigido para scoped_write; (2) consultas analíticas DuckDB (feature duckdb-graph) abrem cópia privada via VACUUM INTO, validam o caminho (sem aspas simples, byte nulo ou ..), anexam READ_ONLY com duckpgq opcional e fecham o leitor antes de remover o snapshot para preservar locks POSIX do banco ativo (Invariante #27); (3) o Palácio Espacial renderiza em memória em read_only, mas output_path exige scoped_write sob ENGRAM_EXPORT_BASE_DIR ou maintenance sem confinamento, recusa .., symlinks, hard links e artefatos SQLite ativos sem criar diretórios, e grava temporário 0600 com sync_all e rename atômico. Evidência por elemento em ../rastreabilidade.md.</bpmn:documentation>
+    <bpmn:startEvent id="P13_start" name="Chamada de grafo, emergente ou temporal">
+      <bpmn:outgoing>P13_f0</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:exclusiveGateway id="P13_access" name="Modo e workspace autorizam?" gatewayDirection="Diverging" default="P13_f1">
+      <bpmn:incoming>P13_f0</bpmn:incoming>
+      <bpmn:outgoing>P13_f1</bpmn:outgoing>
+      <bpmn:outgoing>P13_f2</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="P13_access_stop" name="Operação negada sem mutação">
+      <bpmn:incoming>P13_f1</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P13_links" name="Operar links, triplas, auto-linker e coativação">
+      <bpmn:incoming>P13_f2</bpmn:incoming>
+      <bpmn:outgoing>P13_f3</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:task id="P13_temporal" name="Atualizar temporal, contradições e conflitos">
+      <bpmn:incoming>P13_f3</bpmn:incoming>
+      <bpmn:outgoing>P13_f5</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P13_temporal_err" attachedToRef="P13_temporal" cancelActivity="true">
+      <bpmn:outgoing>P13_f4</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P13_temporal_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P13_temporal_stop" name="Erro de resolução">
+      <bpmn:incoming>P13_f4</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P13_end" name="Grafo, comunidades ou conflito atualizado">
+      <bpmn:incoming>P13_f5</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P13_duckdb_start" name="Consulta analítica DuckDB">
+      <bpmn:outgoing>P13_f6</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:task id="P13_duckdb" name="Anexar cópia VACUUM INTO READ_ONLY em DuckDB">
+      <bpmn:incoming>P13_f6</bpmn:incoming>
+      <bpmn:outgoing>P13_f8</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:boundaryEvent id="P13_duckdb_err" attachedToRef="P13_duckdb" cancelActivity="true">
+      <bpmn:outgoing>P13_f7</bpmn:outgoing>
+      <bpmn:errorEventDefinition id="P13_duckdb_err_event" />
+    </bpmn:boundaryEvent>
+    <bpmn:endEvent id="P13_duckdb_stop" name="Consulta DuckDB falhou">
+      <bpmn:incoming>P13_f7</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="P13_duckdb_end" name="Resultado devolvido e cópia descartada">
+      <bpmn:incoming>P13_f8</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:startEvent id="P13_palace_start" name="Visualização do Palácio Espacial">
+      <bpmn:outgoing>P13_f9</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:exclusiveGateway id="P13_palace_gate" name="Permissão e destino aceitos?" gatewayDirection="Diverging" default="P13_f10">
+      <bpmn:incoming>P13_f9</bpmn:incoming>
+      <bpmn:outgoing>P13_f10</bpmn:outgoing>
+      <bpmn:outgoing>P13_f11</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:endEvent id="P13_palace_gate_stop" name="Exportação recusada">
+      <bpmn:incoming>P13_f10</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:task id="P13_palace_render" name="Renderizar Palácio e gravar 0600 + rename">
+      <bpmn:incoming>P13_f11</bpmn:incoming>
+      <bpmn:outgoing>P13_f12</bpmn:outgoing>
+    </bpmn:task>
+    <bpmn:endEvent id="P13_palace_end" name="Palácio renderizado ou exportado">
+      <bpmn:incoming>P13_f12</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:sequenceFlow id="P13_f0" sourceRef="P13_start" targetRef="P13_access" />
+    <bpmn:sequenceFlow id="P13_f1" sourceRef="P13_access" targetRef="P13_access_stop" name="Não" />
+    <bpmn:sequenceFlow id="P13_f2" sourceRef="P13_access" targetRef="P13_links" name="Sim" />
+    <bpmn:sequenceFlow id="P13_f3" sourceRef="P13_links" targetRef="P13_temporal" />
+    <bpmn:sequenceFlow id="P13_f4" sourceRef="P13_temporal_err" targetRef="P13_temporal_stop" name="Conflito ausente ou resolvido" />
+    <bpmn:sequenceFlow id="P13_f5" sourceRef="P13_temporal" targetRef="P13_end" />
+    <bpmn:sequenceFlow id="P13_f6" sourceRef="P13_duckdb_start" targetRef="P13_duckdb" />
+    <bpmn:sequenceFlow id="P13_f7" sourceRef="P13_duckdb_err" targetRef="P13_duckdb_stop" name="Caminho ou snapshot inválido" />
+    <bpmn:sequenceFlow id="P13_f8" sourceRef="P13_duckdb" targetRef="P13_duckdb_end" />
+    <bpmn:sequenceFlow id="P13_f9" sourceRef="P13_palace_start" targetRef="P13_palace_gate" />
+    <bpmn:sequenceFlow id="P13_f10" sourceRef="P13_palace_gate" targetRef="P13_palace_gate_stop" name="Não" />
+    <bpmn:sequenceFlow id="P13_f11" sourceRef="P13_palace_gate" targetRef="P13_palace_render" name="Sim" />
+    <bpmn:sequenceFlow id="P13_f12" sourceRef="P13_palace_render" targetRef="P13_palace_end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_P13" name="P13 | ATUAL • Grafo de conhecimento, temporal, DuckDB e Palácio Espacial">
+    <bpmndi:BPMNPlane id="Plane_P13" bpmnElement="P13">
+      <bpmndi:BPMNShape id="DI_P13_start" bpmnElement="P13_start">
+        <dc:Bounds x="238" y="29" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="23" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P13_access" bpmnElement="P13_access" isMarkerVisible="true">
+        <dc:Bounds x="231" y="140" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="141" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P13_access_stop" bpmnElement="P13_access_stop">
+        <dc:Bounds x="768" y="147" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="141" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P13_links" bpmnElement="P13_links">
+        <dc:Bounds x="122" y="248" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P13_temporal" bpmnElement="P13_temporal">
+        <dc:Bounds x="122" y="366" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P13_temporal_err" bpmnElement="P13_temporal_err">
+        <dc:Bounds x="371" y="384" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P13_temporal_stop" bpmnElement="P13_temporal_stop">
+        <dc:Bounds x="768" y="383" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="377" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P13_end" bpmnElement="P13_end">
+        <dc:Bounds x="238" y="501" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="495" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P13_duckdb_start" bpmnElement="P13_duckdb_start">
+        <dc:Bounds x="238" y="615" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="609" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P13_duckdb" bpmnElement="P13_duckdb">
+        <dc:Bounds x="122" y="716" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P13_duckdb_err" bpmnElement="P13_duckdb_err">
+        <dc:Bounds x="371" y="734" width="30" height="30" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P13_duckdb_stop" bpmnElement="P13_duckdb_stop">
+        <dc:Bounds x="768" y="733" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="727" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P13_duckdb_end" bpmnElement="P13_duckdb_end">
+        <dc:Bounds x="238" y="851" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="845" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P13_palace_start" bpmnElement="P13_palace_start">
+        <dc:Bounds x="238" y="965" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="959" width="240" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P13_palace_gate" bpmnElement="P13_palace_gate" isMarkerVisible="true">
+        <dc:Bounds x="231" y="1076" width="46" height="46" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="14" y="1077" width="205" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P13_palace_gate_stop" bpmnElement="P13_palace_gate_stop">
+        <dc:Bounds x="768" y="1083" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="808" y="1077" width="230" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P13_palace_render" bpmnElement="P13_palace_render">
+        <dc:Bounds x="122" y="1184" width="264" height="66" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="DI_P13_palace_end" bpmnElement="P13_palace_end">
+        <dc:Bounds x="238" y="1319" width="32" height="32" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="278" y="1313" width="260" height="44" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="DI_P13_f0" bpmnElement="P13_f0">
+        <di:waypoint x="254" y="61" />
+        <di:waypoint x="254" y="140" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P13_f1" bpmnElement="P13_f1">
+        <di:waypoint x="277" y="163" />
+        <di:waypoint x="768" y="163" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="450" y="133" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P13_f2" bpmnElement="P13_f2">
+        <di:waypoint x="254" y="186" />
+        <di:waypoint x="254" y="248" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="205" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P13_f3" bpmnElement="P13_f3">
+        <di:waypoint x="254" y="314" />
+        <di:waypoint x="254" y="366" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P13_f4" bpmnElement="P13_f4">
+        <di:waypoint x="401" y="399" />
+        <di:waypoint x="768" y="399" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="369" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P13_f5" bpmnElement="P13_f5">
+        <di:waypoint x="254" y="432" />
+        <di:waypoint x="254" y="501" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P13_f6" bpmnElement="P13_f6">
+        <di:waypoint x="254" y="647" />
+        <di:waypoint x="254" y="716" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P13_f7" bpmnElement="P13_f7">
+        <di:waypoint x="401" y="749" />
+        <di:waypoint x="768" y="749" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="499" y="719" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P13_f8" bpmnElement="P13_f8">
+        <di:waypoint x="254" y="782" />
+        <di:waypoint x="254" y="851" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P13_f9" bpmnElement="P13_f9">
+        <di:waypoint x="254" y="997" />
+        <di:waypoint x="254" y="1076" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P13_f10" bpmnElement="P13_f10">
+        <di:waypoint x="277" y="1099" />
+        <di:waypoint x="768" y="1099" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="450" y="1069" width="180" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P13_f11" bpmnElement="P13_f11">
+        <di:waypoint x="254" y="1122" />
+        <di:waypoint x="254" y="1184" />
+        <bpmndi:BPMNLabel>
+          <dc:Bounds x="264" y="1141" width="110" height="24" />
+        </bpmndi:BPMNLabel>
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="DI_P13_f12" bpmnElement="P13_f12">
+        <di:waypoint x="254" y="1250" />
+        <di:waypoint x="254" y="1319" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

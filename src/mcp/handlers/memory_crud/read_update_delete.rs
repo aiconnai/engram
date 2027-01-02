@@ -284,10 +284,60 @@ pub fn memory_list(ctx: &HandlerContext, params: Value) -> Value {
     if let Err(err) = validate_non_negative_int(&params, "offset") {
         return err;
     }
-    let options: ListOptions = match serde_json::from_value(params) {
+    if let Some(ws_val) = params.get("workspace") {
+        if !ws_val.is_null() && !ws_val.is_string() {
+            return ToolError::invalid_params("workspace must be a string").into_value();
+        }
+    }
+    if let Some(wss_val) = params.get("workspaces") {
+        if !wss_val.is_null()
+            && !wss_val
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty() && arr.iter().all(Value::is_string))
+        {
+            return ToolError::invalid_params("workspaces must be a non-empty array of strings")
+                .into_value();
+        }
+    }
+    if let Some(p) = ctx.principal.as_ref() {
+        if let Some(denial) =
+            crate::mcp::permission::check_tool_authorization(None, "memory_list", &params, Some(p))
+        {
+            return denial;
+        }
+    }
+    let mut options: ListOptions = match serde_json::from_value(params) {
         Ok(opts) => opts,
         Err(e) => return ToolError::invalid_params(e.to_string()).into_value(),
     };
+    if let Some(raw_ws) = options.workspace.take() {
+        match crate::types::normalize_workspace(&raw_ws) {
+            Ok(norm) => options.workspace = Some(norm),
+            Err(e) => return ToolError::invalid_params(e.to_string()).into_value(),
+        }
+    }
+    if let Some(raw_list) = options.workspaces.take() {
+        let mut normalized = Vec::with_capacity(raw_list.len());
+        for raw_ws in raw_list {
+            match crate::types::normalize_workspace(&raw_ws) {
+                Ok(norm) => normalized.push(norm),
+                Err(e) => return ToolError::invalid_params(e.to_string()).into_value(),
+            }
+        }
+        options.workspaces = Some(normalized);
+    }
+    if let Some(p) = ctx.principal.as_ref() {
+        if !crate::mcp::permission::allows_all_workspaces(p) {
+            let has_scope = options.workspace.is_some()
+                || options
+                    .workspaces
+                    .as_ref()
+                    .is_some_and(|list| !list.is_empty());
+            if !has_scope {
+                return crate::mcp::permission::workspace_claim_denied("memory_list", p);
+            }
+        }
+    }
     ctx.storage
         .with_connection(|conn| {
             let memories = list_memories(conn, &options)?;
