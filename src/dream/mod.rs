@@ -76,14 +76,33 @@ impl Default for DreamConfig {
 }
 
 /// Identifier of the system-wide Dream Phase advisory lock.
-const DREAM_LOCK_ID: &str = "dream_phase_all";
+pub(crate) const DREAM_LOCK_ID: &str = "dream_phase_all";
 
 /// RAII guard that releases the dream-phase advisory lock on drop —
 /// including on panic-unwind. This is the only way to guarantee the lock
 /// doesn't leak when `consolidate` or any downstream code panics.
-struct DreamLockGuard<'a> {
+pub(crate) struct DreamLockGuard<'a> {
     storage: &'a Storage,
     owner_id: String,
+}
+
+pub(crate) fn acquire_dream_pipeline_lock<'a>(
+    storage: &'a Storage,
+    owner_id: &str,
+    lock_ttl_seconds: u64,
+) -> Result<DreamLockGuard<'a>> {
+    let acquired = storage.with_transaction(|conn| {
+        crate::storage::queries::acquire_dream_lock(conn, DREAM_LOCK_ID, owner_id, lock_ttl_seconds)
+    })?;
+    if !acquired {
+        return Err(crate::error::EngramError::InvalidInput(
+            "Could not acquire advisory lock (another dream instance may be running)".to_string(),
+        ));
+    }
+    Ok(DreamLockGuard {
+        storage,
+        owner_id: owner_id.to_string(),
+    })
 }
 
 impl<'a> Drop for DreamLockGuard<'a> {

@@ -350,12 +350,12 @@ pub(crate) async fn read_response_body_bounded(
     Ok(body)
 }
 
-/// Build a `reqwest::Client` using [`loopback_safe_builder`].
+/// Build a `reqwest::Client` using [`loopback_safe_builder`] without ever
+/// falling back to a timeout-less `reqwest::Client::new()` (Invariant #24).
 ///
 /// Only for internal embedding/media clients that do not require an SSRF policy;
 /// security-sensitive integrations must use [`try_validated_client`].
-#[allow(dead_code)]
-pub(crate) fn loopback_safe_client() -> reqwest::Client {
+pub(crate) fn try_loopback_safe_client() -> crate::error::Result<reqwest::Client> {
     loopback_safe_builder()
         .build()
         .or_else(|_| {
@@ -365,7 +365,11 @@ pub(crate) fn loopback_safe_client() -> reqwest::Client {
                 .timeout(DEFAULT_REQUEST_TIMEOUT)
                 .build()
         })
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .map_err(|e| {
+            crate::error::EngramError::Internal(format!(
+                "Failed to build timeout-bounded HTTP client: {e}"
+            ))
+        })
 }
 
 fn env_non_empty(keys: &[&str]) -> Option<String> {

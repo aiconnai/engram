@@ -185,7 +185,33 @@ impl AudioTranscriber for WhisperTranscriber {
             )));
         }
 
-        let file_bytes = std::fs::read(audio_path).map_err(EngramError::Io)?;
+        const MAX_AUDIO_FILE_BYTES: u64 = 50 * 1024 * 1024;
+        let file_bytes = {
+            use std::io::Read;
+            let file = std::fs::File::open(audio_path).map_err(EngramError::Io)?;
+            if let Ok(meta) = file.metadata() {
+                if meta.len() > MAX_AUDIO_FILE_BYTES {
+                    return Err(EngramError::InvalidInput(format!(
+                        "Audio file '{}' is {} bytes, exceeding max allowed {} bytes",
+                        audio_path.display(),
+                        meta.len(),
+                        MAX_AUDIO_FILE_BYTES
+                    )));
+                }
+            }
+            let mut buf = Vec::new();
+            file.take(MAX_AUDIO_FILE_BYTES.saturating_add(1))
+                .read_to_end(&mut buf)
+                .map_err(EngramError::Io)?;
+            if buf.len() as u64 > MAX_AUDIO_FILE_BYTES {
+                return Err(EngramError::InvalidInput(format!(
+                    "Audio file '{}' exceeds max allowed {} bytes",
+                    audio_path.display(),
+                    MAX_AUDIO_FILE_BYTES
+                )));
+            }
+            buf
+        };
         let filename = audio_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -480,6 +506,24 @@ mod tests {
         assert_eq!(
             WhisperTranscriber::mime_for_ext("xyz"),
             "application/octet-stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_whisper_transcribe_rejects_oversized_audio_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let big = dir.path().join("huge.mp3");
+        let file = std::fs::File::create(&big).expect("create sparse file");
+        file.set_len(50 * 1024 * 1024 + 1).expect("set_len");
+
+        let transcriber = WhisperTranscriber::new("test-key".to_string());
+        let err = transcriber
+            .transcribe(&big)
+            .await
+            .expect_err("must reject audio file > 50 MiB before reading/uploading");
+        assert!(
+            matches!(err, EngramError::InvalidInput(_)),
+            "expected InvalidInput size error, got: {err:?}"
         );
     }
 }

@@ -664,7 +664,7 @@ class BpmnChecks(unittest.TestCase):
             return real_read_text(self_path, *args, **kwargs)
 
         cases = [
-            ("rs_doc", "[`test_local_storage`](../../src/storage/image_storage.rs#L833)",
+            ("rs_doc", "[`test_local_storage`](../../src/storage/image_storage.rs#L832)",
              "[`fake`](../../scripts/_fake_rs_doc.rs#L2)", "not a test declaration"),
             ("rs_stringify", "[`test_mcp_dream_candidate_review_and_apply`](../../tests/dream_integration.rs#L516)",
              "[`test_mcp_dream_candidate_review_and_apply`](../../scripts/_fake_rs_stringify.rs#L2)", "not a test declaration"),

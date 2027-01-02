@@ -843,10 +843,12 @@ impl WalReplicationStreamer {
         })
     }
 
-    /// Extract new dirty frames, create a delta package, and advance replication offset.
-    pub fn flush_delta(
+    /// Extract new dirty frames into a delta package WITHOUT advancing the
+    /// replication offset. Call [`Self::ack_delta`] after durable downstream
+    /// delivery so transient send failures do not skip frames.
+    pub fn prepare_delta(
         &mut self,
-    ) -> std::result::Result<Option<WalDeltaPack>, WalReplicationError> {
+    ) -> std::result::Result<Option<(WalDeltaPack, WalDeltaAck)>, WalReplicationError> {
         if !self.wal_path.exists() {
             return Ok(None);
         }
@@ -872,23 +874,16 @@ impl WalReplicationStreamer {
             }
         };
 
-        // Check if database was checkpointed and salts/checkpoint seq reset
-        if self.baseline_seen
+        let generation_reset = self.baseline_seen
             && (header.checkpoint_seq != self.last_checkpoint_seq
-                || (header.salt1, header.salt2) != self.last_salt)
-        {
-            self.last_replicated_frame = 0;
-        }
+                || (header.salt1, header.salt2) != self.last_salt);
+        let from_frame = if generation_reset {
+            0
+        } else {
+            self.last_replicated_frame
+        };
 
-        self.baseline_seen = true;
-        self.last_checkpoint_seq = header.checkpoint_seq;
-        self.last_salt = (header.salt1, header.salt2);
-
-        let delta = match WalDeltaReader::extract_delta_frames(
-            &self.wal_path,
-            self.last_replicated_frame,
-            None,
-        ) {
+        let delta = match WalDeltaReader::extract_delta_frames(&self.wal_path, from_frame, None) {
             Ok(d) => d,
             Err(e) => {
                 self.last_error = Some(e.to_string());
@@ -908,15 +903,54 @@ impl WalReplicationStreamer {
             }
         };
 
-        self.last_replicated_frame = delta.end_frame;
+        let ack = WalDeltaAck {
+            end_frame: delta.end_frame,
+            checkpoint_seq: header.checkpoint_seq,
+            salt: (header.salt1, header.salt2),
+            payload_bytes: pack.payload.len() as u64,
+            pack_id: pack.pack_id.clone(),
+        };
+        Ok(Some((pack, ack)))
+    }
+
+    /// Commit the replication offset for a delta returned by [`Self::prepare_delta`]
+    /// once downstream delivery has been acknowledged.
+    pub fn ack_delta(&mut self, ack: WalDeltaAck) {
+        self.baseline_seen = true;
+        self.last_checkpoint_seq = ack.checkpoint_seq;
+        self.last_salt = ack.salt;
+        self.last_replicated_frame = ack.end_frame;
         self.last_replicated_at = Some(Utc::now());
         self.total_packs_replicated += 1;
-        self.total_bytes_replicated += pack.payload.len() as u64;
-        self.last_pack_id = Some(pack.pack_id.clone());
+        self.total_bytes_replicated += ack.payload_bytes;
+        self.last_pack_id = Some(ack.pack_id);
         self.last_error = None;
-
-        Ok(Some(pack))
     }
+
+    /// Extract new dirty frames, create a delta package, and advance replication offset.
+    pub fn flush_delta(
+        &mut self,
+    ) -> std::result::Result<Option<WalDeltaPack>, WalReplicationError> {
+        match self.prepare_delta()? {
+            Some((pack, ack)) => {
+                self.ack_delta(ack);
+                Ok(Some(pack))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+/// Acknowledgement token returned by [`WalReplicationStreamer::prepare_delta`].
+/// Passing it to [`WalReplicationStreamer::ack_delta`] advances the streamer's
+/// committed frame offset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalDeltaAck {
+    pub end_frame: u32,
+    pub checkpoint_seq: u32,
+    pub salt: (u32, u32),
+    pub payload_bytes: u64,
+    pub pack_id: String,
 }
 
 #[cfg(test)]
@@ -1020,5 +1054,52 @@ mod tests {
             }
             other => panic!("Expected DecompressionFailed, got: {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_prepare_delta_does_not_advance_offset_until_ack_delta() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("ack_test.db");
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE t (x TEXT);
+             INSERT INTO t VALUES ('row1');",
+        )
+        .expect("seed wal");
+
+        let mut streamer = WalReplicationStreamer::new(&db_path);
+        let (pack1, ack1) = streamer
+            .prepare_delta()
+            .expect("prepare_delta 1")
+            .expect("expected initial delta");
+        assert_eq!(
+            streamer.status().unwrap().lag.last_replicated_frame,
+            0,
+            "prepare_delta must NOT advance offset before ack_delta"
+        );
+
+        // Calling prepare_delta again before ack yields the exact same frame range.
+        let (pack2, ack2) = streamer
+            .prepare_delta()
+            .expect("prepare_delta 2")
+            .expect("expected unacked delta to remain available");
+        assert_eq!(pack1.start_frame, pack2.start_frame);
+        assert_eq!(pack1.end_frame, pack2.end_frame);
+        assert_eq!(ack1.end_frame, ack2.end_frame);
+
+        // After ack_delta, offset advances and no pending delta remains.
+        streamer.ack_delta(ack2);
+        assert_eq!(
+            streamer.status().unwrap().lag.last_replicated_frame,
+            pack1.end_frame
+        );
+        assert!(
+            streamer
+                .prepare_delta()
+                .expect("prepare after ack")
+                .is_none(),
+            "no new frames after ack_delta"
+        );
     }
 }

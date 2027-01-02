@@ -22,21 +22,27 @@ pub fn build_session_handoff(
         session_id.as_deref(),
         &workspace,
     );
+    let current_goal = request
+        .current_goal
+        .as_deref()
+        .map(strip_private_content)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let mut packet = SessionHandoffPacket {
         session_id,
         workspace,
         created_at: chrono::Utc::now().to_rfc3339(),
         summary,
-        current_goal: request.current_goal.clone(),
+        current_goal,
         open_items: Vec::new(),
         decisions: item_list(&request.decisions_made, None),
         verification: verification_items(&request),
         risks: item_list(&request.known_risks, None),
         blockers: item_list(&request.blockers, None),
-        files_touched: request.files_touched.clone(),
-        tests_run: request.tests_run.clone(),
-        tests_not_run: request.tests_not_run.clone(),
+        files_touched: sanitize_string_list(&request.files_touched),
+        tests_run: sanitize_string_list(&request.tests_run),
+        tests_not_run: sanitize_string_list(&request.tests_not_run),
         next_steps: merged_next_steps(&request.next_steps, &request.next_session_hints),
         source_memory_ids: Vec::new(),
         source_context_event_ids: Vec::new(),
@@ -66,11 +72,11 @@ pub fn build_session_handoff(
     }
 
     if request.include_digest {
-        if let Some(query) = request
+        let digest_query = packet
             .current_goal
             .as_deref()
-            .or(request.summary.as_deref())
-        {
+            .or_else(|| request.summary.as_deref().map(|_| packet.summary.as_str()));
+        if let Some(query) = digest_query {
             match collect_topic_digest_items(storage, &packet.workspace, query) {
                 Ok(mut digest_items) => {
                     digest_items.retain(|item| {
@@ -141,14 +147,26 @@ fn resolve_session_id(
 }
 
 fn handoff_summary(requested: Option<&str>, session_id: Option<&str>, workspace: &str) -> String {
-    if let Some(summary) = requested.map(str::trim).filter(|value| !value.is_empty()) {
-        return summary.to_string();
+    if let Some(summary) = requested
+        .map(strip_private_content)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    {
+        return summary;
     }
 
     match session_id {
         Some(id) => format!("Session {id} handoff"),
         None => format!("Workspace {workspace} handoff"),
     }
+}
+
+fn sanitize_string_list(values: &[String]) -> Vec<String> {
+    values
+        .iter()
+        .map(|value| strip_private_content(value).trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect()
 }
 
 fn item_list(values: &[String], detail: Option<&str>) -> Vec<HandoffItem> {
@@ -184,10 +202,10 @@ fn verification_items(request: &SessionHandoffRequest) -> Vec<HandoffItem> {
 }
 
 fn merged_next_steps(next_steps: &[String], hints: &[String]) -> Vec<String> {
-    let mut merged = next_steps.to_vec();
-    for hint in hints {
-        if !hint.trim().is_empty() && !merged.iter().any(|step| step == hint) {
-            merged.push(hint.clone());
+    let mut merged = sanitize_string_list(next_steps);
+    for hint in sanitize_string_list(hints) {
+        if !merged.iter().any(|step| step == &hint) {
+            merged.push(hint);
         }
     }
     merged

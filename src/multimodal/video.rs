@@ -494,11 +494,45 @@ impl VideoProcessor {
             self.extract_keyframes_owned(path, DEFAULT_KEYFRAME_COUNT)?;
 
         // Describe each keyframe using the vision provider
+        const MAX_KEYFRAME_BYTES: u64 = 50 * 1024 * 1024;
         let mut keyframe_descriptions = Vec::with_capacity(frames_path.len());
         for frame_path in &frames_path {
-            let image_bytes = std::fs::read(frame_path).map_err(|e| {
-                EngramError::Storage(format!("Cannot read frame '{}': {e}", frame_path.display()))
-            })?;
+            let image_bytes = {
+                use std::io::Read;
+                let file = std::fs::File::open(frame_path).map_err(|e| {
+                    EngramError::Storage(format!(
+                        "Cannot read frame '{}': {e}",
+                        frame_path.display()
+                    ))
+                })?;
+                if let Ok(meta) = file.metadata() {
+                    if meta.len() > MAX_KEYFRAME_BYTES {
+                        return Err(EngramError::InvalidInput(format!(
+                            "Extracted keyframe '{}' is {} bytes, exceeding max allowed {} bytes",
+                            frame_path.display(),
+                            meta.len(),
+                            MAX_KEYFRAME_BYTES
+                        )));
+                    }
+                }
+                let mut buf = Vec::new();
+                file.take(MAX_KEYFRAME_BYTES.saturating_add(1))
+                    .read_to_end(&mut buf)
+                    .map_err(|e| {
+                        EngramError::Storage(format!(
+                            "Cannot read frame '{}': {e}",
+                            frame_path.display()
+                        ))
+                    })?;
+                if buf.len() as u64 > MAX_KEYFRAME_BYTES {
+                    return Err(EngramError::InvalidInput(format!(
+                        "Extracted keyframe '{}' exceeds max allowed {} bytes",
+                        frame_path.display(),
+                        MAX_KEYFRAME_BYTES
+                    )));
+                }
+                buf
+            };
 
             let input = VisionInput {
                 image_bytes,

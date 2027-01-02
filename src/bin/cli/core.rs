@@ -52,7 +52,7 @@ pub(crate) fn create(
 }
 
 pub(crate) fn get(storage: &Storage, id: i64) -> Result<()> {
-    let memory = storage.with_connection(|conn| get_memory(conn, id))?;
+    let memory = storage.with_connection(|conn| get_memory_readonly(conn, id))?;
     println!("{}", serde_json::to_string_pretty(&memory)?);
     Ok(())
 }
@@ -196,5 +196,37 @@ mod tests {
             .find(|index| index.name == "embeddings")
             .unwrap();
         assert_eq!(embeddings.status, DerivedIndexStatus::Backlogged);
+    }
+
+    #[test]
+    fn get_is_pure_read_and_does_not_mutate_access_count() {
+        let storage = Storage::open_in_memory().unwrap();
+        let mem = storage
+            .with_transaction(|conn| {
+                create_memory(
+                    conn,
+                    &CreateMemoryInput {
+                        content: "pure read probe".into(),
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap();
+
+        get(&storage, mem.id).unwrap();
+
+        let access_count: i64 = storage
+            .with_connection(|conn| {
+                Ok(conn.query_row(
+                    "SELECT access_count FROM memories WHERE id = ?1",
+                    [mem.id],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(
+            access_count, 0,
+            "CLI `get` must use get_memory_readonly so pure-read CLI commands never mutate SQLite"
+        );
     }
 }

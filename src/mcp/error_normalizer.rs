@@ -16,7 +16,11 @@ pub fn infer_error_code(msg: &str) -> &'static str {
         ToolErrorCode::NotFound.as_str()
     } else if lower.contains("permission")
         || lower.contains("unauthorized")
-        || lower.contains("requires")
+        || lower.contains("forbidden")
+        || lower.contains("requires admin")
+        || lower.contains("requires maintenance")
+        || lower.contains("requires read_only")
+        || lower.contains("requires scoped_write")
     {
         ToolErrorCode::PermissionDenied.as_str()
     } else if lower.contains("conflict") || lower.contains("duplicate") {
@@ -105,5 +109,25 @@ mod tests {
         let success = json!({"status": "success", "id": 123});
         let normalized = normalize_tool_output(success.clone());
         assert_eq!(normalized, success);
+    }
+
+    #[test]
+    fn test_infer_error_code_does_not_misclassify_feature_or_precondition_requires() {
+        assert_ne!(
+            infer_error_code("This tool requires the 'multimodal' feature"),
+            "permission_denied"
+        );
+        assert_ne!(
+            infer_error_code("apply requires confirm=true"),
+            "permission_denied"
+        );
+        assert_eq!(
+            infer_error_code("operation requires admin role"),
+            "permission_denied"
+        );
+        assert_eq!(
+            infer_error_code("This action requires maintenance permission"),
+            "permission_denied"
+        );
     }
 }

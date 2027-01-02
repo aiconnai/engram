@@ -21,12 +21,12 @@ pub fn memory_detect_conflicts(ctx: &HandlerContext, params: Value) -> Value {
 
     ctx.storage
         .with_connection(|conn| {
-            let conflicts = ConflictDetector::detect_all(conn)?;
+            let mut conflicts = ConflictDetector::detect_all(conn)?;
             let count = conflicts.len();
 
             if save {
-                for conflict in &conflicts {
-                    ConflictResolver::save_conflict(conn, conflict)?;
+                for conflict in &mut conflicts {
+                    conflict.id = ConflictResolver::save_conflict(conn, conflict)?;
                 }
             }
 
@@ -49,16 +49,29 @@ pub fn memory_resolve_conflict(ctx: &HandlerContext, params: Value) -> Value {
         Some(id) => id,
         None => return json!({"error": "conflict_id is required"}),
     };
-    let strategy_str = params
-        .get("strategy")
-        .and_then(|v| v.as_str())
-        .unwrap_or("keep_newer");
-
-    let strategy = match strategy_str {
-        "keep_higher_confidence" => ResolutionStrategy::KeepHigherConfidence,
-        "merge" => ResolutionStrategy::Merge,
-        "manual" => ResolutionStrategy::Manual,
-        _ => ResolutionStrategy::KeepNewer,
+    let (strategy_str, strategy) = match params.get("strategy") {
+        None | Some(Value::Null) => ("keep_newer", ResolutionStrategy::KeepNewer),
+        Some(Value::String(s)) => match s.as_str() {
+            "keep_newer" => ("keep_newer", ResolutionStrategy::KeepNewer),
+            "keep_higher_confidence" => (
+                "keep_higher_confidence",
+                ResolutionStrategy::KeepHigherConfidence,
+            ),
+            "merge" => ("merge", ResolutionStrategy::Merge),
+            "manual" => ("manual", ResolutionStrategy::Manual),
+            other => {
+                return json!({
+                    "error": format!(
+                        "unknown conflict resolution strategy '{other}'; expected one of: keep_newer, keep_higher_confidence, merge, manual"
+                    )
+                });
+            }
+        },
+        Some(_) => {
+            return json!({
+                "error": "invalid strategy parameter: expected a string (one of: keep_newer, keep_higher_confidence, merge, manual)"
+            });
+        }
     };
 
     ctx.storage
@@ -669,5 +682,78 @@ mod tests {
             })
             .expect("query enrichment_events");
         assert_eq!(count, 1, "expected 1 garden event, got {count}");
+    }
+
+    #[test]
+    fn memory_resolve_conflict_rejects_unknown_and_non_string_strategy() {
+        let ctx = test_ctx();
+
+        for (label, params) in [
+            (
+                "unknown string",
+                json!({"conflict_id": 1, "strategy": "drop_everything"}),
+            ),
+            ("non-string", json!({"conflict_id": 1, "strategy": 42})),
+        ] {
+            let res = memory_resolve_conflict(&ctx, params);
+            let err = res
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            assert!(
+                err.to_lowercase().contains("strategy"),
+                "{label}: expected explicit strategy validation error, got {res}"
+            );
+        }
+    }
+
+    #[test]
+    fn memory_detect_conflicts_save_populates_persisted_conflict_ids() {
+        use crate::storage::create_memory;
+        use crate::types::CreateMemoryInput;
+
+        let ctx = test_ctx();
+        ctx.storage
+            .with_transaction(|conn| {
+                let m1 = create_memory(
+                    conn,
+                    &CreateMemoryInput {
+                        content: "conflict source".into(),
+                        ..Default::default()
+                    },
+                )?
+                .id;
+                let m2 = create_memory(
+                    conn,
+                    &CreateMemoryInput {
+                        content: "conflict target".into(),
+                        ..Default::default()
+                    },
+                )?
+                .id;
+                conn.execute(
+                    "INSERT INTO crossrefs (from_id, to_id, edge_type, score, confidence, strength)
+                     VALUES (?1, ?2, 'supports', 0.9, 0.9, 0.9)",
+                    rusqlite::params![m1, m2],
+                )?;
+                conn.execute(
+                    "INSERT INTO crossrefs (from_id, to_id, edge_type, score, confidence, strength)
+                     VALUES (?1, ?2, 'contradicts', 0.5, 0.5, 0.5)",
+                    rusqlite::params![m1, m2],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let resp = memory_detect_conflicts(&ctx, json!({"save": true}));
+        let conflicts = resp["conflicts"].as_array().expect("conflicts array");
+        assert!(
+            !conflicts.is_empty(),
+            "expected detected contradiction on real migrated DB: {resp}"
+        );
+        assert!(
+            conflicts[0]["id"].as_i64().unwrap_or(0) > 0,
+            "saved conflict must carry persisted positive id: {resp}"
+        );
     }
 }

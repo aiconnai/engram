@@ -12,7 +12,7 @@
 
 use serde_json::{json, Value};
 
-use crate::auth::TransportPrincipal;
+use crate::auth::{Permission, ResourceType, TransportPrincipal};
 use crate::mcp::permission::allows_implicit_memory_write;
 use crate::mcp::protocol::ResourceTemplate;
 use crate::mcp::workspace_guard::{ensure_memory_access, is_workspace_restricted};
@@ -120,6 +120,11 @@ pub fn read_resource_as(
     uri: &str,
     principal: Option<&TransportPrincipal>,
 ) -> Result<Value, String> {
+    if let Some(p) = principal {
+        if !p.has_permission(Permission::Read, ResourceType::Memory) {
+            return Err(format!("Permission denied for resource URI: {uri}"));
+        }
+    }
     let track_access = allows_implicit_memory_write(&Value::Null, principal);
     let Some(principal) = principal.filter(|p| is_workspace_restricted(p)) else {
         return read_resource_inner(storage, uri, track_access);
@@ -151,6 +156,11 @@ fn authorize_resource_uri(
     uri: &str,
     principal: Option<&TransportPrincipal>,
 ) -> Result<(), String> {
+    if let Some(p) = principal {
+        if !p.has_permission(Permission::Read, ResourceType::Memory) {
+            return Err(format!("Permission denied for resource URI: {uri}"));
+        }
+    }
     let Some(principal) = principal.filter(|p| is_workspace_restricted(p)) else {
         return Ok(());
     };
@@ -444,4 +454,34 @@ fn read_workspace_memories(
             }))
         })
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod resource_auth_tests {
+    use super::*;
+    use crate::auth::{PermissionSet, TokenClaims, UserId};
+    use chrono::Utc;
+
+    #[test]
+    fn unscoped_token_without_memory_read_permission_is_denied() {
+        let storage = Storage::open_in_memory().expect("in-memory storage");
+        let no_read_principal = TransportPrincipal::from_token_claims(TokenClaims {
+            user_id: UserId::from_string("no-read"),
+            key_id: "key-no-read".to_string(),
+            permissions: PermissionSet::new(),
+            namespace: None,
+            issued_at: Utc::now(),
+            expires_at: None,
+        })
+        .expect("principal");
+
+        assert!(
+            read_resource_as(&storage, "engram://stats", Some(&no_read_principal)).is_err(),
+            "unscoped token without Memory::Read must be denied read_resource_as"
+        );
+        assert!(
+            authorize_resource_uri(&storage, "engram://stats", Some(&no_read_principal)).is_err(),
+            "unscoped token without Memory::Read must be denied authorize_resource_uri"
+        );
+    }
 }

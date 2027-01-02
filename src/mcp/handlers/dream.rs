@@ -102,22 +102,22 @@ pub fn dream_consolidation_status(ctx: &HandlerContext, params: Value) -> Value 
 
     match ctx.storage.with_connection(|conn| {
         let active_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM memories WHERE workspace = ?1 AND lifecycle_state = 'active'",
+            "SELECT COUNT(*) FROM memories WHERE workspace = ?1 AND valid_to IS NULL AND lifecycle_state = 'active'",
             params![workspace.as_str()],
             |r| r.get(0),
         )?;
         let archived_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM memories WHERE workspace = ?1 AND lifecycle_state = 'archived'",
+            "SELECT COUNT(*) FROM memories WHERE workspace = ?1 AND valid_to IS NULL AND lifecycle_state = 'archived'",
             params![workspace],
             |r| r.get(0),
         )?;
         let digest_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM memories WHERE workspace = ?1 AND memory_type = 'summary'",
+            "SELECT COUNT(*) FROM memories WHERE workspace = ?1 AND valid_to IS NULL AND memory_type = 'summary'",
             params![workspace],
             |r| r.get(0),
         )?;
         let procedural_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM memories WHERE workspace = ?1 AND memory_type = 'procedural'",
+            "SELECT COUNT(*) FROM memories WHERE workspace = ?1 AND valid_to IS NULL AND memory_type = 'procedural'",
             params![workspace],
             |r| r.get(0),
         )?;

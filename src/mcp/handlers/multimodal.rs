@@ -112,6 +112,17 @@ pub fn memory_transcribe_audio(ctx: &HandlerContext, params: Value) -> Value {
     if let Err(e) = ctx.storage.refuse_active_sqlite_artifact(&validated_audio) {
         return json!({"error": e.to_string()});
     }
+    if let Ok(meta) = std::fs::metadata(&validated_audio) {
+        if meta.len() > MAX_MEDIA_FILE_BYTES {
+            return json!({
+                "error": format!(
+                    "Audio file exceeds max allowed {} bytes (got {} bytes)",
+                    MAX_MEDIA_FILE_BYTES,
+                    meta.len()
+                )
+            });
+        }
+    }
 
     let transcriber = match AudioTranscriberFactory::from_env() {
         Ok(t) => t,
@@ -224,6 +235,17 @@ pub fn memory_process_video(ctx: &HandlerContext, params: Value) -> Value {
     };
     if let Err(e) = ctx.storage.refuse_active_sqlite_artifact(&validated_video) {
         return json!({"error": e.to_string()});
+    }
+    if let Ok(meta) = std::fs::metadata(&validated_video) {
+        if meta.len() > MAX_MEDIA_FILE_BYTES {
+            return json!({
+                "error": format!(
+                    "Video file exceeds max allowed {} bytes (got {} bytes)",
+                    MAX_MEDIA_FILE_BYTES,
+                    meta.len()
+                )
+            });
+        }
     }
 
     let processor = VideoProcessor::new();

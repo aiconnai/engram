@@ -325,12 +325,13 @@ impl McpService for GrpcMcpService {
             Status::unavailable("Real-time events are not enabled on this server")
         })?;
 
-        // Parse requested event type filters (empty = all).
-        let type_filters: Vec<EventType> = sub_req
-            .event_types
-            .iter()
-            .filter_map(|s| parse_event_type(s))
-            .collect();
+        // Parse requested event type filters (empty = all; unknown types fail closed).
+        let mut type_filters = Vec::with_capacity(sub_req.event_types.len());
+        for raw in &sub_req.event_types {
+            let parsed = parse_event_type(raw)
+                .ok_or_else(|| Status::invalid_argument(format!("unknown event_type: {raw}")))?;
+            type_filters.push(parsed);
+        }
 
         let workspace_filter = if sub_req.workspace.is_empty() {
             None
@@ -407,6 +408,30 @@ pub async fn serve_grpc(
     api_key: Option<String>,
     realtime: Option<RealtimeManager>,
 ) -> crate::error::Result<()> {
+    serve_grpc_with_shutdown(
+        handler,
+        addr,
+        api_key,
+        realtime,
+        crate::mcp::shutdown_signal(),
+    )
+    .await
+}
+
+/// Start the gRPC server with a caller-supplied shutdown future so coordinated
+/// `ShutdownToken` signals stop the listener deterministically.
+#[doc(hidden)]
+#[allow(clippy::result_large_err)]
+pub async fn serve_grpc_with_shutdown<F>(
+    handler: Arc<dyn McpHandler>,
+    addr: SocketAddr,
+    api_key: Option<String>,
+    realtime: Option<RealtimeManager>,
+    shutdown: F,
+) -> crate::error::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     let api_key = api_key.filter(|key| !key.is_empty());
     if !addr.ip().is_loopback() && api_key.is_none() {
         return Err(crate::error::EngramError::Internal(
@@ -427,7 +452,7 @@ pub async fn serve_grpc(
 
     Server::builder()
         .add_service(service)
-        .serve_with_shutdown(addr, crate::mcp::shutdown_signal())
+        .serve_with_shutdown(addr, shutdown)
         .await
         .map_err(|e| crate::error::EngramError::Internal(e.to_string()))?;
 
@@ -800,5 +825,62 @@ mod tests {
         let err = svc.call(req).await.unwrap_err();
 
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn grpc_subscribe_rejects_unknown_event_types_fail_closed() {
+        let realtime = RealtimeManager::new();
+        let svc = GrpcMcpService::new(Arc::new(EchoHandler), None, Some(realtime));
+
+        for invalid_list in [
+            vec!["totally_bogus_event".to_string()],
+            vec!["memory_created".to_string(), "not_a_real_event".to_string()],
+        ] {
+            let mut req = Request::new(SubscribeRequest {
+                event_types: invalid_list.clone(),
+                workspace: "default".to_string(),
+            });
+            req.extensions_mut()
+                .insert(TransportPrincipal::anonymous_loopback());
+
+            let err = match svc.subscribe(req).await {
+                Ok(_) => {
+                    panic!("subscribe must fail closed on invalid event_types {invalid_list:?}")
+                }
+                Err(status) => status,
+            };
+            assert_eq!(
+                err.code(),
+                tonic::Code::InvalidArgument,
+                "expected InvalidArgument for {invalid_list:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_grpc_with_shutdown_stops_cleanly_on_signal() {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe");
+        let addr = probe.local_addr().expect("local_addr");
+        drop(probe);
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            serve_grpc_with_shutdown(Arc::new(EchoHandler), addr, None, None, async move {
+                let _ = rx.await;
+            })
+            .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let _ = tx.send(());
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), handle)
+            .await
+            .expect("gRPC server did not shut down within 3s")
+            .expect("gRPC task panicked");
+        assert!(
+            result.is_ok(),
+            "serve_grpc_with_shutdown failed: {result:?}"
+        );
     }
 }

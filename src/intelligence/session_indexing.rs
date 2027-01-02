@@ -670,13 +670,14 @@ pub fn list_sessions(
 
 /// Delete a session and all its chunks
 pub fn delete_session(conn: &Connection, session_id: &str) -> Result<()> {
-    // Delete memories associated with chunks (soft delete)
+    let now = Utc::now().to_rfc3339();
+    // Delete memories associated with chunks (soft delete, RFC3339 UTC per Invariant #3)
     conn.execute(
         r#"
-        UPDATE memories SET valid_to = datetime('now')
-        WHERE id IN (SELECT memory_id FROM session_chunks WHERE session_id = ?)
+        UPDATE memories SET valid_to = ?1
+        WHERE id IN (SELECT memory_id FROM session_chunks WHERE session_id = ?2)
         "#,
-        params![session_id],
+        params![now, session_id],
     )?;
 
     // Delete chunk mappings
@@ -805,5 +806,43 @@ mod tests {
         let content = format_chunk_content(&messages);
         assert!(content.contains("[user]: Hello"));
         assert!(content.contains("[assistant]: Hi there!"));
+    }
+
+    #[test]
+    fn test_delete_session_writes_rfc3339_valid_to() {
+        let storage = crate::storage::Storage::open_in_memory().expect("in-memory storage");
+        let valid_to = storage
+            .with_transaction(|conn| {
+                let mem = crate::storage::queries::create_memory(
+                    conn,
+                    &crate::types::CreateMemoryInput {
+                        content: "session chunk content".into(),
+                        ..Default::default()
+                    },
+                )?;
+                conn.execute(
+                    "INSERT INTO sessions (session_id, workspace, started_at, message_count, chunk_count)
+                     VALUES ('sess-rfc', 'default', '2026-01-01T00:00:00Z', 1, 1)",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO session_chunks (session_id, memory_id, chunk_index, start_message_index, end_message_index)
+                     VALUES ('sess-rfc', ?1, 0, 0, 0)",
+                    params![mem.id],
+                )?;
+                delete_session(conn, "sess-rfc")?;
+                let vt: String = conn.query_row(
+                    "SELECT valid_to FROM memories WHERE id = ?1",
+                    params![mem.id],
+                    |r| r.get(0),
+                )?;
+                Ok(vt)
+            })
+            .expect("delete_session");
+
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&valid_to).is_ok(),
+            "delete_session valid_to must be RFC3339 (Invariant #3), got: {valid_to}"
+        );
     }
 }

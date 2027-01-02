@@ -9,7 +9,7 @@ use super::{Conflict, ConflictType, ResolutionStrategy, Severity};
 // Private helpers
 // =============================================================================
 
-/// Minimal representation of a row in `cross_references`.
+/// Minimal representation of a row in `crossrefs`.
 #[derive(Debug)]
 pub(super) struct EdgeRow {
     pub(crate) id: i64,
@@ -22,17 +22,18 @@ pub(super) struct EdgeRow {
     created_at: String,
 }
 
-/// Load all rows from `cross_references`. Returns empty vec if table does not
+/// Load all active rows from `crossrefs`. Returns empty vec if table does not
 /// exist.
 pub(super) fn load_all_edges(conn: &Connection) -> Result<Vec<EdgeRow>> {
-    if !table_exists(conn, "cross_references")? {
+    if !table_exists(conn, "crossrefs")? {
         return Ok(Vec::new());
     }
 
     let mut stmt = conn
         .prepare(
-            "SELECT id, from_id, to_id, relation_type, created_at
-             FROM   cross_references
+            "SELECT id, from_id, to_id, edge_type, created_at
+             FROM   crossrefs
+             WHERE  valid_to IS NULL
              ORDER  BY id ASC",
         )
         .map_err(EngramError::Database)?;
@@ -54,24 +55,52 @@ pub(super) fn load_all_edges(conn: &Connection) -> Result<Vec<EdgeRow>> {
     Ok(rows)
 }
 
-/// Iterative DFS for cycle detection. Detected cycles are appended to
-/// `conflicts`.
+/// Run a conflict-resolution write atomically, using `BEGIN IMMEDIATE` when
+/// called in autocommit mode or a named `SAVEPOINT` inside an existing transaction.
+pub(super) fn with_conflict_savepoint<T>(
+    conn: &Connection,
+    write: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if conn.is_autocommit() {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(EngramError::Database)?;
+        let value = write()?;
+        tx.commit().map_err(EngramError::Database)?;
+        return Ok(value);
+    }
+    conn.execute_batch("SAVEPOINT engram_conflict_resolve")
+        .map_err(EngramError::Database)?;
+    let result = write().and_then(|value| {
+        conn.execute_batch("RELEASE engram_conflict_resolve")
+            .map_err(EngramError::Database)?;
+        Ok(value)
+    });
+    if result.is_err() && !conn.is_autocommit() {
+        let _ = conn
+            .execute_batch("ROLLBACK TO engram_conflict_resolve; RELEASE engram_conflict_resolve");
+    }
+    result
+}
+
+/// Iterative DFS for cycle detection. Tracks exact traversed edge IDs along the
+/// active path so parallel edges between the same node pair are preserved.
 pub(super) fn dfs_detect_cycle(
     start: i64,
     adj: &HashMap<i64, Vec<(i64, i64)>>,
-    edge_map: &HashMap<(i64, i64), i64>,
     visited: &mut HashSet<i64>,
     rec_stack: &mut HashSet<i64>,
     conflicts: &mut Vec<Conflict>,
 ) {
-    // Stack items: (node, index into adj[node], parent_edge_id)
-    let mut stack: Vec<(i64, usize, Option<i64>)> = vec![(start, 0, None)];
-    let mut path: Vec<i64> = vec![start];
+    // Stack items: (node, index into adj[node])
+    let mut stack: Vec<(i64, usize)> = vec![(start, 0)];
+    // Path items: (node, incoming_edge_id_from_previous_node_in_path)
+    let mut path: Vec<(i64, Option<i64>)> = vec![(start, None)];
 
     visited.insert(start);
     rec_stack.insert(start);
 
-    while let Some((node, idx, _parent_edge)) = stack.last_mut() {
+    while let Some((node, idx)) = stack.last_mut() {
         let node = *node;
         let neighbors = adj.get(&node).map(|v| v.as_slice()).unwrap_or(&[]);
 
@@ -82,30 +111,26 @@ pub(super) fn dfs_detect_cycle(
             if !visited.contains(&neighbor) {
                 visited.insert(neighbor);
                 rec_stack.insert(neighbor);
-                path.push(neighbor);
-                stack.push((neighbor, 0, Some(edge_id)));
+                path.push((neighbor, Some(edge_id)));
+                stack.push((neighbor, 0));
             } else if rec_stack.contains(&neighbor) {
-                // Cycle detected — collect the edge IDs that form the cycle.
-                let cycle_start_pos = path.iter().position(|&n| n == neighbor).unwrap_or(0);
-                let cycle_nodes = &path[cycle_start_pos..];
-                let mut cycle_edge_ids: Vec<i64> = Vec::new();
-                for window in cycle_nodes.windows(2) {
-                    if let Some(&eid) = edge_map.get(&(window[0], window[1])) {
-                        cycle_edge_ids.push(eid);
-                    }
-                }
-                // Close the cycle: last node -> neighbor
-                if let Some(&eid) =
-                    edge_map.get(&(*cycle_nodes.last().unwrap_or(&neighbor), neighbor))
-                {
-                    cycle_edge_ids.push(eid);
-                }
+                // Cycle detected — collect the exact edge IDs traversed along the cycle.
+                let cycle_start_pos = path.iter().position(|&(n, _)| n == neighbor).unwrap_or(0);
+                let cycle_slice = &path[cycle_start_pos..];
+                let cycle_nodes: Vec<i64> = cycle_slice.iter().map(|&(n, _)| n).collect();
+                let mut cycle_edge_ids: Vec<i64> = cycle_slice
+                    .iter()
+                    .skip(1)
+                    .filter_map(|&(_, eid)| eid)
+                    .collect();
+                // Closing edge: current node -> neighbor
+                cycle_edge_ids.push(edge_id);
 
                 if !cycle_edge_ids.is_empty() {
                     conflicts.push(Conflict {
                         id: 0,
                         conflict_type: ConflictType::CyclicDependency,
-                        edge_ids: cycle_edge_ids.clone(),
+                        edge_ids: cycle_edge_ids,
                         description: format!("Cycle detected involving nodes: {:?}", cycle_nodes),
                         severity: Severity::Medium,
                         resolved_at: None,

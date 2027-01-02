@@ -52,7 +52,7 @@ mod inner {
     /// Embedding client backed by a local Ollama instance.
     pub struct OllamaEmbedder {
         config: OllamaConfig,
-        client: reqwest::Client,
+        client: std::result::Result<reqwest::Client, String>,
     }
 
     impl OllamaEmbedder {
@@ -60,16 +60,19 @@ mod inner {
         pub fn new(config: OllamaConfig) -> Self {
             Self {
                 config,
-                client: crate::http_client::loopback_safe_client(),
+                client: crate::http_client::try_loopback_safe_client().map_err(|e| e.to_string()),
             }
         }
 
         /// Async call to the Ollama `/api/embeddings` endpoint.
         pub async fn embed_async(&self, text: &str) -> Result<Vec<f32>> {
+            let client = self
+                .client
+                .as_ref()
+                .map_err(|e| EngramError::Embedding(e.clone()))?;
             let url = format!("{}/api/embeddings", self.config.base_url);
 
-            let response = self
-                .client
+            let response = client
                 .post(&url)
                 .json(&serde_json::json!({
                     "model": self.config.model,

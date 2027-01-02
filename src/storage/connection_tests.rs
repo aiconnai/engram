@@ -653,3 +653,53 @@ fn in_memory_compact_runs_vacuum_and_bare_relative_disk_probe_checks_current_dir
         "bare relative filename must stat '.' instead of failing on non-existent file"
     );
 }
+
+#[test]
+fn open_readonly_does_not_mutate_journal_mode_or_allow_writes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("readonly_probe.db");
+    let cfg = StorageConfig {
+        db_path: db_path.to_string_lossy().to_string(),
+        storage_mode: StorageMode::CloudSafe, // DELETE journal mode
+        cloud_uri: None,
+        encrypt_cloud: false,
+        confidence_half_life_days: 30.0,
+        auto_sync: false,
+        sync_debounce_ms: 5000,
+    };
+
+    // Create DB in DELETE journal mode.
+    let rw = Storage::open(cfg.clone()).expect("open rw");
+    let mode_before: String = rw
+        .with_connection(|conn| Ok(conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(mode_before.to_lowercase(), "delete");
+    drop(rw);
+
+    // Opening read-only with StorageMode::Local must NOT flip journal_mode to WAL
+    // and must reject any write attempt.
+    let ro = Storage::open_readonly(StorageConfig {
+        storage_mode: StorageMode::Local,
+        ..cfg
+    })
+    .expect("open_readonly");
+    let mode_after: String = ro
+        .with_connection(|conn| Ok(conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(
+        mode_after.to_lowercase(),
+        "delete",
+        "open_readonly must not alter journal_mode"
+    );
+    let write_res = ro.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO memories (content, workspace) VALUES ('nope', 'default')",
+            [],
+        )?;
+        Ok(())
+    });
+    assert!(
+        write_res.is_err(),
+        "open_readonly must reject writes (SQLITE_OPEN_READ_ONLY + query_only=ON)"
+    );
+}

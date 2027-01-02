@@ -46,43 +46,41 @@ pub(crate) fn handle(storage: &Storage, action: PalaceAction) -> Result<()> {
             println!("{}", graph.render_ascii());
             Ok(())
         }
-        PalaceAction::Drawer { id } => {
-            storage.with_connection(
-                |conn| match engram::storage::queries::get_memory(conn, id) {
-                    Ok(mem) => {
-                        let scope_display = match mem.scope.scope_id() {
-                            Some(id) => format!("{}:{}", mem.scope.scope_type(), id),
-                            None => mem.scope.scope_type().to_string(),
-                        };
-                        println!(
-                            "📦 [DRAWER #{}] Type: {} | Scope: {}",
-                            mem.id,
-                            mem.memory_type.as_str(),
-                            scope_display
-                        );
-                        println!(
+        PalaceAction::Drawer { id } => storage.with_connection(|conn| {
+            match engram::storage::queries::get_memory_readonly(conn, id) {
+                Ok(mem) => {
+                    let scope_display = match mem.scope.scope_id() {
+                        Some(id) => format!("{}:{}", mem.scope.scope_type(), id),
+                        None => mem.scope.scope_type().to_string(),
+                    };
+                    println!(
+                        "📦 [DRAWER #{}] Type: {} | Scope: {}",
+                        mem.id,
+                        mem.memory_type.as_str(),
+                        scope_display
+                    );
+                    println!(
                         "────────────────────────────────────────────────────────────────────────"
                     );
-                        println!("{}", mem.content);
-                        println!(
+                    println!("{}", mem.content);
+                    println!(
                         "────────────────────────────────────────────────────────────────────────"
                     );
-                        println!(
-                            "Tags: {} | Importance: {:.2} | Created: {}",
-                            mem.tags.join(", "),
-                            mem.importance,
-                            mem.created_at
-                        );
-                        Ok(())
-                    }
-                    Err(EngramError::NotFound(_)) => {
-                        eprintln!("Error: Drawer with ID {} not found", id);
-                        Err(EngramError::NotFound(id))
-                    }
-                    Err(e) => Err(e),
-                },
-            )
-        }
+                    println!(
+                        "Tags: {} | Importance: {:.2} | Created: {}",
+                        mem.tags.join(", "),
+                        mem.importance,
+                        mem.created_at
+                    );
+                    Ok(())
+                }
+                Err(EngramError::NotFound(_)) => {
+                    eprintln!("Error: Drawer with ID {} not found", id);
+                    Err(EngramError::NotFound(id))
+                }
+                Err(e) => Err(e),
+            }
+        }),
         PalaceAction::Visualize {
             workspace,
             wing,

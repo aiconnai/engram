@@ -60,6 +60,26 @@ fn write_transition(
     content: Option<&str>,
     garden_report_created_at: Option<&str>,
 ) -> Result<Memory> {
+    if let Some(text) = content {
+        if text.trim().is_empty() {
+            return Err(EngramError::InvalidInput(
+                "Memory content cannot be empty".to_string(),
+            ));
+        }
+    }
+
+    super::core::with_memory_savepoint(conn, || {
+        write_transition_inner(conn, id, lifecycle_state, content, garden_report_created_at)
+    })
+}
+
+fn write_transition_inner(
+    conn: &Connection,
+    id: i64,
+    lifecycle_state: Option<LifecycleState>,
+    content: Option<&str>,
+    garden_report_created_at: Option<&str>,
+) -> Result<Memory> {
     let current = get_current_memory_including_expired(conn, id)?;
     let now = chrono::Utc::now().to_rfc3339();
     let lifecycle_state_value = lifecycle_state.map(|state| state.to_string());

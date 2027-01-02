@@ -96,14 +96,14 @@ impl RealtimeManager {
     /// The event is stamped with a sequential `seq_id`, pushed into the ring
     /// buffer, and sent over the broadcast channel.
     pub fn broadcast(&self, mut event: RealtimeEvent) {
-        // Stamp with sequential ID (fetch-and-increment, wraps at u64::MAX which
-        // is effectively never for any real-world workload).
-        let seq = self.next_seq_id.fetch_add(1, Ordering::Relaxed);
+        // Stamp seq_id, append to the replay ring, and broadcast to live
+        // subscribers under the same write lock so concurrent callers preserve
+        // strictly ascending seq_id ordering across both paths.
+        let mut buf = self.buffer.write();
+        let seq = self.next_seq_id.fetch_add(1, Ordering::AcqRel);
         event.seq_id = Some(seq);
 
-        // Push into ring buffer, evicting the oldest entry when full.
-        {
-            let mut buf = self.buffer.write();
+        if self.max_buffered_events > 0 {
             if buf.len() >= self.max_buffered_events {
                 buf.pop_front();
             }
@@ -130,7 +130,7 @@ impl RealtimeManager {
     /// Return the current value of the sequence counter (next ID to be issued).
     /// Mainly useful for tests.
     pub fn current_seq(&self) -> u64 {
-        self.next_seq_id.load(Ordering::Relaxed)
+        self.next_seq_id.load(Ordering::Acquire)
     }
 
     /// Get number of connected clients

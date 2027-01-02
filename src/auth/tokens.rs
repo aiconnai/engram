@@ -84,11 +84,13 @@ impl<'a> ApiKeyManager<'a> {
             .transpose()?;
 
         let permissions_json = serde_json::to_string(&permissions)?;
+        let now = Utc::now();
+        let created_at_str = now.to_rfc3339();
 
         self.conn.execute(
             r#"
             INSERT INTO api_keys (id, user_id, key_hash, key_salt, key_prefix, name, permissions, namespace, expires_at, is_active, created_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, datetime('now'))
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10)
             "#,
             params![
                 id,
@@ -100,6 +102,7 @@ impl<'a> ApiKeyManager<'a> {
                 permissions_json,
                 namespace,
                 expires_at.map(|dt| dt.to_rfc3339()),
+                created_at_str,
             ],
         )?;
 
@@ -113,7 +116,7 @@ impl<'a> ApiKeyManager<'a> {
             expires_at,
             last_used_at: None,
             is_active: true,
-            created_at: Utc::now(),
+            created_at: now,
         };
 
         Ok((api_key, raw_key))
@@ -189,9 +192,14 @@ impl<'a> ApiKeyManager<'a> {
                 return Ok(None);
             }
 
-            let expires_at = expires_at_str
-                .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
-                .map(|dt| dt.with_timezone(&Utc));
+            let expires_at = match expires_at_str {
+                Some(s) => match DateTime::parse_from_rfc3339(&s) {
+                    Ok(dt) => Some(dt.with_timezone(&Utc)),
+                    // Fail closed on unreadable/corrupt expiration timestamps.
+                    Err(_) => return Ok(None),
+                },
+                None => None,
+            };
 
             // Check expiration
             if let Some(exp) = expires_at {
@@ -200,10 +208,11 @@ impl<'a> ApiKeyManager<'a> {
                 }
             }
 
-            // Update last used
+            // Update last used with RFC3339 UTC timestamp (Invariant #3).
+            let last_used_now = Utc::now().to_rfc3339();
             self.conn.execute(
-                "UPDATE api_keys SET last_used_at = datetime('now') WHERE id = ?1",
-                params![key_id],
+                "UPDATE api_keys SET last_used_at = ?1 WHERE id = ?2",
+                params![last_used_now, key_id],
             )?;
 
             let permissions: PermissionSet = serde_json::from_str(&permissions_json)?;
@@ -538,5 +547,67 @@ mod tests {
             .query_row("SELECT key_salt FROM api_keys LIMIT 1", [], |r| r.get(0))
             .unwrap();
         assert!(!salt.is_empty(), "key_salt must be stored");
+    }
+
+    #[test]
+    fn test_api_key_timestamps_are_rfc3339_and_corrupt_expires_at_fails_closed() {
+        let conn = setup_db();
+        let user = User::new("rfcuser");
+        UserManager::new(&conn).create_user(&user, None).unwrap();
+
+        let manager = ApiKeyManager::new(&conn);
+        let (key, raw_key) = manager
+            .create_api_key(
+                &user.id,
+                "RFC3339 Key",
+                PermissionSet::standard_user(),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let created_raw: String = conn
+            .query_row(
+                "SELECT created_at FROM api_keys WHERE id = ?1",
+                params![key.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            DateTime::parse_from_rfc3339(&created_raw).is_ok(),
+            "created_at must be RFC3339 (Invariant #3), got: {created_raw}"
+        );
+
+        let claims = manager.validate_key(&raw_key).unwrap();
+        assert!(claims.is_some(), "valid key must authenticate");
+
+        let last_used_raw: String = conn
+            .query_row(
+                "SELECT last_used_at FROM api_keys WHERE id = ?1",
+                params![key.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            DateTime::parse_from_rfc3339(&last_used_raw).is_ok(),
+            "last_used_at must be RFC3339 (Invariant #3), got: {last_used_raw}"
+        );
+        let fetched = manager.get_key(&key.id).unwrap().unwrap();
+        assert!(
+            fetched.last_used_at.is_some(),
+            "get_key must parse RFC3339 last_used_at"
+        );
+
+        // Corrupt expires_at must fail closed (reject key), never silently skip expiry.
+        conn.execute(
+            "UPDATE api_keys SET expires_at = 'not-a-timestamp' WHERE id = ?1",
+            params![key.id],
+        )
+        .unwrap();
+        let corrupt_result = manager.validate_key(&raw_key).unwrap();
+        assert!(
+            corrupt_result.is_none(),
+            "unparseable expires_at must fail closed and reject the key"
+        );
     }
 }

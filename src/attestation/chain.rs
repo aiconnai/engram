@@ -498,7 +498,8 @@ impl AttestationChain {
                 }
 
                 // 2. Recompute record_hash and compare (constant-time).
-                // Supports v1 legacy delimiter format and v2 canonical format.
+                // Supports v1 legacy delimiter format and v2 canonical format;
+                // fail closed on any unknown hash_version.
                 let recomputed = match record.hash_version {
                     1 => {
                         let v1_hash = Self::compute_record_hash_v1(&record);
@@ -513,7 +514,12 @@ impl AttestationChain {
                             }
                         }
                     }
-                    _ => Self::compute_record_hash_v2(&record),
+                    2 => Self::compute_record_hash_v2(&record),
+                    other => {
+                        return Err(EngramError::Storage(format!(
+                            "unsupported attestation hash_version: {other}"
+                        )));
+                    }
                 };
                 let hash_ok: bool = recomputed
                     .as_bytes()
@@ -770,7 +776,7 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> Result<AttestationRecord> {
     let signature: Option<String> = row.get(9)?;
     let metadata_json: String = row.get(10)?;
     let created_at_str: Option<String> = row.get(11)?;
-    let hash_version: i32 = row.get(12).unwrap_or(1);
+    let hash_version: i32 = row.get(12)?;
 
     // M6: rusqlite's `Error::display()` does not embed the DB file path in its
     // string representation, so these errors are safe to propagate as-is.

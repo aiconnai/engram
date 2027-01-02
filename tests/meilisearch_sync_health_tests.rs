@@ -235,35 +235,79 @@ async fn mock_search(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_lowercase();
-    let limit = body.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+    let filter = body.get("filter").and_then(|v| v.as_str()).unwrap_or("");
+    let hits_per_page = body.get("hitsPerPage").and_then(|v| v.as_u64());
+    let limit = hits_per_page
+        .or_else(|| body.get("limit").and_then(|v| v.as_u64()))
+        .unwrap_or(50) as usize;
     let st = state.lock().unwrap();
-    let mut hits = Vec::new();
+    let mut matched = Vec::new();
     for doc in st.docs.values() {
         let content = doc
             .get("content")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_lowercase();
-        if q.is_empty() || content.contains(&q) {
-            let mut hit = doc.clone();
-            if let Some(obj) = hit.as_object_mut() {
-                obj.insert("_rankingScore".to_string(), json!(1.0));
+        if !q.is_empty() && !content.contains(&q) {
+            continue;
+        }
+        if !mock_doc_matches_filter(doc, filter) {
+            continue;
+        }
+        let mut hit = doc.clone();
+        if let Some(obj) = hit.as_object_mut() {
+            obj.insert("_rankingScore".to_string(), json!(1.0));
+        }
+        matched.push(hit);
+    }
+    let total = matched.len();
+    let hits: Vec<Value> = matched.into_iter().take(limit).collect();
+    if let Some(hpp) = hits_per_page {
+        Json(json!({
+            "hits": hits,
+            "query": q,
+            "processingTimeMs": 0,
+            "hitsPerPage": hpp,
+            "page": body.get("page").and_then(|v| v.as_u64()).unwrap_or(1),
+            "totalHits": total,
+            "totalPages": if hpp == 0 { 0 } else { total.div_ceil(hpp as usize) }
+        }))
+    } else {
+        Json(json!({
+            "hits": hits,
+            "query": q,
+            "processingTimeMs": 0,
+            "limit": limit,
+            "offset": 0,
+            "estimatedTotalHits": total
+        }))
+    }
+}
+
+fn mock_doc_matches_filter(doc: &Value, filter: &str) -> bool {
+    if filter.trim().is_empty() {
+        return true;
+    }
+    for clause in filter.split(" AND ") {
+        let clause = clause.trim();
+        if clause == "lifecycle_state != \"archived\"" {
+            let ls = doc
+                .get("lifecycle_state")
+                .and_then(|v| v.as_str())
+                .unwrap_or("active");
+            if ls == "archived" {
+                return false;
             }
-            hits.push(hit);
-            if hits.len() >= limit {
-                break;
+        } else if let Some(rest) = clause.strip_prefix("workspace = \"") {
+            if let Some(expected_ws) = rest.strip_suffix('"') {
+                let actual_ws = doc.get("workspace").and_then(|v| v.as_str()).unwrap_or("");
+                if actual_ws != expected_ws {
+                    return false;
+                }
             }
         }
     }
-    let total = hits.len();
-    Json(json!({
-        "hits": hits,
-        "query": q,
-        "processingTimeMs": 0,
-        "limit": limit,
-        "offset": 0,
-        "estimatedTotalHits": total
-    }))
+    true
 }
 
 fn spawn_mock_meili() -> (
@@ -666,5 +710,62 @@ fn failed_delete_task_returns_error_and_preserves_watermark_for_retry() {
     assert!(
         !state.lock().unwrap().docs.contains_key(&doc.id.to_string()),
         "retry after failed delete task must still observe and remove the soft-deleted doc"
+    );
+}
+
+#[test]
+fn count_memories_applies_list_options_workspace_and_archive_filters() {
+    use engram::types::ListOptions;
+
+    let (url, state, _handle) = spawn_mock_meili();
+    let meili = MeilisearchBackend::new(&url, None).expect("meili backend");
+    {
+        let mut st = state.lock().unwrap();
+        st.docs.insert(
+            "1".into(),
+            json!({"id": 1, "content": "a1", "workspace": "tenant-a", "lifecycle_state": "active"}),
+        );
+        st.docs.insert(
+            "2".into(),
+            json!({"id": 2, "content": "a2", "workspace": "tenant-a", "lifecycle_state": "active"}),
+        );
+        st.docs.insert(
+            "3".into(),
+            json!({"id": 3, "content": "a3", "workspace": "tenant-a", "lifecycle_state": "archived"}),
+        );
+        st.docs.insert(
+            "4".into(),
+            json!({"id": 4, "content": "b1", "workspace": "tenant-b", "lifecycle_state": "active"}),
+        );
+    }
+
+    assert_eq!(
+        meili
+            .count_memories(ListOptions {
+                workspace: Some("tenant-a".into()),
+                ..Default::default()
+            })
+            .expect("count tenant-a active"),
+        2,
+        "count_memories must filter by workspace and exclude archived by default"
+    );
+    assert_eq!(
+        meili
+            .count_memories(ListOptions {
+                workspace: Some("tenant-a".into()),
+                include_archived: true,
+                ..Default::default()
+            })
+            .expect("count tenant-a all"),
+        3
+    );
+    assert_eq!(
+        meili
+            .count_memories(ListOptions {
+                workspace: Some("tenant-b".into()),
+                ..Default::default()
+            })
+            .expect("count tenant-b active"),
+        1
     );
 }

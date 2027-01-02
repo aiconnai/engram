@@ -3,7 +3,7 @@ use rusqlite::{params, Connection};
 use crate::error::{EngramError, Result};
 
 use super::{Conflict, ResolutionResult, ResolutionStrategy};
-use crate::graph::conflicts::helpers::{chrono_now, row_to_conflict};
+use crate::graph::conflicts::helpers::{chrono_now, row_to_conflict, with_conflict_savepoint};
 
 // =============================================================================
 // ConflictResolver
@@ -13,51 +13,53 @@ use crate::graph::conflicts::helpers::{chrono_now, row_to_conflict};
 pub struct ConflictResolver;
 
 impl ConflictResolver {
-    /// Resolve a saved conflict by its ID using the given strategy.
+    /// Resolve a saved conflict by its ID using the given strategy atomically.
     pub fn resolve(
         conn: &Connection,
         conflict_id: i64,
         strategy: ResolutionStrategy,
     ) -> Result<ResolutionResult> {
-        let conflict = Self::get_conflict(conn, conflict_id)?
-            .ok_or_else(|| EngramError::NotFound(conflict_id))?;
+        with_conflict_savepoint(conn, || {
+            let conflict = Self::get_conflict(conn, conflict_id)?
+                .ok_or_else(|| EngramError::NotFound(conflict_id))?;
 
-        if conflict.resolved_at.is_some() {
-            return Err(EngramError::InvalidInput(format!(
-                "Conflict {} is already resolved",
-                conflict_id
-            )));
-        }
-
-        let edge_ids = &conflict.edge_ids;
-
-        let (edges_removed, edges_kept) = match strategy {
-            ResolutionStrategy::KeepNewer => resolve_keep_newer(conn, edge_ids)?,
-            ResolutionStrategy::KeepHigherConfidence => {
-                resolve_keep_higher_confidence(conn, edge_ids)?
+            if conflict.resolved_at.is_some() {
+                return Err(EngramError::InvalidInput(format!(
+                    "Conflict {} is already resolved",
+                    conflict_id
+                )));
             }
-            ResolutionStrategy::Merge => resolve_merge(conn, edge_ids)?,
-            ResolutionStrategy::Manual => {
-                // No edge modifications — just mark resolved.
-                (Vec::new(), edge_ids.clone())
-            }
-        };
 
-        // Mark the conflict as resolved.
-        let now = chrono_now();
-        conn.execute(
-            "UPDATE graph_conflicts
-             SET resolved_at = ?1, resolution_strategy = ?2
-             WHERE id = ?3",
-            params![now, strategy.as_str(), conflict_id],
-        )
-        .map_err(EngramError::Database)?;
+            let edge_ids = &conflict.edge_ids;
 
-        Ok(ResolutionResult {
-            conflict_id,
-            strategy,
-            edges_removed,
-            edges_kept,
+            let (edges_removed, edges_kept) = match strategy {
+                ResolutionStrategy::KeepNewer => resolve_keep_newer(conn, edge_ids)?,
+                ResolutionStrategy::KeepHigherConfidence => {
+                    resolve_keep_higher_confidence(conn, edge_ids)?
+                }
+                ResolutionStrategy::Merge => resolve_merge(conn, edge_ids)?,
+                ResolutionStrategy::Manual => {
+                    // No edge modifications — just mark resolved.
+                    (Vec::new(), edge_ids.clone())
+                }
+            };
+
+            // Mark the conflict as resolved atomically with edge mutations.
+            let now = chrono_now();
+            conn.execute(
+                "UPDATE graph_conflicts
+                 SET resolved_at = ?1, resolution_strategy = ?2
+                 WHERE id = ?3",
+                params![now, strategy.as_str(), conflict_id],
+            )
+            .map_err(EngramError::Database)?;
+
+            Ok(ResolutionResult {
+                conflict_id,
+                strategy,
+                edges_removed,
+                edges_kept,
+            })
         })
     }
 
@@ -152,34 +154,34 @@ impl ConflictResolver {
 // Resolution helpers
 // =============================================================================
 
-/// Keep the edge with the highest ID (most recently inserted) and remove the
-/// rest.  Returns `(removed, kept)`.
+/// Keep the edge with the newest `created_at` (breaking ties by highest `id`)
+/// and remove the rest. Returns `(removed, kept)`.
 fn resolve_keep_newer(conn: &Connection, edge_ids: &[i64]) -> Result<(Vec<i64>, Vec<i64>)> {
     if edge_ids.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
 
-    // Load creation timestamps from cross_references.
-    let mut id_times: Vec<(i64, String)> = edge_ids
-        .iter()
-        .filter_map(|&id| {
-            let ts: rusqlite::Result<String> = conn.query_row(
-                "SELECT created_at FROM cross_references WHERE id = ?1",
-                params![id],
-                |r| r.get(0),
-            );
-            ts.ok().map(|t| (id, t))
-        })
-        .collect();
-
-    // Sort ascending; the last element is the newest.
-    id_times.sort_by(|a, b| a.1.cmp(&b.1));
-
-    if id_times.is_empty() {
-        return Ok((Vec::new(), edge_ids.to_vec()));
+    // Load creation timestamps from crossrefs, propagating real SQLite errors.
+    let mut id_times: Vec<(i64, String)> = Vec::with_capacity(edge_ids.len());
+    for &id in edge_ids {
+        match conn.query_row(
+            "SELECT created_at FROM crossrefs WHERE id = ?1",
+            params![id],
+            |r| r.get::<_, String>(0),
+        ) {
+            Ok(ts) => id_times.push((id, ts)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(EngramError::Database(e)),
+        }
     }
 
-    let newest_id = id_times.last().unwrap().0;
+    // Sort ascending by (created_at, id); the last element is the newest.
+    id_times.sort_by(|a, b| (&a.1, a.0).cmp(&(&b.1, b.0)));
+
+    let Some(&(newest_id, _)) = id_times.last() else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+
     let to_remove: Vec<i64> = id_times
         .iter()
         .filter(|(id, _)| *id != newest_id)
@@ -187,15 +189,15 @@ fn resolve_keep_newer(conn: &Connection, edge_ids: &[i64]) -> Result<(Vec<i64>, 
         .collect();
 
     for &id in &to_remove {
-        conn.execute("DELETE FROM cross_references WHERE id = ?1", params![id])
+        conn.execute("DELETE FROM crossrefs WHERE id = ?1", params![id])
             .map_err(EngramError::Database)?;
     }
 
     Ok((to_remove, vec![newest_id]))
 }
 
-/// Keep the edge with the highest `strength` (confidence proxy) and remove the
-/// rest.  Returns `(removed, kept)`.
+/// Keep the edge with the highest `(confidence, strength, id)` and remove the
+/// rest. Returns `(removed, kept)`.
 fn resolve_keep_higher_confidence(
     conn: &Connection,
     edge_ids: &[i64],
@@ -204,81 +206,91 @@ fn resolve_keep_higher_confidence(
         return Ok((Vec::new(), Vec::new()));
     }
 
-    // Load strength from cross_references.
-    let mut id_strengths: Vec<(i64, f64)> = edge_ids
-        .iter()
-        .filter_map(|&id| {
-            let s: rusqlite::Result<f64> = conn.query_row(
-                "SELECT strength FROM cross_references WHERE id = ?1",
-                params![id],
-                |r| r.get(0),
-            );
-            s.ok().map(|strength| (id, strength))
-        })
-        .collect();
-
-    // Sort ascending; last element has highest strength.
-    id_strengths.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-
-    if id_strengths.is_empty() {
-        return Ok((Vec::new(), edge_ids.to_vec()));
+    // Load confidence & strength from crossrefs, propagating real SQLite errors.
+    let mut id_scores: Vec<(i64, f64, f64)> = Vec::with_capacity(edge_ids.len());
+    for &id in edge_ids {
+        match conn.query_row(
+            "SELECT confidence, strength FROM crossrefs WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?)),
+        ) {
+            Ok((confidence, strength)) => id_scores.push((id, confidence, strength)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(EngramError::Database(e)),
+        }
     }
 
-    let best_id = id_strengths.last().unwrap().0;
-    let to_remove: Vec<i64> = id_strengths
+    // Sort ascending by (confidence, strength, id); last element wins.
+    id_scores.sort_by(|a, b| {
+        a.1.total_cmp(&b.1)
+            .then_with(|| a.2.total_cmp(&b.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let Some(&(best_id, _, _)) = id_scores.last() else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+
+    let to_remove: Vec<i64> = id_scores
         .iter()
-        .filter(|(id, _)| *id != best_id)
-        .map(|(id, _)| *id)
+        .filter(|(id, _, _)| *id != best_id)
+        .map(|(id, _, _)| *id)
         .collect();
 
     for &id in &to_remove {
-        conn.execute("DELETE FROM cross_references WHERE id = ?1", params![id])
+        conn.execute("DELETE FROM crossrefs WHERE id = ?1", params![id])
             .map_err(EngramError::Database)?;
     }
 
     Ok((to_remove, vec![best_id]))
 }
 
-/// Merge edges: keep the one with the highest strength, update its metadata to
-/// be the JSON merge of all involved edges, then delete the rest.
-/// Returns `(removed, kept)`.
+/// Merge edges: keep the one with the highest `(confidence, strength, id)`,
+/// update its metadata to be the JSON merge of all involved edges, then delete
+/// the rest. Returns `(removed, kept)`.
 fn resolve_merge(conn: &Connection, edge_ids: &[i64]) -> Result<(Vec<i64>, Vec<i64>)> {
     if edge_ids.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
 
-    // Load all edge metadata.
-    let mut rows: Vec<(i64, f64, String)> = edge_ids
-        .iter()
-        .filter_map(|&id| {
-            conn.query_row(
-                "SELECT id, strength, metadata FROM cross_references WHERE id = ?1",
-                params![id],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, f64>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                },
-            )
-            .ok()
-        })
-        .collect();
-
-    if rows.is_empty() {
-        return Ok((Vec::new(), edge_ids.to_vec()));
+    // Load all edge metadata from crossrefs, propagating real SQLite errors.
+    let mut rows: Vec<(i64, f64, f64, String)> = Vec::with_capacity(edge_ids.len());
+    for &id in edge_ids {
+        match conn.query_row(
+            "SELECT id, confidence, strength, metadata FROM crossrefs WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, f64>(1)?,
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        ) {
+            Ok(row) => rows.push(row),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(EngramError::Database(e)),
+        }
     }
 
-    // Sort by strength desc; first element is the keeper.
-    rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    let (keep_id, keep_strength, keep_meta_str) = rows.remove(0);
+    if rows.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    // Sort descending by (confidence, strength, id); first element is the keeper.
+    rows.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| b.2.total_cmp(&a.2))
+            .then_with(|| b.0.cmp(&a.0))
+    });
+    let (keep_id, keep_confidence, keep_strength, keep_meta_str) = rows.remove(0);
 
     // Merge metadata JSON objects.
     let mut merged: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(&keep_meta_str).unwrap_or_default();
 
-    for (_, _, meta_str) in &rows {
+    for (_, _, _, meta_str) in &rows {
         if let Ok(serde_json::Value::Object(extra)) = serde_json::from_str(meta_str) {
             for (k, v) in extra {
                 merged.entry(k).or_insert(v);
@@ -289,15 +301,15 @@ fn resolve_merge(conn: &Connection, edge_ids: &[i64]) -> Result<(Vec<i64>, Vec<i
     let merged_str = serde_json::to_string(&serde_json::Value::Object(merged))?;
 
     conn.execute(
-        "UPDATE cross_references SET metadata = ?1, strength = ?2 WHERE id = ?3",
-        params![merged_str, keep_strength, keep_id],
+        "UPDATE crossrefs SET metadata = ?1, confidence = ?2, strength = ?3 WHERE id = ?4",
+        params![merged_str, keep_confidence, keep_strength, keep_id],
     )
     .map_err(EngramError::Database)?;
 
-    let to_remove: Vec<i64> = rows.iter().map(|(id, _, _)| *id).collect();
+    let to_remove: Vec<i64> = rows.iter().map(|(id, _, _, _)| *id).collect();
 
     for &id in &to_remove {
-        conn.execute("DELETE FROM cross_references WHERE id = ?1", params![id])
+        conn.execute("DELETE FROM crossrefs WHERE id = ?1", params![id])
             .map_err(EngramError::Database)?;
     }
 

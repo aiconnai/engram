@@ -58,7 +58,7 @@ mod inner {
     /// Embedding client backed by the Cohere API.
     pub struct CohereEmbedder {
         config: CohereConfig,
-        client: reqwest::Client,
+        client: std::result::Result<reqwest::Client, String>,
     }
 
     impl CohereEmbedder {
@@ -66,7 +66,7 @@ mod inner {
         pub fn new(config: CohereConfig) -> Self {
             Self {
                 config,
-                client: crate::http_client::loopback_safe_client(),
+                client: crate::http_client::try_loopback_safe_client().map_err(|e| e.to_string()),
             }
         }
 
@@ -75,10 +75,13 @@ mod inner {
         /// The `input_type` is fixed to `"search_document"` which is suitable
         /// for indexing content into a memory store.
         pub async fn embed_async(&self, text: &str) -> Result<Vec<f32>> {
+            let client = self
+                .client
+                .as_ref()
+                .map_err(|e| EngramError::Embedding(e.clone()))?;
             let url = format!("{}/embed", self.config.base_url);
 
-            let response = self
-                .client
+            let response = client
                 .post(&url)
                 .header("Authorization", format!("Bearer {}", self.config.api_key))
                 .json(&serde_json::json!({
@@ -134,10 +137,13 @@ mod inner {
                 return Ok(vec![]);
             }
 
+            let client = self
+                .client
+                .as_ref()
+                .map_err(|e| EngramError::Embedding(e.clone()))?;
             let url = format!("{}/embed", self.config.base_url);
 
-            let response = self
-                .client
+            let response = client
                 .post(&url)
                 .header("Authorization", format!("Bearer {}", self.config.api_key))
                 .json(&serde_json::json!({

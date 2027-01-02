@@ -1035,4 +1035,55 @@ crate::engram_server_only! {
             "memory_create should broadcast a realtime event when with_realtime is wired"
         );
     }
+
+    #[test]
+    fn test_hnsw_mutation_gate_wait_quiescent_returns_bool_and_separates_rxwr_from_rxhnsw() {
+        let gate = HnswMutationGate::new();
+        assert!(
+            gate.wait_quiescent(std::time::Duration::from_millis(5)),
+            "idle gate must report quiescent"
+        );
+
+        let permit = gate.enter();
+        assert!(
+            !gate.wait_quiescent(std::time::Duration::from_millis(15)),
+            "busy gate must report false on timeout"
+        );
+        drop(permit);
+        assert!(
+            gate.wait_quiescent(std::time::Duration::from_millis(5)),
+            "gate must report true once last permit drops"
+        );
+
+        // R_xwr: live local writer -> skip checkpoint AND retain lock
+        assert_eq!(finalize_hnsw_and_lock_decision(true, true, true), (false, true));
+        assert_eq!(finalize_hnsw_and_lock_decision(true, false, false), (false, true));
+        // R_xhnsw: no live writer, HNSW disabled (default) -> skip checkpoint, RELEASE lock
+        assert_eq!(finalize_hnsw_and_lock_decision(false, false, false), (false, false));
+        // R_xhnsw: no live writer, HNSW enabled + quiescent -> run checkpoint, RELEASE lock
+        assert_eq!(finalize_hnsw_and_lock_decision(false, true, true), (true, false));
+        // R_xhnsw: no live writer, HNSW enabled + not quiescent -> skip checkpoint, RELEASE lock
+        assert_eq!(finalize_hnsw_and_lock_decision(false, true, false), (false, false));
+    }
+
+    #[test]
+    fn test_args_debug_redacts_all_secret_fields() {
+        let args = Args::parse_from([
+            "engram-server",
+            "--openai-key",
+            "sk-debug-secret-1",
+            "--ws-auth-key",
+            "ws-debug-secret-2",
+            "--http-api-key",
+            "http-debug-secret-3",
+        ]);
+        let dbg = format!("{args:?}");
+        for secret in ["sk-debug-secret-1", "ws-debug-secret-2", "http-debug-secret-3"] {
+            assert!(
+                !dbg.contains(secret),
+                "Args Debug leaked secret {secret}: {dbg}"
+            );
+        }
+        assert!(dbg.contains("[REDACTED]"));
+    }
 }

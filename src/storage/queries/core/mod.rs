@@ -79,7 +79,10 @@ use memory_read::get_memory_internal;
 /// A caller may continue after an individual item fails (notably batch
 /// deletion). Roll back the row and its side effects together, even inside
 /// the caller's transaction. The name is fixed, never derived from input.
-fn with_memory_savepoint<T>(conn: &Connection, write: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(super) fn with_memory_savepoint<T>(
+    conn: &Connection,
+    write: impl FnOnce() -> Result<T>,
+) -> Result<T> {
     // An outermost SAVEPOINT starts deferred. Claim the writer before
     // reading, so contention uses SQLite's busy handler instead of a
     // snapshot upgrade that cannot wait. Never commit a caller's transaction.

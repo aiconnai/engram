@@ -186,6 +186,92 @@ fn strip_intent_markers(query: &str) -> String {
     query.to_string()
 }
 
+/// Filter related-graph entries so every referenced endpoint is an active memory
+/// belonging to the requested workspace (if any) and authorized for `ctx.principal`.
+fn filter_related_by_workspace(
+    ctx: &HandlerContext,
+    entries: Vec<Value>,
+    workspace: Option<&str>,
+) -> Vec<Value> {
+    if entries.is_empty() {
+        return entries;
+    }
+
+    let expected_ws = match workspace {
+        Some(raw) => match crate::types::normalize_workspace(raw) {
+            Ok(ws) => Some(ws),
+            Err(_) => return Vec::new(),
+        },
+        None => None,
+    };
+
+    if expected_ws.is_none() && ctx.principal.is_none() {
+        return entries;
+    }
+
+    let mut ids = std::collections::HashSet::new();
+    for entry in &entries {
+        if let Some(fid) = entry.get("from_id").and_then(|v| v.as_i64()) {
+            ids.insert(fid);
+        }
+        if let Some(tid) = entry.get("to_id").and_then(|v| v.as_i64()) {
+            ids.insert(tid);
+        }
+        if let Some(mid) = extract_id(entry) {
+            ids.insert(mid);
+        }
+    }
+
+    let ws_by_id = match ctx.storage.with_connection(|conn| {
+        let mut map = std::collections::HashMap::with_capacity(ids.len());
+        let mut stmt =
+            conn.prepare("SELECT workspace FROM memories WHERE id = ?1 AND valid_to IS NULL")?;
+        for id in &ids {
+            let ws: Option<String> = match stmt.query_row(rusqlite::params![id], |row| row.get(0)) {
+                Ok(w) => Some(w),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(e.into()),
+            };
+            if let Some(w) = ws {
+                map.insert(*id, w);
+            }
+        }
+        Ok::<_, crate::error::EngramError>(map)
+    }) {
+        Ok(map) => map,
+        Err(_) => return Vec::new(),
+    };
+
+    let endpoint_allowed = |id: i64| -> bool {
+        let Some(ws) = ws_by_id.get(&id) else {
+            return false;
+        };
+        if let Some(ref req_ws) = expected_ws {
+            if ws != req_ws {
+                return false;
+            }
+        }
+        if let Some(ref principal) = ctx.principal {
+            if !principal.allows_workspace(Some(ws)) {
+                return false;
+            }
+        }
+        true
+    };
+
+    entries
+        .into_iter()
+        .filter(|entry| {
+            let from_id = entry.get("from_id").and_then(|v| v.as_i64());
+            let to_id = entry.get("to_id").and_then(|v| v.as_i64());
+            match (from_id, to_id) {
+                (Some(fid), Some(tid)) => endpoint_allowed(fid) && endpoint_allowed(tid),
+                _ => extract_id(entry).is_some_and(endpoint_allowed),
+            }
+        })
+        .collect()
+}
+
 /// Run `memory_related` and return its results. Best-effort — empty on error.
 fn call_related(
     ctx: &HandlerContext,
@@ -200,8 +286,23 @@ fn call_related(
         return Vec::new();
     };
     let params = json!({ "id": seed_id, "limit": limit });
+
+    // Enforce the same authorization boundary as invoking `memory_related` directly
+    // (prevents restricted principals from bypassing `permission.rs:761-767`).
+    if crate::mcp::permission::check_tool_authorization(
+        None,
+        "memory_related",
+        &params,
+        ctx.principal.as_ref(),
+    )
+    .is_some()
+    {
+        return Vec::new();
+    }
+
     let resp = graph::memory_related(ctx, params);
-    extract_list(&resp, &["related", "results"])
+    let entries = extract_list(&resp, &["related", "results"]);
+    filter_related_by_workspace(ctx, entries, workspace)
 }
 
 /// Run `memory_get_project_context` and surface its memories list.

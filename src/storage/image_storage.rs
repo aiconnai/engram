@@ -240,9 +240,8 @@ impl LocalImageStorage {
     ) -> Result<UploadedImage> {
         let path = std::path::Path::new(file_path);
 
-        // Read file
-        let image_data = std::fs::read(path)
-            .map_err(|e| EngramError::Storage(format!("Failed to read file: {}", e)))?;
+        // Read file with strict 50 MiB ceiling (Invariant #26)
+        let image_data = read_local_media_bounded(path, MAX_IMAGE_STORAGE_FILE_BYTES)?;
 
         // Detect content type from extension
         let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("bin");
@@ -737,7 +736,7 @@ pub fn download_from_cloud(file_url: &str) -> crate::error::Result<Vec<u8>> {
                 ))
             })?;
             return rt.block_on(async {
-                let client = crate::http_client::loopback_safe_client();
+                let client = crate::http_client::try_loopback_safe_client()?;
                 let response = client.get(&url).send().await.map_err(|e| {
                     crate::error::EngramError::Storage(format!(
                         "Failed to download '{}': {}",
@@ -965,5 +964,24 @@ mod tests {
         assert_eq!(report.assets_uploaded, 0);
         assert_eq!(report.assets_failed, 0);
         assert!(report.dry_run);
+    }
+
+    #[test]
+    fn test_upload_from_file_rejects_oversized_image() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage_dir = dir.path().join("store");
+        let big = dir.path().join("huge.png");
+        let file = std::fs::File::create(&big).expect("create sparse image");
+        file.set_len(MAX_IMAGE_STORAGE_FILE_BYTES + 1)
+            .expect("set_len");
+
+        let store = LocalImageStorage::new(storage_dir).expect("local image storage");
+        let err = store
+            .upload_from_file(big.to_str().unwrap(), 1, 0)
+            .expect_err("upload_from_file must reject files > 50 MiB");
+        assert!(
+            matches!(err, EngramError::InvalidInput(_)),
+            "expected InvalidInput size error, got: {err:?}"
+        );
     }
 }

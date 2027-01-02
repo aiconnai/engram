@@ -321,3 +321,135 @@ fn memory_agent_status_keeps_global_count_for_unrestricted_callers() {
         assert_eq!(status["total_memories"], json!(2), "{status}");
     }
 }
+
+// ── P0-8: smart_retrieve & digest cross-workspace graph isolation ────────────
+
+fn seed_memory_id(ctx: &mut HandlerContext, workspace: &str, content: &str) -> i64 {
+    let created = dispatch_as(
+        ctx,
+        None,
+        "memory_create",
+        json!({"content": content, "workspace": workspace}),
+    );
+    assert!(created.get("error").is_none(), "seed failed: {created}");
+    created["id"].as_i64().expect("created memory id")
+}
+
+fn seed_crossref(ctx: &HandlerContext, from_id: i64, to_id: i64) {
+    ctx.storage
+        .with_transaction(|conn| {
+            conn.execute(
+                "INSERT INTO crossrefs (from_id, to_id, edge_type, score, confidence, strength, source_context)
+                 VALUES (?1, ?2, 'related_to', 0.95, 1.0, 1.0, 'cross-workspace-secret-edge')",
+                rusqlite::params![from_id, to_id],
+            )?;
+            Ok(())
+        })
+        .expect("insert crossref");
+}
+
+#[test]
+fn memory_smart_retrieve_does_not_bypass_related_guard_or_leak_foreign_workspace_edges() {
+    let mut ctx = test_ctx();
+    let own_seed = seed_memory_id(&mut ctx, OWN_WS, &format!("{MARKER} alpha primary note"));
+    let own_peer = seed_memory_id(&mut ctx, OWN_WS, "alpha peer note");
+    let foreign_peer = seed_memory_id(&mut ctx, FOREIGN_WS, "tenant-b secret note");
+    seed_crossref(&ctx, own_seed, own_peer);
+    seed_crossref(&ctx, own_seed, foreign_peer);
+
+    let namespaced = principal(Some(OWN_WS), PermissionSet::standard_user());
+
+    // Control: restricted principal cannot call memory_related directly.
+    let direct = dispatch_as(
+        &mut ctx,
+        Some(&namespaced),
+        "memory_related",
+        json!({"id": own_seed}),
+    );
+    assert_eq!(direct["error"]["code"], "permission_denied", "{direct}");
+
+    // Restricted principal via memory_smart_retrieve must not receive any crossref
+    // edges from memory_related (neither own nor foreign).
+    let restricted_resp = dispatch_as(
+        &mut ctx,
+        Some(&namespaced),
+        "memory_smart_retrieve",
+        json!({
+            "query": format!("related to {MARKER}"),
+            "workspace": OWN_WS,
+            "limit": 10
+        }),
+    );
+    let restricted_str = restricted_resp.to_string();
+    assert!(
+        !restricted_str.contains("cross-workspace-secret-edge"),
+        "restricted smart_retrieve bypassed memory_related guard: {restricted_resp}"
+    );
+    assert!(
+        !restricted_resp["results"]
+            .as_array()
+            .unwrap_or(&Vec::new())
+            .iter()
+            .any(|item| item.get("to_id") == Some(&json!(foreign_peer))
+                || item.get("from_id") == Some(&json!(foreign_peer))),
+        "restricted smart_retrieve leaked foreign edge id {foreign_peer}: {restricted_resp}"
+    );
+
+    // Even an unrestricted caller requesting a specific workspace must not see
+    // cross-workspace edges pointing into FOREIGN_WS.
+    let scoped_owner = dispatch_as(
+        &mut ctx,
+        None,
+        "memory_smart_retrieve",
+        json!({
+            "query": format!("related to {MARKER}"),
+            "workspace": OWN_WS,
+            "limit": 10
+        }),
+    );
+    let owner_results = scoped_owner["results"].as_array().expect("results array");
+    assert!(
+        !owner_results.iter().any(|item| {
+            item.get("to_id") == Some(&json!(foreign_peer))
+                || item.get("from_id") == Some(&json!(foreign_peer))
+        }),
+        "workspace-scoped smart_retrieve leaked foreign neighbor {foreign_peer}: {scoped_owner}"
+    );
+}
+
+#[test]
+fn memory_digest_filters_cross_workspace_graph_relationships() {
+    let mut ctx = test_ctx();
+    let own_seed = seed_memory_id(&mut ctx, OWN_WS, &format!("{MARKER} digest root"));
+    let own_peer = seed_memory_id(&mut ctx, OWN_WS, "same workspace neighbor");
+    let foreign_peer = seed_memory_id(&mut ctx, FOREIGN_WS, "foreign workspace neighbor");
+    seed_crossref(&ctx, own_seed, own_peer);
+    seed_crossref(&ctx, own_seed, foreign_peer);
+
+    let namespaced = principal(Some(OWN_WS), PermissionSet::standard_user());
+    for (label, who) in [("namespaced", Some(&namespaced)), ("owner", None)] {
+        let digest = dispatch_as(
+            &mut ctx,
+            who,
+            "memory_digest",
+            json!({
+                "topic": MARKER,
+                "workspace": OWN_WS,
+                "include_graph": true,
+                "include_operational_context": false
+            }),
+        );
+        let rels = digest["relationships"]
+            .as_array()
+            .expect("relationships array");
+        assert!(
+            rels.iter()
+                .any(|r| r["from_id"] == json!(own_seed) && r["to_id"] == json!(own_peer)),
+            "{label}: expected same-workspace relationship ({own_seed} -> {own_peer}): {digest}"
+        );
+        assert!(
+            !rels.iter().any(|r| r["from_id"] == json!(foreign_peer) || r["to_id"] == json!(foreign_peer)),
+            "{label}: memory_digest leaked foreign workspace relationship to {foreign_peer}: {digest}"
+        );
+    }
+}

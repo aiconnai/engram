@@ -280,15 +280,18 @@ impl OperationalContextPolicy {
     }
 
     fn apply_value(&mut self, value: &Value) {
+        // Monotonic tightening for email/phone redaction and custom secret
+        // patterns: caller params may add protections but cannot disable or wipe
+        // operator-configured redaction controls.
         if let Some(v) = value.get("redact_emails").and_then(parse_bool_value) {
-            self.redact_emails = v;
+            self.redact_emails |= v;
         }
         if let Some(v) = value
             .get("redact_phone_numbers")
             .or_else(|| value.get("redact_phones"))
             .and_then(parse_bool_value)
         {
-            self.redact_phone_numbers = v;
+            self.redact_phone_numbers |= v;
         }
         if let Some(v) = value.get("allow_sensitive_raw").and_then(parse_bool_value) {
             self.allow_sensitive_raw = v;
@@ -304,10 +307,11 @@ impl OperationalContextPolicy {
             .get("custom_secret_patterns")
             .and_then(Value::as_array)
         {
-            self.custom_secret_patterns = patterns
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect();
+            for pattern in patterns.iter().filter_map(|v| v.as_str()) {
+                if !self.custom_secret_patterns.iter().any(|p| p == pattern) {
+                    self.custom_secret_patterns.push(pattern.to_string());
+                }
+            }
         }
     }
 }
@@ -718,5 +722,43 @@ mod tests {
         assert!(policy.allow_sensitive_raw);
         assert!(policy.allow_sensitive_command_persistence);
         assert_eq!(policy.custom_secret_patterns.len(), 1);
+    }
+
+    #[test]
+    fn apply_value_cannot_disable_redaction_or_wipe_custom_patterns() {
+        let mut policy = OperationalContextPolicy {
+            redact_emails: true,
+            redact_phone_numbers: true,
+            custom_secret_patterns: vec!["BASE_SECRET_[0-9]+".to_string()],
+            ..Default::default()
+        };
+
+        policy.apply_value(&json!({
+            "redact_emails": false,
+            "redact_phone_numbers": false,
+            "custom_secret_patterns": ["EXTRA_SECRET_[A-Z]+"]
+        }));
+
+        assert!(
+            policy.redact_emails,
+            "caller params must not disable redact_emails"
+        );
+        assert!(
+            policy.redact_phone_numbers,
+            "caller params must not disable redact_phone_numbers"
+        );
+        assert!(
+            policy
+                .custom_secret_patterns
+                .contains(&"BASE_SECRET_[0-9]+".to_string()),
+            "caller params must not wipe existing custom_secret_patterns: {:?}",
+            policy.custom_secret_patterns
+        );
+        assert!(
+            policy
+                .custom_secret_patterns
+                .contains(&"EXTRA_SECRET_[A-Z]+".to_string()),
+            "caller params should still append additional custom patterns"
+        );
     }
 }

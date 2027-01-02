@@ -245,20 +245,32 @@ fn default_screenshot_dir() -> Result<PathBuf> {
     Ok(base.join("engram").join("screenshots"))
 }
 
-/// Invoke `screencapture` with the given arguments.
+/// Bounded timeout for `screencapture` subprocess calls (Invariant #24).
+const SCREENCAPTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const SCREENCAPTURE_STDOUT_CAP: usize = 1024 * 1024;
+const SCREENCAPTURE_STDERR_CAP: usize = 256 * 1024;
+
+/// Invoke `screencapture` with the given arguments under a strict timeout and
+/// process-group cleanup guard.
 ///
 /// The function waits for the process to exit and returns an error if
-/// the exit status is non-zero or the expected output file is absent.
+/// the exit status is non-zero, the command times out, or the expected output
+/// file is absent.
 fn run_screencapture(args: &[&str], expected_output: &PathBuf) -> Result<()> {
-    let status = Command::new("screencapture")
-        .args(args)
-        .status()
-        .map_err(|e| EngramError::Storage(format!("Failed to launch screencapture: {}", e)))?;
+    let mut cmd = Command::new("screencapture");
+    cmd.args(args);
+    let output = crate::multimodal::process::run_bounded(
+        &mut cmd,
+        SCREENCAPTURE_TIMEOUT,
+        SCREENCAPTURE_STDOUT_CAP,
+        SCREENCAPTURE_STDERR_CAP,
+    )
+    .map_err(|e| EngramError::Storage(format!("Failed to execute screencapture: {e:?}")))?;
 
-    if !status.success() {
+    if !output.status.success() {
         return Err(EngramError::Storage(format!(
             "screencapture exited with status {:?}",
-            status.code()
+            output.status.code()
         )));
     }
 
@@ -353,9 +365,19 @@ fn sanitize_app_name(app_name: &str) -> String {
 /// through `screencapture -L`. Returns `None` if the window ID cannot be
 /// determined (e.g., the app is not running or permissions are missing).
 fn find_window_id(app_name: &str) -> Option<u32> {
-    // Use screencapture -L to list windows and find the one matching app_name.
-    // -L outputs a JSON-ish list of windows with their IDs and owner names.
-    let output = Command::new("screencapture").args(["-L"]).output().ok()?;
+    // Use screencapture -L under a strict timeout & output cap (Invariant #24).
+    let mut cmd = Command::new("screencapture");
+    cmd.args(["-L"]);
+    let output = crate::multimodal::process::run_bounded(
+        &mut cmd,
+        SCREENCAPTURE_TIMEOUT,
+        SCREENCAPTURE_STDOUT_CAP,
+        SCREENCAPTURE_STDERR_CAP,
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let app_name_lower = app_name.to_lowercase();

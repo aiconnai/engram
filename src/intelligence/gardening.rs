@@ -691,9 +691,6 @@ fn parse_ts(s: &str) -> i64 {
 
 /// Compute word-level Jaccard similarity between two texts.
 fn token_similarity(tokens_a: &HashSet<String>, tokens_b: &HashSet<String>) -> f32 {
-    if tokens_a.is_empty() && tokens_b.is_empty() {
-        return 1.0;
-    }
     if tokens_a.is_empty() || tokens_b.is_empty() {
         return 0.0;
     }
@@ -728,6 +725,15 @@ fn merge_content(a: &str, b: &str) -> String {
                 if seen.insert(key) {
                     parts.push(trimmed);
                 }
+            }
+        }
+    }
+
+    if parts.is_empty() {
+        for text in &[a, b] {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_lowercase()) {
+                parts.push(trimmed.to_string());
             }
         }
     }
@@ -1833,5 +1839,45 @@ mod tests {
         // Partial overlap
         let sim = jaccard_similarity("rust memory engine", "rust memory bank");
         assert!(sim > 0.0 && sim < 1.0, "partial overlap sim={sim}");
+    }
+
+    #[test]
+    fn token_similarity_empty_token_sets_returns_zero_and_prevents_false_merge() {
+        let empty = HashSet::new();
+        assert_eq!(token_similarity(&empty, &empty), 0.0);
+
+        let conn = setup_conn();
+        insert_memory(&conn, "OK", 0.9, "default", "2026-12-01T00:00:00Z");
+        insert_memory(&conn, "No", 0.9, "default", "2026-12-01T00:00:00Z");
+
+        let rows = fetch_memories(&conn, "default").expect("fetch_memories");
+        let gardener = MemoryGardener::new(GardenConfig {
+            dry_run: true,
+            ..GardenConfig::default()
+        });
+        let plan = gardener.plan(&rows);
+        assert_eq!(
+            plan.report.memories_merged, 0,
+            "unrelated <3-char memories must never merge: {:?}",
+            plan.report
+        );
+    }
+
+    #[test]
+    fn merge_content_never_returns_empty_and_lifecycle_rejects_blank_content() {
+        let merged = merge_content("...", "..");
+        assert!(
+            !merged.trim().is_empty(),
+            "merge_content must never produce empty string for non-empty inputs"
+        );
+
+        let conn = setup_conn();
+        let id = insert_memory(&conn, "valid note", 0.8, "default", "2026-12-01T00:00:00Z");
+        let err = crate::storage::queries::apply_garden_change(&conn, id, Some("   "), None)
+            .expect_err("apply_garden_change must reject blank content (Invariant #1)");
+        assert!(
+            matches!(err, crate::error::EngramError::InvalidInput(_)),
+            "expected InvalidInput, got {err:?}"
+        );
     }
 }

@@ -370,4 +370,174 @@ mod tests {
             .unwrap()
             .is_empty());
     }
+
+    #[test]
+    fn test_semantic_dedup_does_not_compare_embeddings_from_different_models() {
+        let (storage, _ctx) = setup_test_context();
+        let workspace = "test_model_isolation";
+
+        let m1 = storage
+            .with_transaction(|conn| {
+                create_memory(
+                    conn,
+                    &CreateMemoryInput {
+                        content: "Alpha memory embedded with model A".to_string(),
+                        workspace: Some(workspace.to_string()),
+                        importance: Some(0.9),
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap();
+        let m2 = storage
+            .with_transaction(|conn| {
+                create_memory(
+                    conn,
+                    &CreateMemoryInput {
+                        content: "Completely unrelated memory embedded with model B".to_string(),
+                        workspace: Some(workspace.to_string()),
+                        importance: Some(0.5),
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap();
+
+        let vec_same = [1.0_f32, 0.0, 0.0, 0.0];
+        let bytes: Vec<u8> = vec_same.iter().flat_map(|f| f.to_le_bytes()).collect();
+        storage
+            .with_transaction(|conn| {
+                conn.execute(
+                    "INSERT INTO embeddings (memory_id, embedding, model, dimensions) VALUES (?1, ?2, 'model-a', 4)",
+                    rusqlite::params![m1.id, bytes],
+                )?;
+                conn.execute(
+                    "INSERT INTO embeddings (memory_id, embedding, model, dimensions) VALUES (?1, ?2, 'model-b', 4)",
+                    rusqlite::params![m2.id, bytes],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let config = DreamPipelineConfig {
+            semantic_dedup_threshold: 0.90,
+            enable_procedural_distillation: false,
+            enable_deduplication: true,
+            enable_graph_optimization: false,
+            enable_thematic_digest: false,
+            dry_run: false,
+            ..Default::default()
+        };
+
+        let result = DreamPipeline::run_workspace(&storage, workspace, &config).unwrap();
+        assert_eq!(
+            result.duplicates_found, 0,
+            "embeddings from different models must never be compared"
+        );
+        assert_eq!(result.duplicates_archived, 0);
+        let loaded2 = storage
+            .with_connection(|conn| get_memory(conn, m2.id))
+            .unwrap();
+        assert_eq!(loaded2.lifecycle_state, LifecycleState::Active);
+    }
+
+    #[test]
+    fn test_dream_pipeline_respects_dream_locks_and_existing_supersedes_edge() {
+        let (storage, _ctx) = setup_test_context();
+        let workspace = "test_dream_lock_and_supersedes";
+
+        let m1 = storage
+            .with_transaction(|conn| {
+                create_memory(
+                    conn,
+                    &CreateMemoryInput {
+                        content: "Primary architecture decision record".to_string(),
+                        workspace: Some(workspace.to_string()),
+                        importance: Some(0.9),
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap();
+        let m2 = storage
+            .with_transaction(|conn| {
+                create_memory(
+                    conn,
+                    &CreateMemoryInput {
+                        content: "Duplicate architecture decision record".to_string(),
+                        workspace: Some(workspace.to_string()),
+                        importance: Some(0.5),
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap();
+
+        storage
+            .with_transaction(|conn| {
+                insert_embedding(conn, m1.id, &[1.0, 0.0, 0.0, 0.0]);
+                insert_embedding(conn, m2.id, &[0.99, 0.01, 0.0, 0.0]);
+                // Pre-existing supersedes edge must not crash semantic dedup.
+                conn.execute(
+                    "INSERT INTO crossrefs (from_id, to_id, edge_type, score, strength, source)
+                     VALUES (?1, ?2, 'supersedes', 0.8, 0.8, 'manual')",
+                    rusqlite::params![m1.id, m2.id],
+                )?;
+                // Hold the global dream advisory lock under another owner.
+                let acquired = engram::storage::queries::acquire_dream_lock(
+                    conn,
+                    "dream_phase_all",
+                    "external-holder",
+                    300,
+                )?;
+                assert!(acquired);
+                Ok(())
+            })
+            .unwrap();
+
+        let live_cfg = DreamPipelineConfig {
+            semantic_dedup_threshold: 0.90,
+            enable_procedural_distillation: false,
+            enable_deduplication: true,
+            enable_graph_optimization: false,
+            enable_thematic_digest: false,
+            dry_run: false,
+            ..Default::default()
+        };
+
+        assert!(
+            DreamPipeline::run_workspace(&storage, workspace, &live_cfg).is_err(),
+            "DreamPipeline::run_workspace must fail when dream_locks is held by another owner"
+        );
+        assert!(
+            DreamPipeline::run_all(&storage, &live_cfg).is_err(),
+            "DreamPipeline::run_all must fail when dream_locks is held by another owner"
+        );
+
+        // dry_run remains read-only and succeeds even while the lock is held.
+        let dry_cfg = DreamPipelineConfig {
+            dry_run: true,
+            ..live_cfg.clone()
+        };
+        let dry_res = DreamPipeline::run_workspace(&storage, workspace, &dry_cfg).unwrap();
+        assert_eq!(
+            dry_res.duplicates_archived, 0,
+            "dry_run must report 0 archived memories"
+        );
+
+        // Release lock; live dedup must succeed even with pre-existing supersedes edge.
+        storage
+            .with_transaction(|conn| {
+                engram::storage::queries::release_dream_lock(
+                    conn,
+                    "dream_phase_all",
+                    "external-holder",
+                )
+            })
+            .unwrap();
+
+        let live_res = DreamPipeline::run_workspace(&storage, workspace, &live_cfg)
+            .expect("live dedup should upsert existing supersedes crossref cleanly");
+        assert_eq!(live_res.duplicates_archived, 1);
+    }
 }

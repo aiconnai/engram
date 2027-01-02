@@ -39,7 +39,7 @@ enum TransportMode {
     Grpc,
 }
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(name = "engram-server")]
 #[command(about = "Engram MCP server for AI memory")]
 struct Args {
@@ -78,7 +78,7 @@ struct Args {
     onnx_model_dir: Option<String>,
 
     /// OpenAI API key
-    #[arg(long, env = "OPENAI_API_KEY")]
+    #[arg(long, env = "OPENAI_API_KEY", hide_env_values = true)]
     openai_key: Option<String>,
 
     /// OpenAI-compatible API base URL (for OpenRouter, Azure, etc.)
@@ -152,7 +152,7 @@ struct Args {
     ws_bind_address: IpAddr,
 
     /// API key for WebSocket real-time events authentication (optional Bearer token)
-    #[arg(long, env = "ENGRAM_WS_AUTH_KEY")]
+    #[arg(long, env = "ENGRAM_WS_AUTH_KEY", hide_env_values = true)]
     ws_auth_key: Option<String>,
 
     /// Transport mode: stdio (default), http, or both
@@ -168,7 +168,7 @@ struct Args {
     http_bind_address: IpAddr,
 
     /// API key for HTTP transport authentication (optional)
-    #[arg(long, env = "ENGRAM_HTTP_API_KEY")]
+    #[arg(long, env = "ENGRAM_HTTP_API_KEY", hide_env_values = true)]
     http_api_key: Option<String>,
 
     /// HTTP requests per second for MCP HTTP rate limiting
@@ -195,7 +195,7 @@ struct Args {
 
     /// API key for gRPC transport authentication (optional Bearer token)
     #[cfg(feature = "grpc")]
-    #[arg(long, env = "ENGRAM_GRPC_API_KEY")]
+    #[arg(long, env = "ENGRAM_GRPC_API_KEY", hide_env_values = true)]
     grpc_api_key: Option<String>,
 
     /// Meilisearch URL for optional search indexing
@@ -205,7 +205,7 @@ struct Args {
 
     /// Meilisearch API key (optional)
     #[cfg(feature = "meilisearch")]
-    #[arg(long, env = "MEILISEARCH_API_KEY")]
+    #[arg(long, env = "MEILISEARCH_API_KEY", hide_env_values = true)]
     meilisearch_api_key: Option<String>,
 
     /// Enable Meilisearch indexer service
@@ -223,6 +223,78 @@ struct Args {
     #[cfg(feature = "dream-phase")]
     #[arg(long, env = "ENGRAM_DREAM_INTERVAL", default_value = "0")]
     dream_interval_seconds: u64,
+}
+
+impl std::fmt::Debug for Args {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut ds = f.debug_struct("Args");
+        ds.field("db_path", &self.db_path)
+            .field("storage_mode", &self.storage_mode)
+            .field("cloud_uri", &self.cloud_uri)
+            .field("encrypt", &self.encrypt)
+            .field("hnsw_enabled", &self.hnsw_enabled)
+            .field("embedding_model", &self.embedding_model)
+            .field("onnx_model_dir", &self.onnx_model_dir)
+            .field(
+                "openai_key",
+                &self.openai_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("openai_base_url", &self.openai_base_url)
+            .field("openai_embedding_model", &self.openai_embedding_model)
+            .field(
+                "openai_embedding_dimensions",
+                &self.openai_embedding_dimensions,
+            )
+            .field("sync_debounce_ms", &self.sync_debounce_ms)
+            .field("half_life_days", &self.half_life_days)
+            .field("cleanup_interval_seconds", &self.cleanup_interval_seconds)
+            .field(
+                "embedding_drain_interval_seconds",
+                &self.embedding_drain_interval_seconds,
+            )
+            .field(
+                "embedding_drain_batch_size",
+                &self.embedding_drain_batch_size,
+            )
+            .field(
+                "compression_interval_seconds",
+                &self.compression_interval_seconds,
+            )
+            .field("ws_port", &self.ws_port)
+            .field("ws_bind_address", &self.ws_bind_address)
+            .field(
+                "ws_auth_key",
+                &self.ws_auth_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("transport", &self.transport)
+            .field("http_port", &self.http_port)
+            .field("http_bind_address", &self.http_bind_address)
+            .field(
+                "http_api_key",
+                &self.http_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("http_rate_limit_rps", &self.http_rate_limit_rps)
+            .field("http_rate_limit_burst", &self.http_rate_limit_burst)
+            .field("http_rate_limit_key", &self.http_rate_limit_key);
+        #[cfg(feature = "grpc")]
+        ds.field("grpc_port", &self.grpc_port)
+            .field("grpc_bind_address", &self.grpc_bind_address)
+            .field(
+                "grpc_api_key",
+                &self.grpc_api_key.as_ref().map(|_| "[REDACTED]"),
+            );
+        #[cfg(feature = "meilisearch")]
+        ds.field("meilisearch_url", &self.meilisearch_url)
+            .field(
+                "meilisearch_api_key",
+                &self.meilisearch_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("meilisearch_indexer", &self.meilisearch_indexer)
+            .field("meilisearch_sync_interval", &self.meilisearch_sync_interval);
+        #[cfg(feature = "dream-phase")]
+        ds.field("dream_interval_seconds", &self.dream_interval_seconds);
+        ds.finish()
+    }
 }
 
 /// MCP request handler
@@ -265,11 +337,24 @@ struct EngramHandler {
 }
 
 impl EngramHandler {
+    #[cfg(test)]
     fn new(
         storage: Storage,
         embedder: Arc<dyn engram::embedding::Embedder>,
         progress_tx: std::sync::mpsc::Sender<engram::mcp::ProgressNotification>,
         search_config: SearchConfig,
+    ) -> Self {
+        let rt =
+            Arc::new(tokio::runtime::Runtime::new().expect("test runtime creation should succeed"));
+        Self::new_with_runtime(storage, embedder, progress_tx, search_config, rt)
+    }
+
+    fn new_with_runtime(
+        storage: Storage,
+        embedder: Arc<dyn engram::embedding::Embedder>,
+        progress_tx: std::sync::mpsc::Sender<engram::mcp::ProgressNotification>,
+        search_config: SearchConfig,
+        #[allow(unused_variables)] shared_runtime: Arc<tokio::runtime::Runtime>,
     ) -> Self {
         let hnsw_index = Arc::new(parking_lot::RwLock::new(engram::search::HnswIndex::new(
             engram::search::HnswConfig::from_search_config(
@@ -311,9 +396,7 @@ impl EngramHandler {
             #[cfg(feature = "meilisearch")]
             meili_sync_interval: 60,
             #[cfg(feature = "langfuse")]
-            langfuse_runtime: Arc::new(
-                tokio::runtime::Runtime::new().expect("Failed to create Langfuse runtime"),
-            ),
+            langfuse_runtime: shared_runtime,
             #[cfg(feature = "hooks")]
             hook_manager: None,
             progress_tx,
@@ -959,13 +1042,13 @@ impl HnswMutationGate {
         HnswMutationPermit(self)
     }
 
-    fn wait_quiescent(&self, timeout: std::time::Duration) {
+    fn wait_quiescent(&self, timeout: std::time::Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         let mut count = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
         while *count > 0 {
             let now = std::time::Instant::now();
             if now >= deadline {
-                break;
+                return false;
             }
             let wait = deadline.saturating_duration_since(now);
             let (guard, timed_out) = self
@@ -974,9 +1057,26 @@ impl HnswMutationGate {
                 .unwrap_or_else(|e| e.into_inner());
             count = guard;
             if timed_out.timed_out() {
-                break;
+                return *count == 0;
             }
         }
+        true
+    }
+}
+
+/// Pure shutdown decision separating writer safety (`R_xwr`) from HNSW
+/// checkpoint eligibility (`R_xhnsw`):
+/// - `retain_storage_lock` is ONLY true when a local writer thread is still alive.
+/// - `run_hnsw_checkpoint` is ONLY true when `!has_live_local_writer && hnsw_enabled && hnsw_quiescent`.
+fn finalize_hnsw_and_lock_decision(
+    has_live_local_writer: bool,
+    hnsw_enabled: bool,
+    hnsw_quiescent: bool,
+) -> (bool, bool) {
+    if has_live_local_writer {
+        (false, true)
+    } else {
+        (hnsw_enabled && hnsw_quiescent, false)
     }
 }
 
@@ -1094,6 +1194,10 @@ fn main() -> Result<()> {
 
     let mut supervisor = BackgroundSupervisor::new();
     let hnsw_mutation_gate = Arc::new(HnswMutationGate::new());
+    let shared_runtime = Arc::new(tokio::runtime::Runtime::new().map_err(|e| {
+        engram::error::EngramError::Internal(format!("Failed to create shared tokio runtime: {e}"))
+    })?);
+    let shared_rt_handle = shared_runtime.handle().clone();
 
     // Check for storage mode warning
     if let Some(warning) = storage.storage_mode_warning() {
@@ -1130,11 +1234,10 @@ fn main() -> Result<()> {
                 meili_indexer_for_handler = Some(indexer.clone());
 
                 let indexer_bg = indexer.clone();
+                let meili_rt = shared_rt_handle.clone();
                 supervisor.spawn("meili-indexer", false, move |token| {
-                    let rt =
-                        tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
                     let mut rx = token.subscribe_async();
-                    rt.block_on(async move {
+                    meili_rt.block_on(async move {
                         tokio::select! {
                             _ = indexer_bg.start() => {}
                             _ = wait_for_shutdown_watch(&mut rx) => {}
@@ -1187,11 +1290,12 @@ fn main() -> Result<()> {
     // `EngramHandler` directly since that's the type that implements
     // `McpHandler`.
     let (progress_tx, progress_rx) = std::sync::mpsc::channel();
-    let mut handler_state = EngramHandler::new(
+    let mut handler_state = EngramHandler::new_with_runtime(
         storage.clone(),
         embedder.clone(),
         progress_tx,
         search_config_for(args.hnsw_enabled),
+        Arc::clone(&shared_runtime),
     );
     if let Some(ref manager) = realtime_manager {
         handler_state = handler_state.with_realtime(manager.clone());
@@ -1380,6 +1484,7 @@ fn main() -> Result<()> {
         if config.auto_sync && config.sync_debounce_ms > 0 && config.db_path != ":memory:" {
             let sync_config = config.clone();
             let cloud_uri = cloud_uri.clone();
+            let sync_rt = shared_rt_handle.clone();
             supervisor.spawn("cloud-sync", true, move |token| {
                 let pool = match engram::storage::StoragePool::new(sync_config.clone(), 1) {
                     Ok(p) => p,
@@ -1392,18 +1497,8 @@ fn main() -> Result<()> {
                     }
                 };
                 let conn = pool.get();
-                let rt = match tokio::runtime::Runtime::new() {
-                    Ok(rt) => rt,
-                    Err(e) => {
-                        tracing::error!(
-                            error = %engram::observability::redact::io_class(&e),
-                            "Failed to create cloud sync runtime"
-                        );
-                        return;
-                    }
-                };
                 let mut rx = token.subscribe_async();
-                rt.block_on(async move {
+                sync_rt.block_on(async move {
                     let db_path = std::path::PathBuf::from(&sync_config.db_path);
                     let interval =
                         std::time::Duration::from_millis(sync_config.sync_debounce_ms.max(1000));
@@ -1488,10 +1583,10 @@ fn main() -> Result<()> {
         if let Some(ref manager) = realtime_manager {
             let ws_manager = manager.clone();
             let ws_auth_key = args.ws_auth_key.clone();
+            let ws_rt = shared_rt_handle.clone();
             supervisor.spawn("websocket-server", false, move |token| {
-                let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
                 let mut rx = token.subscribe_async();
-                rt.block_on(async move {
+                ws_rt.block_on(async move {
                     let ws_server =
                         RealtimeServer::new(ws_manager, ws_addr).with_auth_key(ws_auth_key);
                     tracing::info!("WebSocket server starting on {}...", ws_addr);
@@ -1531,10 +1626,9 @@ fn main() -> Result<()> {
             let http_handler = handler.clone();
             let http_addr = SocketAddr::new(args.http_bind_address, args.http_port);
             let mut shutdown_rx = supervisor.token().subscribe_async();
-            let rt = tokio::runtime::Runtime::new()
-                .map_err(|e| engram::error::EngramError::Internal(e.to_string()))?;
-            rt.block_on(async move {
-                http_transport::serve_http_with_shutdown(
+            let token_on_exit = supervisor.token();
+            shared_rt_handle.block_on(async move {
+                let serve_res = http_transport::serve_http_with_shutdown(
                     http_handler,
                     http_addr,
                     args.http_api_key,
@@ -1550,7 +1644,9 @@ fn main() -> Result<()> {
                     },
                 )
                 .await
-                .map_err(|e| engram::error::EngramError::Internal(e.to_string()))
+                .map_err(|e| engram::error::EngramError::Internal(e.to_string()));
+                token_on_exit.initiate();
+                serve_res
             })
         }
         TransportMode::Both => {
@@ -1561,12 +1657,11 @@ fn main() -> Result<()> {
             let rps = args.http_rate_limit_rps;
             let burst = args.http_rate_limit_burst;
             let rl_key = args.http_rate_limit_key.clone();
+            let http_rt = shared_rt_handle.clone();
 
             supervisor.spawn("http-transport", true, move |token| {
-                let rt = tokio::runtime::Runtime::new()
-                    .expect("Failed to create HTTP transport runtime");
                 let mut rx = token.subscribe_async();
-                rt.block_on(async move {
+                http_rt.block_on(async move {
                     if let Err(e) = http_transport::serve_http_with_shutdown(
                         http_handler,
                         http_addr,
@@ -1593,8 +1688,10 @@ fn main() -> Result<()> {
                 });
             });
 
-            // Run stdio in the main thread; EOF triggers coordinated shutdown below.
-            let r = server.run();
+            // Run stdio in the main thread while polling the shared ShutdownToken
+            // between requests so SIGINT/SIGTERM caught by HTTP unblocks stdio cleanly.
+            let stdio_token = supervisor.token();
+            let r = server.run_until_shutdown(&|| stdio_token.is_shutting_down());
             drop(server);
             r
         }
@@ -1603,39 +1700,74 @@ fn main() -> Result<()> {
             drop(server);
             use engram::mcp::grpc_transport;
 
+            let grpc_handler = Arc::clone(&handler);
             let grpc_addr = SocketAddr::new(args.grpc_bind_address, args.grpc_port);
-            let rt = tokio::runtime::Runtime::new()
-                .map_err(|e| engram::error::EngramError::Internal(e.to_string()))?;
-            rt.block_on(async {
-                grpc_transport::serve_grpc(
-                    handler.clone(),
+            let mut shutdown_rx = supervisor.token().subscribe_async();
+            let token_on_exit = supervisor.token();
+            shared_rt_handle.block_on(async move {
+                let serve_res = grpc_transport::serve_grpc_with_shutdown(
+                    grpc_handler,
                     grpc_addr,
                     args.grpc_api_key,
                     realtime_manager,
+                    async move {
+                        tokio::select! {
+                            _ = engram::mcp::shutdown_signal() => {}
+                            _ = wait_for_shutdown_watch(&mut shutdown_rx) => {}
+                        }
+                    },
                 )
                 .await
-                .map_err(|e| engram::error::EngramError::Internal(e.to_string()))
+                .map_err(|e| engram::error::EngramError::Internal(e.to_string()));
+                token_on_exit.initiate();
+                serve_res
             })
         }
     };
 
     let drain_report = supervisor.shutdown_and_drain(SHUTDOWN_DRAIN_TIMEOUT);
 
-    if drain_report.has_live_local_writer {
+    let hnsw_quiescent = if !drain_report.has_live_local_writer
+        && handler.search_config.hnsw_enabled
+    {
+        let quiescent = hnsw_mutation_gate.wait_quiescent(std::time::Duration::from_secs(1));
+        if !quiescent {
+            tracing::warn!(
+                target = "engram::server",
+                "Skipping final HNSW checkpoint because in-flight HNSW mutation gate did not reach quiescence before deadline"
+            );
+        }
+        quiescent
+    } else {
+        false
+    };
+
+    let (run_hnsw_checkpoint, retain_storage_lock) = finalize_hnsw_and_lock_decision(
+        drain_report.has_live_local_writer,
+        handler.search_config.hnsw_enabled,
+        hnsw_quiescent,
+    );
+
+    if retain_storage_lock {
         tracing::warn!(
             target = "engram::server",
             "Skipping final HNSW checkpoint and retaining StorageLock until process exit because a local writer thread exceeded shutdown deadline"
         );
         std::mem::forget(storage_lock);
     } else {
-        if handler.search_config.hnsw_enabled {
-            hnsw_mutation_gate.wait_quiescent(std::time::Duration::from_secs(1));
+        if run_hnsw_checkpoint {
+            if let Err(e) = engram::search::checkpoint_hnsw_logged(
+                &storage,
+                &handler.hnsw_index,
+                handler.embedder.model_name(),
+            ) {
+                tracing::warn!(
+                    target = "engram::server",
+                    error = %engram::observability::redact::redacted(&e),
+                    "Final HNSW checkpoint failed during shutdown"
+                );
+            }
         }
-        let _ = engram::search::checkpoint_hnsw_logged(
-            &storage,
-            &handler.hnsw_index,
-            handler.embedder.model_name(),
-        );
         tracing::info!(
             target = "engram::server",
             "Coordinated runtime shutdown complete"
@@ -1644,6 +1776,7 @@ fn main() -> Result<()> {
         drop(storage);
         drop(storage_lock);
     }
+    drop(shared_runtime);
 
     res
 }

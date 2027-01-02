@@ -73,7 +73,7 @@ pub trait Embedder: Send + Sync {
 /// Supports OpenAI, OpenRouter, Azure OpenAI, and other OpenAI-compatible APIs.
 #[cfg(feature = "openai")]
 pub struct OpenAIEmbedder {
-    client: reqwest::Client,
+    client: std::result::Result<reqwest::Client, String>,
     api_key: String,
     base_url: String,
     model: String,
@@ -101,7 +101,7 @@ impl OpenAIEmbedder {
     /// Create a new OpenAI embedder with default settings
     pub fn new(api_key: String) -> Self {
         Self {
-            client: crate::http_client::loopback_safe_client(),
+            client: crate::http_client::try_loopback_safe_client().map_err(|e| e.to_string()),
             api_key,
             base_url: "https://api.openai.com/v1".to_string(),
             model: "text-embedding-3-small".to_string(),
@@ -124,7 +124,7 @@ impl OpenAIEmbedder {
         dimensions: Option<usize>,
     ) -> Self {
         Self {
-            client: crate::http_client::loopback_safe_client(),
+            client: crate::http_client::try_loopback_safe_client().map_err(|e| e.to_string()),
             api_key,
             base_url: base_url.unwrap_or_else(|| "https://api.openai.com/v1".to_string()),
             model: model.unwrap_or_else(|| "text-embedding-3-small".to_string()),
@@ -136,7 +136,7 @@ impl OpenAIEmbedder {
     /// Legacy constructor for backwards compatibility
     pub fn with_model(api_key: String, model: String, dimensions: usize) -> Self {
         Self {
-            client: crate::http_client::loopback_safe_client(),
+            client: crate::http_client::try_loopback_safe_client().map_err(|e| e.to_string()),
             api_key,
             base_url: "https://api.openai.com/v1".to_string(),
             model,
@@ -147,10 +147,13 @@ impl OpenAIEmbedder {
 
     /// Async embedding call to OpenAI-compatible API
     pub async fn embed_async(&self, text: &str) -> Result<Vec<f32>> {
+        let client = self
+            .client
+            .as_ref()
+            .map_err(|e| EngramError::Embedding(e.clone()))?;
         let url = format!("{}/embeddings", self.base_url);
 
-        let response = self
-            .client
+        let response = client
             .post(&url)
             .header("Authorization", format!("Bearer {}", self.api_key))
             // OpenRouter requires HTTP-Referer header
@@ -198,14 +201,17 @@ impl OpenAIEmbedder {
             return Ok(vec![]);
         }
 
+        let client = self
+            .client
+            .as_ref()
+            .map_err(|e| EngramError::Embedding(e.clone()))?;
         let url = format!("{}/embeddings", self.base_url);
 
         // OpenAI allows up to 2048 inputs per batch
         let mut all_embeddings = Vec::with_capacity(texts.len());
 
         for chunk in texts.chunks(2048) {
-            let response = self
-                .client
+            let response = client
                 .post(&url)
                 .header("Authorization", format!("Bearer {}", self.api_key))
                 // OpenRouter requires HTTP-Referer header

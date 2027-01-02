@@ -96,6 +96,37 @@ fn help_exposes_loopback_bind_address_defaults_and_stdio_transport_default() {
 }
 
 #[test]
+fn help_hides_secret_env_values_for_all_five_keys() {
+    let _guard = listener_config_test_guard();
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let sentinels = [
+        ("OPENAI_API_KEY", "sk-sentinel-openai-secret-111"),
+        ("ENGRAM_WS_AUTH_KEY", "ws-sentinel-secret-222"),
+        ("ENGRAM_HTTP_API_KEY", "http-sentinel-secret-333"),
+        ("ENGRAM_GRPC_API_KEY", "grpc-sentinel-secret-444"),
+        ("MEILISEARCH_API_KEY", "meili-sentinel-secret-555"),
+    ];
+
+    let mut cmd = base_command_in_tempdir(&temp_dir);
+    for (k, v) in sentinels {
+        cmd.env(k, v);
+    }
+    let output = cmd
+        .arg("--help")
+        .output()
+        .expect("run engram-server --help");
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8 help");
+    assert!(output.status.success(), "--help failed: {stdout}");
+
+    for (k, secret) in sentinels {
+        assert!(
+            !stdout.contains(secret),
+            "--help leaked {k} secret value in stdout:\n{stdout}"
+        );
+    }
+}
+
+#[test]
 fn default_startup_uses_stdio_without_enabling_websocket_listener() {
     let _guard = listener_config_test_guard();
     // Given: a real server process with no transport or websocket flags.

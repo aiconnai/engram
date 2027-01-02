@@ -16,11 +16,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 use crate::graph::coactivation::{CoactivationConfig, CoactivationTracker};
 use crate::search::vector::cosine_similarity;
-use crate::storage::queries::{create_memory, list_memories, update_memory_lifecycle_state};
+use crate::storage::queries::{create_memory, list_memories};
 use crate::storage::Storage;
-use crate::types::{
-    CreateMemoryInput, LifecycleState, ListOptions, MemoryScope, MemoryTier, MemoryType,
-};
+use crate::types::{CreateMemoryInput, ListOptions, MemoryScope, MemoryTier, MemoryType};
 
 /// Configuration for the autonomous dream consolidation pipeline.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,9 +122,19 @@ impl DreamPipeline {
     /// Execute the full 4-stage consolidation pipeline across all workspaces.
     pub fn run_all(storage: &Storage, config: &DreamPipelineConfig) -> Result<DreamPipelineResult> {
         let started_at = Utc::now();
+        let _lock_guard = if config.dry_run {
+            None
+        } else {
+            let owner_id = format!("dream-pipeline-{}", uuid::Uuid::new_v4());
+            Some(super::acquire_dream_pipeline_lock(storage, &owner_id, 300)?)
+        };
+
         let workspaces = storage.with_connection(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT DISTINCT workspace FROM memories WHERE workspace IS NOT NULL AND COALESCE(lifecycle_state, 'active') = 'active'",
+                "SELECT DISTINCT workspace FROM memories
+                 WHERE workspace IS NOT NULL
+                   AND valid_to IS NULL
+                   AND COALESCE(lifecycle_state, 'active') = 'active'",
             )?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             let mut ws_list = Vec::new();
@@ -148,7 +156,7 @@ impl DreamPipeline {
         let mut total_tokens_saved = 0;
 
         for ws in &workspaces {
-            match Self::run_workspace(storage, ws, config) {
+            match Self::run_workspace_inner(storage, ws, config) {
                 Ok(res) => {
                     total_rules_extracted += res.procedural_rules_extracted;
                     total_duplicates_archived += res.duplicates_archived;
@@ -182,6 +190,20 @@ impl DreamPipeline {
 
     /// Execute the consolidation pipeline for a single workspace.
     pub fn run_workspace(
+        storage: &Storage,
+        workspace: &str,
+        config: &DreamPipelineConfig,
+    ) -> Result<WorkspaceConsolidationResult> {
+        let _lock_guard = if config.dry_run {
+            None
+        } else {
+            let owner_id = format!("dream-pipeline-{}", uuid::Uuid::new_v4());
+            Some(super::acquire_dream_pipeline_lock(storage, &owner_id, 300)?)
+        };
+        Self::run_workspace_inner(storage, workspace, config)
+    }
+
+    fn run_workspace_inner(
         storage: &Storage,
         workspace: &str,
         config: &DreamPipelineConfig,
@@ -262,6 +284,7 @@ impl DreamPipeline {
                 "SELECT summary_of_id FROM memories 
                  WHERE workspace = ?1 AND memory_type = 'procedural' 
                    AND summary_of_id IS NOT NULL 
+                   AND valid_to IS NULL
                    AND COALESCE(lifecycle_state, 'active') = 'active'",
             )?;
             let rows = stmt.query_map(params![workspace], |r| r.get::<_, i64>(0))?;
@@ -363,12 +386,15 @@ impl DreamPipeline {
         config: &DreamPipelineConfig,
         details: &mut Vec<String>,
     ) -> Result<(usize, usize, usize)> {
-        let (memories_with_embeddings, _all_memories) = storage.with_connection(|conn| {
+        let memories_with_embeddings = storage.with_connection(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT m.id, m.content, m.importance, m.created_at, e.embedding
+                "SELECT m.id, m.content, m.importance, m.created_at, e.embedding, e.model, e.dimensions
                  FROM memories m
-                 LEFT JOIN embeddings e ON m.id = e.memory_id
-                 WHERE m.workspace = ?1 AND COALESCE(m.lifecycle_state, 'active') = 'active'
+                 INNER JOIN embeddings e ON m.id = e.memory_id
+                 WHERE m.workspace = ?1
+                   AND m.valid_to IS NULL
+                   AND COALESCE(m.lifecycle_state, 'active') = 'active'
+                   AND (m.expires_at IS NULL OR julianday(m.expires_at) > julianday('now'))
                  ORDER BY m.id DESC LIMIT 200",
             )?;
 
@@ -378,31 +404,38 @@ impl DreamPipeline {
                 let importance: f64 = row.get(2)?;
                 let created_at: Option<String> = row.get(3)?;
                 let emb_bytes: Option<Vec<u8>> = row.get(4)?;
+                let model: Option<String> = row.get(5)?;
+                let dimensions: Option<i64> = row.get(6)?;
 
-                let embedding = emb_bytes.and_then(|bytes| {
-                    if bytes.len() % 4 == 0 {
+                let embedding = match (emb_bytes, model, dimensions) {
+                    (Some(bytes), Some(model_name), Some(dim))
+                        if !model_name.trim().is_empty()
+                            && dim > 0
+                            && bytes.len() == (dim as usize).saturating_mul(4) =>
+                    {
                         let floats: Vec<f32> = bytes
                             .chunks_exact(4)
                             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                             .collect();
-                        Some(floats)
-                    } else {
-                        None
+                        if floats.iter().all(|f| f.is_finite()) {
+                            Some((model_name, floats))
+                        } else {
+                            None
+                        }
                     }
-                });
+                    _ => None,
+                };
 
                 Ok((id, content, importance, created_at, embedding))
             })?;
 
             let mut embedded = Vec::new();
-            let mut all = Vec::new();
             for entry in rows.flatten() {
-                if entry.4.is_some() {
-                    embedded.push(entry.clone());
+                if let Some((model_name, vec)) = entry.4 {
+                    embedded.push((entry.0, entry.1, entry.2, entry.3, model_name, vec));
                 }
-                all.push(entry);
             }
-            Ok((embedded, all))
+            Ok(embedded)
         })?;
 
         let mut archived_ids = HashSet::new();
@@ -410,25 +443,21 @@ impl DreamPipeline {
         let mut duplicates_found = 0;
         let mut tokens_saved = 0;
 
-        // Perform pairwise embedding cosine comparison
+        // Perform pairwise embedding cosine comparison strictly within the same model & dimension space
         for i in 0..memories_with_embeddings.len() {
-            let (id1, content1, imp1, _, emb1) = &memories_with_embeddings[i];
+            let (id1, content1, imp1, _, model1, v1) = &memories_with_embeddings[i];
             if archived_ids.contains(id1) {
                 continue;
             }
-            let v1 = match emb1 {
-                Some(v) => v,
-                None => continue,
-            };
 
-            for (id2, content2, imp2, _, emb2) in memories_with_embeddings.iter().skip(i + 1) {
+            for (id2, content2, imp2, _, model2, v2) in memories_with_embeddings.iter().skip(i + 1)
+            {
                 if archived_ids.contains(id2) {
                     continue;
                 }
-                let v2 = match emb2 {
-                    Some(v) => v,
-                    None => continue,
-                };
+                if model1 != model2 || v1.len() != v2.len() {
+                    continue;
+                }
 
                 let sim = cosine_similarity(v1, v2);
                 if sim >= config.semantic_dedup_threshold {
@@ -459,22 +488,35 @@ impl DreamPipeline {
             }
         }
 
+        let mut actual_archived = 0usize;
         if !config.dry_run && !dedup_actions.is_empty() {
-            storage.with_transaction(|conn| {
+            actual_archived = storage.with_transaction(|conn| {
+                let mut archived_now = 0usize;
                 for (keeper_id, loser_id) in &dedup_actions {
-                    update_memory_lifecycle_state(conn, *loser_id, LifecycleState::Archived)?;
-                    // Record cross-reference indicating keeper supersedes loser
-                    conn.execute(
-                        "INSERT INTO crossrefs (from_id, to_id, edge_type, score, strength, source)
-                         VALUES (?1, ?2, 'supersedes', 1.0, 1.0, 'dream_consolidation')",
-                        params![keeper_id, loser_id],
-                    )?;
+                    if crate::storage::queries::archive_memory_if_active(
+                        conn,
+                        *loser_id,
+                        Some(workspace),
+                    )? {
+                        archived_now += 1;
+                        // Record or reactivate cross-reference indicating keeper supersedes loser
+                        conn.execute(
+                            "INSERT INTO crossrefs (from_id, to_id, edge_type, score, strength, source)
+                             VALUES (?1, ?2, 'supersedes', 1.0, 1.0, 'dream_consolidation')
+                             ON CONFLICT(from_id, to_id, edge_type) DO UPDATE SET
+                                valid_to = NULL,
+                                score = excluded.score,
+                                strength = excluded.strength,
+                                source = excluded.source",
+                            params![keeper_id, loser_id],
+                        )?;
+                    }
                 }
-                Ok(())
+                Ok(archived_now)
             })?;
         }
 
-        Ok((duplicates_found, archived_ids.len(), tokens_saved))
+        Ok((duplicates_found, actual_archived, tokens_saved))
     }
 
     // ─── Stage 3: Graph Topology Optimization ────────────────────────────────
@@ -501,8 +543,9 @@ impl DreamPipeline {
             storage.with_transaction(|conn| {
                 let count =
                     tracker.weaken_unused_in_workspace(conn, workspace, 0.1, min_age_days)?;
-                // Remove orphaned cross-references attached to `workspace` whose other endpoint no longer exists.
-                conn.execute(
+                let now = Utc::now().to_rfc3339();
+                // Remove physically orphaned cross-references attached to `workspace`.
+                let deleted_orphans = conn.execute(
                     "DELETE FROM crossrefs
                      WHERE (from_id NOT IN (SELECT id FROM memories)
                             AND to_id IN (SELECT id FROM memories WHERE workspace = ?1))
@@ -510,7 +553,18 @@ impl DreamPipeline {
                             AND from_id IN (SELECT id FROM memories WHERE workspace = ?1))",
                     params![workspace],
                 )?;
-                Ok(count)
+                // Retire active cross-references in `workspace` pointing to soft-deleted memories.
+                let retired_soft_orphans = conn.execute(
+                    "UPDATE crossrefs
+                     SET valid_to = ?1
+                     WHERE valid_to IS NULL
+                       AND ((from_id IN (SELECT id FROM memories WHERE workspace = ?2)
+                             AND to_id IN (SELECT id FROM memories WHERE valid_to IS NOT NULL))
+                         OR (to_id IN (SELECT id FROM memories WHERE workspace = ?2)
+                             AND from_id IN (SELECT id FROM memories WHERE valid_to IS NOT NULL)))",
+                    params![now, workspace],
+                )?;
+                Ok(count + deleted_orphans + retired_soft_orphans)
             })?
         } else {
             0
@@ -538,7 +592,7 @@ impl DreamPipeline {
     ) -> Result<Option<i64>> {
         let (active_count, tag_counts) = storage.with_connection(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT COUNT(*) FROM memories WHERE workspace = ?1 AND COALESCE(lifecycle_state, 'active') = 'active'",
+                "SELECT COUNT(*) FROM memories WHERE workspace = ?1 AND valid_to IS NULL AND COALESCE(lifecycle_state, 'active') = 'active'",
             )?;
             let active_count: i64 = stmt.query_row(params![workspace], |r| r.get(0))?;
 
@@ -547,7 +601,7 @@ impl DreamPipeline {
                  FROM tags t
                  JOIN memory_tags mt ON t.id = mt.tag_id
                  JOIN memories m ON mt.memory_id = m.id
-                 WHERE m.workspace = ?1 AND COALESCE(m.lifecycle_state, 'active') = 'active'
+                 WHERE m.workspace = ?1 AND m.valid_to IS NULL AND COALESCE(m.lifecycle_state, 'active') = 'active'
                  GROUP BY t.name ORDER BY cnt DESC LIMIT 8",
             )?;
             let rows = tag_stmt.query_map(params![workspace], |r| {
@@ -616,7 +670,7 @@ impl DreamPipeline {
             let mut digest_stmt = conn.prepare(
                 "SELECT id, memory_type, content, importance, created_at
                  FROM memories
-                 WHERE workspace = ?1 AND memory_type = 'summary' AND COALESCE(lifecycle_state, 'active') = 'active'
+                 WHERE workspace = ?1 AND memory_type = 'summary' AND valid_to IS NULL AND COALESCE(lifecycle_state, 'active') = 'active'
                  ORDER BY id DESC LIMIT 10",
             )?;
             let digest_rows = digest_stmt.query_map(params![workspace], |r| {
@@ -649,7 +703,7 @@ impl DreamPipeline {
             let mut rule_stmt = conn.prepare(
                 "SELECT id, memory_type, content, importance, created_at
                  FROM memories
-                 WHERE workspace = ?1 AND memory_type = 'procedural' AND COALESCE(lifecycle_state, 'active') = 'active'
+                 WHERE workspace = ?1 AND memory_type = 'procedural' AND valid_to IS NULL AND COALESCE(lifecycle_state, 'active') = 'active'
                  ORDER BY id DESC LIMIT 15",
             )?;
             let rule_rows = rule_stmt.query_map(params![workspace], |r| {
@@ -684,7 +738,7 @@ impl DreamPipeline {
                  FROM tags t
                  JOIN memory_tags mt ON t.id = mt.tag_id
                  JOIN memories m ON mt.memory_id = m.id
-                 WHERE m.workspace = ?1 AND COALESCE(m.lifecycle_state, 'active') = 'active'
+                 WHERE m.workspace = ?1 AND m.valid_to IS NULL AND COALESCE(m.lifecycle_state, 'active') = 'active'
                  GROUP BY t.name ORDER BY cnt DESC LIMIT 10",
             )?;
             let tag_rows = tag_stmt.query_map(params![workspace], |r| {
@@ -695,8 +749,9 @@ impl DreamPipeline {
                 top_concept_tags.push(tag_entry);
             }
 
-            let mut count_stmt =
-                conn.prepare("SELECT COUNT(*) FROM memories WHERE workspace = ?1")?;
+            let mut count_stmt = conn.prepare(
+                "SELECT COUNT(*) FROM memories WHERE workspace = ?1 AND valid_to IS NULL",
+            )?;
             let total_consolidated_memories: i64 =
                 count_stmt.query_row(params![workspace], |r| r.get(0))?;
 

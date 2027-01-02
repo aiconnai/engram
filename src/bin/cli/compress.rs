@@ -5,7 +5,7 @@ use std::path::Path;
 
 use engram::error::{EngramError, Result};
 use engram::intelligence::aaak::{AaakCompressor, AaakMode};
-use engram::storage::queries::get_memory;
+use engram::storage::queries::get_memory_readonly;
 use engram::storage::Storage;
 
 pub fn handle_compress(
@@ -20,7 +20,7 @@ pub fn handle_compress(
         .map_err(EngramError::InvalidInput)?;
 
     let text = if let Some(mem_id) = memory_id {
-        storage.with_connection(|conn| get_memory(conn, mem_id).map(|m| m.content))?
+        storage.with_connection(|conn| get_memory_readonly(conn, mem_id).map(|m| m.content))?
     } else if let Some(inp) = input {
         if is_file {
             let expanded = shellexpand::tilde(&inp).to_string();

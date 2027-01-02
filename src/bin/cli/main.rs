@@ -43,8 +43,13 @@ fn main() -> Result<()> {
         return model::handle_model_action(action);
     }
 
+    if let Commands::Decompress { input, file } = cli.command {
+        return compress::handle_decompress(input, file);
+    }
+
     let expanded_db_path = shellexpand::tilde(&cli.db_path).into_owned();
-    let _storage_lock = if command_requires_exclusive_storage_lock(&cli.command) {
+    let requires_write_lock = command_requires_exclusive_storage_lock(&cli.command);
+    let _storage_lock = if requires_write_lock {
         Some(engram::storage::StorageLock::acquire(
             &expanded_db_path,
             "engram-cli",
@@ -53,7 +58,7 @@ fn main() -> Result<()> {
         None
     };
 
-    let storage = open_storage(&expanded_db_path)?;
+    let storage = open_storage(&expanded_db_path, !requires_write_lock)?;
 
     match cli.command {
         Commands::Create {
@@ -109,7 +114,9 @@ fn main() -> Result<()> {
             memory_id,
             mode,
         } => compress::handle_compress(&storage, input, file, memory_id, &mode)?,
-        Commands::Decompress { input, file } => compress::handle_decompress(input, file)?,
+        Commands::Decompress { .. } => {
+            unreachable!("decompress command is handled before storage opens")
+        }
         Commands::Palace { action } => palace::handle(&storage, action)?,
         Commands::Graph {
             format,
@@ -137,10 +144,24 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn open_storage(db_path: &str) -> Result<Storage> {
+fn resolve_cli_storage_mode() -> Result<StorageMode> {
+    match std::env::var("ENGRAM_STORAGE_MODE") {
+        Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "local" => Ok(StorageMode::Local),
+            "cloud-safe" | "cloud_safe" => Ok(StorageMode::CloudSafe),
+            other => Err(engram::error::EngramError::Config(format!(
+                "Invalid ENGRAM_STORAGE_MODE '{other}'; expected 'local' or 'cloud-safe'"
+            ))),
+        },
+        Err(_) => Ok(StorageMode::Local),
+    }
+}
+
+fn open_storage(db_path: &str, read_only: bool) -> Result<Storage> {
+    let expanded = shellexpand::tilde(db_path).to_string();
     let config = StorageConfig {
-        db_path: shellexpand::tilde(db_path).to_string(),
-        storage_mode: StorageMode::Local,
+        db_path: expanded.clone(),
+        storage_mode: resolve_cli_storage_mode()?,
         cloud_uri: None,
         encrypt_cloud: false,
         confidence_half_life_days: 30.0,
@@ -148,11 +169,25 @@ fn open_storage(db_path: &str) -> Result<Storage> {
         sync_debounce_ms: 5000,
     };
 
-    Storage::open(config)
+    if read_only && std::path::Path::new(&expanded).exists() {
+        Storage::open_readonly(config)
+    } else {
+        Storage::open(config)
+    }
 }
 
 fn command_requires_exclusive_storage_lock(command: &Commands) -> bool {
     match command {
+        Commands::Create { .. }
+        | Commands::Delete { .. }
+        | Commands::Link { .. }
+        | Commands::Mine { .. }
+        | Commands::Interactive => true,
+        Commands::Session { action } => match action {
+            session::SessionAction::Handoff(args) => !args.no_persist,
+        },
+        #[cfg(feature = "attestation")]
+        Commands::Attest { action } => matches!(action, attest::AttestAction::Log { .. }),
         Commands::Maintenance { action } => match action {
             maintenance::MaintenanceAction::Status { .. } => false,
             maintenance::MaintenanceAction::Compact { apply, .. } => *apply,
@@ -176,7 +211,6 @@ fn command_requires_exclusive_storage_lock(command: &Commands) -> bool {
                 false
             }
         },
-        Commands::Mine { watch, .. } => *watch,
         _ => false,
     }
 }
@@ -200,7 +234,10 @@ mod lock_policy_tests {
                 "--dry-run",
             ],
             vec!["engram", "import", "markdown"],
-            vec!["engram", "mine", "./docs"],
+            vec!["engram", "list"],
+            vec!["engram", "get", "1"],
+            vec!["engram", "stats"],
+            vec!["engram", "session", "handoff", "--no-persist"],
         ] {
             let parsed = Cli::try_parse_from(&readonly_argv).expect("parse readonly argv");
             assert!(
@@ -210,11 +247,17 @@ mod lock_policy_tests {
         }
 
         for mutating_argv in [
+            vec!["engram", "create", "hello"],
+            vec!["engram", "delete", "1"],
+            vec!["engram", "link", "1", "2"],
+            vec!["engram", "interactive"],
+            vec!["engram", "mine", "./docs"],
+            vec!["engram", "mine", "./docs", "--watch"],
+            vec!["engram", "session", "handoff"],
             vec!["engram", "maintenance", "compact", "--apply"],
             vec!["engram", "maintenance", "rebuild", "--apply"],
             vec!["engram", "maintenance", "queue-hygiene", "--apply"],
             vec!["engram", "import", "markdown", "--confirm"],
-            vec!["engram", "mine", "./docs", "--watch"],
         ] {
             let parsed = Cli::try_parse_from(&mutating_argv).expect("parse mutating argv");
             assert!(

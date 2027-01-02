@@ -752,3 +752,44 @@ fn test_read_bounded_for_attestation_rejects_symlinks_fifos_and_active_sqlite() 
         "read_bounded_for_attestation must refuse hardlink to active SQLite DB"
     );
 }
+
+#[test]
+fn test_corrupt_or_unknown_hash_version_fails_closed() {
+    let storage = Storage::open_in_memory().expect("in-memory storage");
+    let chain = AttestationChain::new(storage.clone());
+    let rec = chain
+        .log_document(b"payload", "doc.txt", Some("agent"), &[1], None)
+        .expect("log_document");
+
+    // Unknown hash_version (e.g. 99) must fail closed during verify_chain rather
+    // than silently falling back to v2 hashing.
+    storage
+        .with_transaction(|conn| {
+            conn.execute(
+                "UPDATE attestation_log SET hash_version = 99 WHERE id = ?1",
+                rusqlite::params![rec.id.unwrap()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        chain.verify_chain(None).is_err(),
+        "verify_chain must fail closed on unknown hash_version=99"
+    );
+
+    // Non-integer hash_version in SQLite must propagate row.get(12)? error instead
+    // of silently falling back to hash_version = 1 via .unwrap_or(1).
+    storage
+        .with_transaction(|conn| {
+            conn.execute(
+                "UPDATE attestation_log SET hash_version = 'corrupt' WHERE id = ?1",
+                rusqlite::params![rec.id.unwrap()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        chain.list(&AttestationFilter::default()).is_err(),
+        "row_to_record must propagate corrupt hash_version instead of unwrap_or(1)"
+    );
+}

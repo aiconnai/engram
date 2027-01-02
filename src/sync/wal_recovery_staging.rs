@@ -353,8 +353,13 @@ fn verify_integrity(
     options: &RecoveryOptions,
     size: u64,
 ) -> Result<String, WalReplicationError> {
-    if !options.verify_integrity || size == 0 {
+    if !options.verify_integrity {
         return Ok("skipped".to_string());
+    }
+    if size == 0 {
+        return Err(WalReplicationError::IntegrityCheckFailed(
+            "staged recovery file is empty (0 bytes)".to_string(),
+        ));
     }
     let conn = Connection::open(path)?;
     let res: String = conn.query_row("PRAGMA integrity_check;", [], |row| row.get(0))?;
@@ -524,6 +529,24 @@ mod tests {
         assert!(!target.exists());
         assert_eq!(fs::read(&seed).expect("seed"), b"seed-bytes");
         assert!(staging_leftovers(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn test_verify_integrity_rejects_empty_staged_file_when_verify_enabled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let empty = dir.path().join("empty.db");
+        fs::write(&empty, b"").expect("write empty file");
+
+        let opts = RecoveryOptions {
+            verify_integrity: true,
+            ..Default::default()
+        };
+        let err = verify_integrity(&empty, &opts, 0)
+            .expect_err("verify_integrity=true must reject empty (0-byte) staged DB");
+        assert!(
+            matches!(err, WalReplicationError::IntegrityCheckFailed(_)),
+            "expected IntegrityCheckFailed, got {err:?}"
+        );
     }
 }
 

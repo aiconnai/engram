@@ -507,15 +507,28 @@ impl StorageBackend for MeilisearchBackend {
         })
     }
 
-    fn count_memories(&self, _options: ListOptions) -> Result<i64, EngramError> {
+    fn count_memories(&self, options: ListOptions) -> Result<i64, EngramError> {
+        let filter = build_filter_from_list_options(&options)?;
         self.rt.block_on(async {
-            let stats = self
-                .client
-                .index(MEMORIES_INDEX)
-                .get_stats()
+            let index = self.client.index(MEMORIES_INDEX);
+            let mut search = index.search();
+            search.with_query("");
+            search.with_hits_per_page(0);
+            search.with_page(1);
+            if let Some(ref filter) = filter {
+                search.with_filter(filter);
+            }
+
+            let results: SearchResults<MeilisearchMemory> = search
+                .execute()
                 .await
                 .map_err(|e| EngramError::Storage(e.to_string()))?;
-            Ok(stats.number_of_documents as i64)
+
+            let total = results
+                .total_hits
+                .or(results.estimated_total_hits)
+                .unwrap_or(0);
+            Ok(total as i64)
         })
     }
 

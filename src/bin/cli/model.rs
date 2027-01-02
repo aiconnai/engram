@@ -64,8 +64,26 @@ fn download_model(name: &str) -> Result<()> {
     let dir = default_model_dir_for(entry.name);
     std::fs::create_dir_all(&dir)?;
 
-    download_file(entry.model_url, entry.model_sha256, &dir.join("model.onnx"))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| EngramError::Config(format!("Failed to create download runtime: {e}")))?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .map_err(|e| EngramError::Config(format!("Failed to build download HTTP client: {e}")))?;
+
     download_file(
+        &runtime,
+        &client,
+        entry.model_url,
+        entry.model_sha256,
+        &dir.join("model.onnx"),
+    )?;
+    download_file(
+        &runtime,
+        &client,
         entry.tokenizer_url,
         entry.tokenizer_sha256,
         &dir.join("tokenizer.json"),
@@ -87,7 +105,13 @@ fn model_files_present(dir: &Path) -> bool {
     dir.join("model.onnx").is_file() && dir.join("tokenizer.json").is_file()
 }
 
-fn download_file(url: &str, expected_sha256: &str, target: &Path) -> Result<()> {
+fn download_file(
+    runtime: &tokio::runtime::Runtime,
+    client: &reqwest::Client,
+    url: &str,
+    expected_sha256: &str,
+    target: &Path,
+) -> Result<()> {
     if target.is_file()
         && sha256_file(target)? == expected_sha256_or_current(expected_sha256, target)?
     {
@@ -95,10 +119,8 @@ fn download_file(url: &str, expected_sha256: &str, target: &Path) -> Result<()> 
         return Ok(());
     }
 
-    let runtime = tokio::runtime::Runtime::new()
-        .map_err(|e| EngramError::Config(format!("Failed to create download runtime: {e}")))?;
     let bytes = runtime.block_on(async {
-        let response = reqwest::Client::new().get(url).send().await?;
+        let response = client.get(url).send().await?;
         let response = response.error_for_status()?;
         response.bytes().await
     })?;

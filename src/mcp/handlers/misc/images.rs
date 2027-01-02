@@ -13,13 +13,44 @@ pub fn memory_upload_image(ctx: &HandlerContext, params: Value) -> Value {
     };
 
     let file_path = match params.get("file_path").and_then(|v| v.as_str()) {
-        Some(p) => p,
+        Some(p) if !p.is_empty() && !p.contains('\0') => p,
+        Some(_) => return json!({"error": "file_path must be non-empty and contain no null bytes"}),
         None => return json!({"error": "file_path is required"}),
     };
 
     if let Err(e) = ctx.storage.refuse_active_sqlite_artifact(file_path) {
         return json!({"error": e.to_string()});
     }
+
+    // Honor ENGRAM_MEDIA_BASE_DIR confinement when configured, matching multimodal handlers.
+    let validated_path = if let Some(base_str) = std::env::var("ENGRAM_MEDIA_BASE_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let canonical = match std::fs::canonicalize(file_path) {
+            Ok(p) => p,
+            Err(e) => return json!({"error": format!("file_path is not accessible: {e}")}),
+        };
+        let base = match std::fs::canonicalize(&base_str) {
+            Ok(b) => b,
+            Err(e) => {
+                return json!({
+                    "error": format!("ENGRAM_MEDIA_BASE_DIR is not accessible: {e}")
+                })
+            }
+        };
+        if !canonical.starts_with(&base) {
+            return json!({
+                "error": format!("file_path '{}' is outside the allowed base directory", file_path)
+            });
+        }
+        if let Err(e) = ctx.storage.refuse_active_sqlite_artifact(&canonical) {
+            return json!({"error": e.to_string()});
+        }
+        canonical.to_string_lossy().into_owned()
+    } else {
+        file_path.to_string()
+    };
 
     let image_index = params
         .get("image_index")
@@ -39,7 +70,7 @@ pub fn memory_upload_image(ctx: &HandlerContext, params: Value) -> Value {
                 conn,
                 &image_storage,
                 memory_id,
-                file_path,
+                &validated_path,
                 image_index,
                 caption,
             )?;

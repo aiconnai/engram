@@ -134,63 +134,11 @@ impl<H: McpHandler> McpServer<H> {
         let mut writer = stdout.lock();
 
         let mut line = String::new();
-        const MAX_STDIO_LINE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
-
         loop {
             line.clear();
             match reader.read_line(&mut line) {
                 Ok(0) => break, // EOF
-                Ok(_) => {
-                    if line.len() > MAX_STDIO_LINE_BYTES as usize {
-                        line.clear();
-                        let response = McpResponse::error(
-                            None,
-                            -32600,
-                            format!("Request exceeds {} byte limit", MAX_STDIO_LINE_BYTES),
-                        );
-                        let response_json = serde_json::to_string(&response)?;
-                        writeln!(writer, "{}", response_json)?;
-                        writer.flush()?;
-                        continue;
-                    }
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-
-                    match serde_json::from_str::<McpRequest>(trimmed) {
-                        Ok(request) => {
-                            // Per JSON-RPC 2.0: notifications have no id and MUST NOT
-                            // produce a response. Process for side effects only.
-                            let is_notification = request.id.is_none();
-                            let response = self.handler.handle_request(request);
-
-                            // Drain any progress notifications emitted during handling.
-                            // These are written as interleaved JSON-RPC notifications
-                            // before the final response.
-                            while let Ok(progress) = self.progress_rx.try_recv() {
-                                if let Ok(json) = serde_json::to_string(&progress) {
-                                    let _ = writeln!(writer, "{}", json);
-                                    let _ = writer.flush();
-                                }
-                            }
-
-                            if is_notification {
-                                continue;
-                            }
-                            let response_json = serde_json::to_string(&response)?;
-                            writeln!(writer, "{}", response_json)?;
-                            writer.flush()?;
-                        }
-                        Err(e) => {
-                            let response =
-                                McpResponse::error(None, -32700, format!("Parse error: {}", e));
-                            let response_json = serde_json::to_string(&response)?;
-                            writeln!(writer, "{}", response_json)?;
-                            writer.flush()?;
-                        }
-                    }
-                }
+                Ok(_) => self.process_stdio_line(&line, &mut writer)?,
                 Err(e) => {
                     tracing::error!("Error reading stdin: {}", e);
                     break;
@@ -198,6 +146,110 @@ impl<H: McpHandler> McpServer<H> {
             }
         }
 
+        Ok(())
+    }
+
+    /// Run the stdio JSON-RPC loop while polling `is_shutting_down` between
+    /// requests so coordinated shutdown signals (e.g. `SIGINT`/`SIGTERM` in
+    /// `TransportMode::Both`) cleanly terminate the loop without hanging on
+    /// `stdin.read_line()` or abandoning an in-flight tool call.
+    #[doc(hidden)]
+    pub fn run_until_shutdown(&self, is_shutting_down: &(dyn Fn() -> bool + Sync)) -> Result<()> {
+        let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<String>>();
+        std::thread::Builder::new()
+            .name("engram-stdio-reader".to_string())
+            .spawn(move || {
+                let stdin = std::io::stdin();
+                let mut reader = BufReader::new(stdin.lock());
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if tx.send(Ok(line)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| crate::error::EngramError::Internal(format!("stdio reader spawn: {e}")))?;
+
+        let stdout = std::io::stdout();
+        let mut writer = stdout.lock();
+
+        loop {
+            if is_shutting_down() {
+                break;
+            }
+            match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(Ok(line)) => self.process_stdio_line(&line, &mut writer)?,
+                Ok(Err(e)) => {
+                    tracing::error!("Error reading stdin: {}", e);
+                    break;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        Ok(())
+    }
+
+    fn process_stdio_line<W: Write>(&self, line: &str, writer: &mut W) -> Result<()> {
+        const MAX_STDIO_LINE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+
+        if line.len() > MAX_STDIO_LINE_BYTES {
+            let response = McpResponse::error(
+                None,
+                -32600,
+                format!("Request exceeds {} byte limit", MAX_STDIO_LINE_BYTES),
+            );
+            let response_json = serde_json::to_string(&response)?;
+            writeln!(writer, "{}", response_json)?;
+            writer.flush()?;
+            return Ok(());
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+
+        match serde_json::from_str::<McpRequest>(trimmed) {
+            Ok(request) => {
+                // Per JSON-RPC 2.0: notifications have no id and MUST NOT
+                // produce a response. Process for side effects only.
+                let is_notification = request.id.is_none();
+                let response = self.handler.handle_request(request);
+
+                // Drain any progress notifications emitted during handling.
+                // These are written as interleaved JSON-RPC notifications
+                // before the final response.
+                while let Ok(progress) = self.progress_rx.try_recv() {
+                    if let Ok(json) = serde_json::to_string(&progress) {
+                        let _ = writeln!(writer, "{}", json);
+                        let _ = writer.flush();
+                    }
+                }
+
+                if is_notification {
+                    return Ok(());
+                }
+                let response_json = serde_json::to_string(&response)?;
+                writeln!(writer, "{}", response_json)?;
+                writer.flush()?;
+            }
+            Err(e) => {
+                let response = McpResponse::error(None, -32700, format!("Parse error: {}", e));
+                let response_json = serde_json::to_string(&response)?;
+                writeln!(writer, "{}", response_json)?;
+                writer.flush()?;
+            }
+        }
         Ok(())
     }
 }

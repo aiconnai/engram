@@ -68,8 +68,13 @@ pub(super) fn handle_rebuild(
     } else {
         (fts, embeddings)
     };
-    let r = storage
-        .with_transaction(|conn| rebuild_derived_indexes(conn, do_fts, do_embeddings, apply))?;
+    let r = if apply {
+        storage
+            .with_transaction(|conn| rebuild_derived_indexes(conn, do_fts, do_embeddings, true))?
+    } else {
+        storage
+            .with_connection(|conn| rebuild_derived_indexes(conn, do_fts, do_embeddings, false))?
+    };
     if json {
         println!("{}", serde_json::to_string_pretty(&r)?);
         return Ok(());

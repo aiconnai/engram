@@ -329,7 +329,7 @@ pub fn init_conflict_tables(conn: &Connection) -> Result<()> {
             detected_at TEXT NOT NULL,
             resolved INTEGER NOT NULL DEFAULT 0,
             resolution TEXT,
-            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
         );
 
         CREATE INDEX IF NOT EXISTS idx_conflicts_memory ON conflicts(memory_id);

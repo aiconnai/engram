@@ -175,6 +175,50 @@ fn rendered_content_strips_private_tags_from_memory_previews() {
 }
 
 #[test]
+fn request_fields_strip_private_tags_case_insensitively_with_unicode() {
+    let storage = Storage::open_in_memory().expect("in-memory storage");
+
+    let packet = build_session_handoff(
+        &storage,
+        SessionHandoffRequest {
+            workspace: Some("safe-workspace".to_string()),
+            summary: Some("Straße <PRIVATE>SUM_SECRET</PRIVATE> done".to_string()),
+            current_goal: Some("İstanbul <Private>GOAL_SECRET</private> goal".to_string()),
+            files_touched: vec!["src/a.rs <PRIVATE>FILE_SECRET</PRIVATE>".to_string()],
+            tests_run: vec!["cargo test <PRIVATE>RUN_SECRET</PRIVATE>".to_string()],
+            tests_not_run: vec!["bench <PrIvAtE>NOTRUN_SECRET</pRiVaTe>".to_string()],
+            next_steps: vec!["ship <PRIVATE>STEP_SECRET</PRIVATE>".to_string()],
+            next_session_hints: vec!["note <PRIVATE>HINT_SECRET</PRIVATE>".to_string()],
+            persist: false,
+            ..SessionHandoffRequest::default()
+        },
+    )
+    .expect("handoff packet");
+
+    let serialized = serde_json::to_string(&packet).expect("serialize packet");
+    for secret in [
+        "SUM_SECRET",
+        "GOAL_SECRET",
+        "FILE_SECRET",
+        "RUN_SECRET",
+        "NOTRUN_SECRET",
+        "STEP_SECRET",
+        "HINT_SECRET",
+    ] {
+        assert!(
+            !serialized.contains(secret),
+            "secret {secret} leaked in handoff packet: {serialized}"
+        );
+    }
+    assert!(packet.summary.contains("Straße"));
+    assert!(packet
+        .current_goal
+        .as_deref()
+        .unwrap_or("")
+        .contains("İstanbul"));
+}
+
+#[test]
 fn memory_retrieval_populates_open_items_decisions_and_sorted_source_ids() {
     let storage = Storage::open_in_memory().expect("in-memory storage");
     let issue_id = seed_memory(

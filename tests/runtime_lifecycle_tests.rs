@@ -241,6 +241,105 @@ fn v07_transport_both_stdio_eof_triggers_coordinated_http_and_daemon_shutdown() 
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn p05_transport_both_sigterm_with_open_stdin_shuts_down_and_releases_lock() {
+    let temp = TempDir::new().expect("tempdir");
+    let db_path = temp.path().join("both-sigterm.db");
+    let db_str = db_path.to_string_lossy().into_owned();
+    let port = pick_loopback_port();
+
+    let mut cmd = Command::new(server_bin_path());
+    cmd.env_clear();
+    preserve_env(&mut cmd, "PATH");
+    preserve_env(&mut cmd, "TMPDIR");
+    preserve_env(&mut cmd, "HOME");
+    cmd.arg("--db-path")
+        .arg(&db_str)
+        .arg("--transport")
+        .arg("both")
+        .arg("--http-bind-address")
+        .arg("127.0.0.1")
+        .arg("--http-port")
+        .arg(port.to_string())
+        .arg("--cleanup-interval-seconds")
+        .arg("3600")
+        .arg("--embedding-drain-interval-seconds")
+        .arg("3600")
+        .arg("--compression-interval-seconds")
+        .arg("3600")
+        .arg("--embedding-model")
+        .arg("tfidf")
+        .env("RUST_LOG", "engram=info")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().expect("spawn engram-server --transport both");
+    // Deliberately keep stdin OPEN while sending SIGTERM!
+    let _keep_stdin_open = child.stdin.take().expect("piped stdin");
+    let logs = Arc::new(Mutex::new(String::new()));
+    let mut reader_handles = Vec::new();
+    if let Some(out) = child.stdout.take() {
+        reader_handles.push(spawn_reader(out, Arc::clone(&logs)));
+    }
+    if let Some(err) = child.stderr.take() {
+        reader_handles.push(spawn_reader(err, Arc::clone(&logs)));
+    }
+
+    wait_for_log(
+        &mut child,
+        &logs,
+        &format!("HTTP transport listening on 127.0.0.1:{port}"),
+        READY_TIMEOUT,
+    );
+
+    // Send SIGTERM to the server while stdin remains open.
+    let pid = child.id() as libc::pid_t;
+    let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+    assert_eq!(rc, 0, "failed to send SIGTERM to pid {pid}");
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut exit_status = None;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            exit_status = Some(status);
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    if exit_status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!(
+            "engram-server --transport both hung on SIGTERM while stdin remained open; logs:\n{}",
+            logs.lock().unwrap()
+        );
+    }
+
+    let status = exit_status.unwrap();
+    drop(_keep_stdin_open);
+    for handle in reader_handles {
+        let _ = handle.join();
+    }
+    let captured_logs = logs.lock().unwrap().clone();
+    assert!(
+        status.success(),
+        "expected clean exit on SIGTERM in Both mode, got {status}; logs:\n{captured_logs}"
+    );
+    assert!(
+        captured_logs.contains("Coordinated runtime shutdown complete"),
+        "expected coordinated shutdown log; logs:\n{captured_logs}"
+    );
+
+    let reacquired = StorageLock::acquire(&db_str, "post-sigterm-probe");
+    assert!(
+        reacquired.is_ok(),
+        "StorageLock must be free after SIGTERM shutdown in Both mode"
+    );
+}
+
 fn run_cli(db_path: &str, args: &[&str]) -> std::process::Output {
     let mut cmd = Command::new(cli_bin_path());
     cmd.env_clear();

@@ -96,8 +96,8 @@ pub fn init_auth_tables(conn: &Connection) -> Result<()> {
             password_hash TEXT,
             is_active INTEGER NOT NULL DEFAULT 1,
             is_admin INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL DEFAULT (datetime('now')),
-            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+            updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
         );
 
         -- API keys table
@@ -113,7 +113,7 @@ pub fn init_auth_tables(conn: &Connection) -> Result<()> {
             expires_at TEXT,
             last_used_at TEXT,
             is_active INTEGER NOT NULL DEFAULT 1,
-            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
         );
 
         -- User namespaces (for multi-tenant isolation)
@@ -122,7 +122,7 @@ pub fn init_auth_tables(conn: &Connection) -> Result<()> {
             name TEXT UNIQUE NOT NULL,
             owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             is_public INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
         );
 
         -- Namespace memberships (shared access)
@@ -130,7 +130,7 @@ pub fn init_auth_tables(conn: &Connection) -> Result<()> {
             namespace_id TEXT NOT NULL REFERENCES namespaces(id) ON DELETE CASCADE,
             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             role TEXT NOT NULL DEFAULT 'reader',
-            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
             PRIMARY KEY (namespace_id, user_id)
         );
 
@@ -140,7 +140,7 @@ pub fn init_auth_tables(conn: &Connection) -> Result<()> {
             user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
             namespace_id TEXT REFERENCES namespaces(id) ON DELETE CASCADE,
             is_public INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
             PRIMARY KEY (memory_id)
         );
 

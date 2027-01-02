@@ -700,3 +700,56 @@ async fn lagged_client_survives_broadcast_overflow_and_receives_subsequent_event
     assert_eq!(event["type"], "memory_created");
     assert!(event["memory_id"].as_i64().is_some());
 }
+
+#[test]
+fn test_concurrent_broadcast_preserves_strict_seq_order_in_ring_and_live_stream() {
+    use std::sync::{Arc, Barrier};
+
+    for round in 0..20 {
+        let manager = Arc::new(RealtimeManager::with_buffer_size(1000));
+        let mut rx = manager.subscribe();
+        let threads = 8usize;
+        let per_thread = 100usize;
+        let total = threads * per_thread;
+        let barrier = Arc::new(Barrier::new(threads));
+
+        let mut handles = Vec::with_capacity(threads);
+        for t in 0..threads {
+            let mgr = Arc::clone(&manager);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                for i in 0..per_thread {
+                    mgr.broadcast(RealtimeEvent::memory_created(
+                        (t * per_thread + i) as i64,
+                        format!("r{round}-t{t}-i{i}"),
+                        "default",
+                    ));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("broadcaster thread panicked");
+        }
+
+        let expected: Vec<u64> = (1..=(total as u64)).collect();
+        let ring_ids: Vec<u64> = manager
+            .get_events_after(0)
+            .into_iter()
+            .filter_map(|e| e.seq_id)
+            .collect();
+        assert_eq!(
+            ring_ids, expected,
+            "round {round}: ring buffer observed out-of-order seq_ids"
+        );
+
+        let mut live_ids = Vec::with_capacity(total);
+        while let Ok(ev) = rx.try_recv() {
+            live_ids.push(ev.seq_id.expect("seq_id"));
+        }
+        assert_eq!(
+            live_ids, expected,
+            "round {round}: live broadcast stream observed out-of-order seq_ids"
+        );
+    }
+}

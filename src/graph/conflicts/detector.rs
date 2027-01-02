@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::error::{EngramError, Result};
 use rusqlite::Connection;
@@ -11,7 +11,7 @@ use crate::graph::conflicts::types::CONTRADICTING_PAIRS;
 // ConflictDetector
 // =============================================================================
 
-/// Detects conflicts in the `cross_references` graph.
+/// Detects conflicts in the `crossrefs` graph.
 pub struct ConflictDetector;
 
 impl ConflictDetector {
@@ -25,14 +25,14 @@ impl ConflictDetector {
         Ok(conflicts)
     }
 
-    /// Find edges where A→B has contradicting relation types
+    /// Find edges where A→B has contradicting edge types
     /// (e.g. both "supports" and "contradicts" for the same pair).
     pub fn detect_contradictions(conn: &Connection) -> Result<Vec<Conflict>> {
-        // Load all edges from cross_references.
+        // Load all active edges from crossrefs.
         let edges = load_all_edges(conn)?;
 
-        // Group by (from_id, to_id).
-        let mut by_pair: HashMap<(i64, i64), Vec<super::helpers::EdgeRow>> = HashMap::new();
+        // Group deterministically by (from_id, to_id).
+        let mut by_pair: BTreeMap<(i64, i64), Vec<super::helpers::EdgeRow>> = BTreeMap::new();
         for edge in edges {
             by_pair
                 .entry((edge.from_id, edge.to_id))
@@ -47,7 +47,12 @@ impl ConflictDetector {
 
             for &(a, b) in CONTRADICTING_PAIRS {
                 if relations.contains(&a) && relations.contains(&b) {
-                    let involved_ids: Vec<i64> = group.iter().map(|e| e.id).collect();
+                    // Only include the contradicting edges themselves, never unrelated edges on (from_id, to_id).
+                    let involved_ids: Vec<i64> = group
+                        .iter()
+                        .filter(|e| e.relation_type == a || e.relation_type == b)
+                        .map(|e| e.id)
+                        .collect();
                     conflicts.push(Conflict {
                         id: 0,
                         conflict_type: ConflictType::DirectContradiction,
@@ -67,54 +72,47 @@ impl ConflictDetector {
         Ok(conflicts)
     }
 
-    /// Find edges with overlapping validity periods for the same entity pair.
-    ///
-    /// Queries the `cross_references` table and treats the `created_at` column
-    /// as a proxy for validity start. If two edges share the same
-    /// `(from_id, to_id, relation_type)` triple, that is considered a temporal
-    /// inconsistency — one should have been closed when the next was created.
+    /// Find `crossrefs` rows with invalid/inverted temporal validity windows
+    /// (`valid_to IS NOT NULL AND julianday(valid_to) < julianday(valid_from)`).
     pub fn detect_temporal_inconsistencies(conn: &Connection) -> Result<Vec<Conflict>> {
-        // Self-join: same triple, both are unresolved / open, different IDs.
-        let sql = "
-            SELECT a.id, b.id, a.from_id, a.to_id, a.relation_type
-            FROM   cross_references a
-            JOIN   cross_references b
-              ON   a.from_id       = b.from_id
-             AND   a.to_id         = b.to_id
-             AND   a.relation_type = b.relation_type
-             AND   a.id < b.id
-        ";
-
-        let table_exists = table_exists(conn, "cross_references")?;
-        if !table_exists {
+        if !table_exists(conn, "crossrefs")? {
             return Ok(Vec::new());
         }
 
+        let sql = "
+            SELECT id, from_id, to_id, edge_type, valid_from, valid_to
+            FROM   crossrefs
+            WHERE  valid_to IS NOT NULL
+              AND  julianday(valid_to) < julianday(valid_from)
+            ORDER  BY id ASC
+        ";
+
         let mut stmt = conn.prepare(sql).map_err(EngramError::Database)?;
 
-        let pairs = stmt
+        let rows = stmt
             .query_map([], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, i64>(1)?,
                     row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
                 ))
             })
             .map_err(EngramError::Database)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(EngramError::Database)?;
 
-        let conflicts = pairs
+        let conflicts = rows
             .into_iter()
-            .map(|(id_a, id_b, from_id, to_id, rel)| Conflict {
+            .map(|(edge_id, from_id, to_id, rel, valid_from, valid_to)| Conflict {
                 id: 0,
                 conflict_type: ConflictType::TemporalInconsistency,
-                edge_ids: vec![id_a, id_b],
+                edge_ids: vec![edge_id],
                 description: format!(
-                    "Duplicate '{}' edges between nodes {} and {} (ids {} and {}); possible temporal overlap",
-                    rel, from_id, to_id, id_a, id_b
+                    "Temporal inconsistency on '{}' edge {} between nodes {} and {}: valid_to ({}) precedes valid_from ({})",
+                    rel, edge_id, from_id, to_id, valid_to, valid_from
                 ),
                 severity: Severity::Medium,
                 resolved_at: None,
@@ -125,13 +123,12 @@ impl ConflictDetector {
         Ok(conflicts)
     }
 
-    /// Detect cycles in the directed edge graph using iterative DFS.
+    /// Detect cycles in the directed active `crossrefs` graph using iterative DFS.
     ///
     /// Returns one conflict per cycle found, listing the edge IDs that form
-    /// that cycle.
+    /// that cycle in deterministic node order.
     pub fn detect_cycles(conn: &Connection) -> Result<Vec<Conflict>> {
-        let table_exists = table_exists(conn, "cross_references")?;
-        if !table_exists {
+        if !table_exists(conn, "crossrefs")? {
             return Ok(Vec::new());
         }
 
@@ -145,13 +142,7 @@ impl ConflictDetector {
                 .push((edge.to_id, edge.id));
         }
 
-        // Build edge lookup: (from_id, to_id) -> edge_id for path reconstruction.
-        let mut edge_map: HashMap<(i64, i64), i64> = HashMap::new();
-        for edge in &edges {
-            edge_map.insert((edge.from_id, edge.to_id), edge.id);
-        }
-
-        let all_nodes: HashSet<i64> = edges.iter().flat_map(|e| [e.from_id, e.to_id]).collect();
+        let all_nodes: BTreeSet<i64> = edges.iter().flat_map(|e| [e.from_id, e.to_id]).collect();
 
         let mut visited: HashSet<i64> = HashSet::new();
         let mut rec_stack: HashSet<i64> = HashSet::new();
@@ -159,24 +150,17 @@ impl ConflictDetector {
 
         for &start in &all_nodes {
             if !visited.contains(&start) {
-                dfs_detect_cycle(
-                    start,
-                    &adj,
-                    &edge_map,
-                    &mut visited,
-                    &mut rec_stack,
-                    &mut conflicts,
-                );
+                dfs_detect_cycle(start, &adj, &mut visited, &mut rec_stack, &mut conflicts);
             }
         }
 
         Ok(conflicts)
     }
 
-    /// Find edges whose `from_id` or `to_id` do not exist in the `memories`
-    /// table.
+    /// Find active `crossrefs` rows whose `from_id` or `to_id` do not exist as
+    /// active (`valid_to IS NULL`) rows in `memories`.
     pub fn detect_orphans(conn: &Connection) -> Result<Vec<Conflict>> {
-        let cr_exists = table_exists(conn, "cross_references")?;
+        let cr_exists = table_exists(conn, "crossrefs")?;
         let mem_exists = table_exists(conn, "memories")?;
 
         if !cr_exists || !mem_exists {
@@ -185,9 +169,11 @@ impl ConflictDetector {
 
         let sql = "
             SELECT cr.id, cr.from_id, cr.to_id
-            FROM   cross_references cr
-            WHERE  NOT EXISTS (SELECT 1 FROM memories m WHERE m.id = cr.from_id)
-               OR  NOT EXISTS (SELECT 1 FROM memories m WHERE m.id = cr.to_id)
+            FROM   crossrefs cr
+            WHERE  cr.valid_to IS NULL
+              AND (NOT EXISTS (SELECT 1 FROM memories m WHERE m.id = cr.from_id AND m.valid_to IS NULL)
+                OR NOT EXISTS (SELECT 1 FROM memories m WHERE m.id = cr.to_id AND m.valid_to IS NULL))
+            ORDER  BY cr.id ASC
         ";
 
         let mut stmt = conn.prepare(sql).map_err(EngramError::Database)?;
@@ -211,7 +197,7 @@ impl ConflictDetector {
                 conflict_type: ConflictType::OrphanedReference,
                 edge_ids: vec![edge_id],
                 description: format!(
-                    "Edge {} references non-existent memory node(s): from_id={}, to_id={}",
+                    "Edge {} references missing or soft-deleted memory node(s): from_id={}, to_id={}",
                     edge_id, from_id, to_id
                 ),
                 severity: Severity::Critical,

@@ -135,6 +135,7 @@ static DATABASE_OPEN_LOCK: Mutex<()> = Mutex::new(());
 pub struct Storage {
     config: StorageConfig,
     conn: Arc<Mutex<Connection>>,
+    read_only: bool,
     // Declared AFTER `conn` so SQLite closes its descriptor before the
     // process-wide active-artifact registration is removed on drop (Invariant #27).
     _active_db: Arc<Option<super::active_artifacts::ActiveDbRegistration>>,
@@ -168,8 +169,72 @@ impl Storage {
         Ok(Self {
             config,
             conn: conn_arc,
+            read_only: false,
             _active_db: Arc::new(active_db),
         })
+    }
+
+    /// Open an existing database strictly read-only without running migrations,
+    /// modifying `journal_mode`, probing write locks, or mutating file modes,
+    /// while still registering active-database tracking (Invariant #27).
+    #[doc(hidden)]
+    pub fn open_readonly(config: StorageConfig) -> Result<Self> {
+        let active_db = super::active_artifacts::register_active_database(&config.db_path);
+        let conn = Self::create_readonly_connection(&config)?;
+
+        let conn_arc = Arc::new(Mutex::new(conn));
+        if let Some(ref reg) = active_db {
+            reg.attach_connection(&conn_arc);
+            reg.refresh_inodes();
+        }
+
+        Ok(Self {
+            config,
+            conn: conn_arc,
+            read_only: true,
+            _active_db: Arc::new(active_db),
+        })
+    }
+
+    fn create_readonly_connection(config: &StorageConfig) -> Result<Connection> {
+        if config.db_path == ":memory:" {
+            return Err(crate::error::EngramError::InvalidInput(
+                "open_readonly requires an existing filesystem database path".to_string(),
+            ));
+        }
+        ensure_filesystem_database_supported()?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        #[cfg(unix)]
+        let flags = flags | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+
+        let db_path = Path::new(&config.db_path);
+        #[cfg(unix)]
+        let open_path = database_open_path(db_path)?;
+        #[cfg(not(unix))]
+        let open_path = db_path;
+
+        let conn = Connection::open_with_flags(open_path, flags)?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout=30000; PRAGMA query_only=ON; PRAGMA foreign_keys=ON;",
+        )?;
+
+        // Verify schema_version read-only without creating or mutating tables.
+        let version: i32 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        if version > super::migrations::SCHEMA_VERSION {
+            return Err(crate::error::EngramError::Storage(format!(
+                "Database schema version {} is newer than supported version {}",
+                version,
+                super::migrations::SCHEMA_VERSION
+            )));
+        }
+
+        Ok(conn)
     }
 
     /// Open with default configuration (in-memory for testing)
@@ -560,6 +625,9 @@ impl Storage {
         result: Result<()>,
         writes_occurred: bool,
     ) -> Result<()> {
+        if self.read_only {
+            return result;
+        }
         Self::reassert_permissions_after_connection_for_config(
             &self.config,
             result,
@@ -603,6 +671,9 @@ impl Storage {
     }
 
     fn reassert_sqlite_artifact_permissions(&self) -> Result<()> {
+        if self.read_only {
+            return Ok(());
+        }
         Self::reassert_sqlite_artifact_permissions_for_config(&self.config)
     }
 
@@ -759,6 +830,7 @@ impl Clone for Storage {
         Self {
             config: self.config.clone(),
             conn: self.conn.clone(),
+            read_only: self.read_only,
             _active_db: self._active_db.clone(),
         }
     }

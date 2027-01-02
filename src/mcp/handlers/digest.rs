@@ -99,7 +99,12 @@ pub fn memory_digest(ctx: &HandlerContext, params: Value) -> Value {
 
     let relationships =
         if request.include_graph && request.related_depth > 0 && !source_memory_ids.is_empty() {
-            collect_relationships(ctx, &source_memory_ids, &mut warnings)
+            collect_relationships(
+                ctx,
+                &source_memory_ids,
+                request.workspace.as_deref(),
+                &mut warnings,
+            )
         } else {
             Vec::new()
         };
@@ -377,31 +382,60 @@ fn build_memory_context_summary(
 fn collect_relationships(
     ctx: &HandlerContext,
     source_memory_ids: &[i64],
+    workspace: Option<&str>,
     warnings: &mut Vec<String>,
 ) -> Vec<Value> {
+    let expected_ws = match workspace {
+        Some(raw) => match crate::types::normalize_workspace(raw) {
+            Ok(ws) => Some(ws),
+            Err(_) => return Vec::new(),
+        },
+        None => None,
+    };
+
     let selected: HashSet<i64> = source_memory_ids.iter().copied().collect();
     let result = ctx.storage.with_connection(|conn| {
         let mut rows = Vec::new();
         for id in source_memory_ids {
             let mut stmt = conn.prepare(
-                "SELECT from_id, to_id, edge_type, score, confidence, strength
-                 FROM crossrefs
-                 WHERE (from_id = ?1 OR to_id = ?1) AND valid_to IS NULL
-                 ORDER BY score DESC
+                "SELECT c.from_id, c.to_id, c.edge_type, c.score, c.confidence, c.strength,
+                        mf.workspace, mt.workspace
+                 FROM crossrefs c
+                 INNER JOIN memories mf ON mf.id = c.from_id AND mf.valid_to IS NULL
+                 INNER JOIN memories mt ON mt.id = c.to_id AND mt.valid_to IS NULL
+                 WHERE (c.from_id = ?1 OR c.to_id = ?1) AND c.valid_to IS NULL
+                 ORDER BY c.score DESC
                  LIMIT 50",
             )?;
             let related = stmt.query_map(rusqlite::params![id], |row| {
-                Ok(json!({
-                    "from_id": row.get::<_, i64>(0)?,
-                    "to_id": row.get::<_, i64>(1)?,
-                    "edge_type": row.get::<_, String>(2)?,
-                    "score": row.get::<_, f64>(3)?,
-                    "confidence": row.get::<_, f64>(4)?,
-                    "strength": row.get::<_, f64>(5)?,
-                }))
+                Ok((
+                    json!({
+                        "from_id": row.get::<_, i64>(0)?,
+                        "to_id": row.get::<_, i64>(1)?,
+                        "edge_type": row.get::<_, String>(2)?,
+                        "score": row.get::<_, f64>(3)?,
+                        "confidence": row.get::<_, f64>(4)?,
+                        "strength": row.get::<_, f64>(5)?,
+                    }),
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                ))
             })?;
             for row in related {
-                rows.push(row?);
+                let (val, from_ws, to_ws) = row?;
+                if let Some(ref req_ws) = expected_ws {
+                    if &from_ws != req_ws || &to_ws != req_ws {
+                        continue;
+                    }
+                }
+                if let Some(ref principal) = ctx.principal {
+                    if !principal.allows_workspace(Some(&from_ws))
+                        || !principal.allows_workspace(Some(&to_ws))
+                    {
+                        continue;
+                    }
+                }
+                rows.push(val);
             }
         }
         Ok::<_, crate::error::EngramError>(rows)
