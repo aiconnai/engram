@@ -1,0 +1,64 @@
+{
+  "invalid_responses": [
+    {
+      "name": "empty_object",
+      "body": {},
+      "expected_error": "invalid JSON-RPC response"
+    },
+    {
+      "name": "missing_result_and_error",
+      "body": { "jsonrpc": "2.0", "id": 1 },
+      "expected_error": "missing result"
+    },
+    {
+      "name": "missing_jsonrpc_version",
+      "body": { "id": 1, "result": { "ok": true } },
+      "expected_error": "jsonrpc"
+    },
+    {
+      "name": "invalid_jsonrpc_version",
+      "body": { "jsonrpc": "1.0", "id": 1, "result": { "ok": true } },
+      "expected_error": "jsonrpc"
+    },
+    {
+      "name": "missing_id",
+      "body": { "jsonrpc": "2.0", "result": { "ok": true } },
+      "expected_error": "id"
+    },
+    {
+      "name": "mismatched_id",
+      "body": { "jsonrpc": "2.0", "id": 999, "result": { "ok": true } },
+      "expected_error": "id"
+    },
+    {
+      "name": "boolean_id_matching_one",
+      "body": { "jsonrpc": "2.0", "id": true, "result": { "ok": true } },
+      "expected_error": "id"
+    },
+    {
+      "name": "both_result_and_error",
+      "body": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": { "ok": true },
+        "error": { "code": -32000, "message": "conflict" }
+      },
+      "expected_error": "both result and error"
+    },
+    {
+      "name": "both_null_result_and_null_error",
+      "body": { "jsonrpc": "2.0", "id": 1, "result": null, "error": null },
+      "expected_error": "both result and error"
+    },
+    {
+      "name": "non_object_array",
+      "body": [1, 2],
+      "expected_error": "invalid JSON-RPC response"
+    },
+    {
+      "name": "non_object_null",
+      "body": null,
+      "expected_error": "invalid JSON-RPC response"
+    }
+  ]
+}

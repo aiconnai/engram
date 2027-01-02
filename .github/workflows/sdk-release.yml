@@ -130,10 +130,30 @@ jobs:
           if [[ "${CHANNEL}" == "all" || "${CHANNEL}" == "npm" ]]; then
             test "$(npm view engram-client name)" = "engram-client"
             if [[ "${DRY_RUN}" == "false" ]]; then
-              published="$(npm view "engram-client@${NPM_VERSION}" version 2>/dev/null || true)"
-              if [[ -n "${published}" ]]; then
-                echo "::error::npm version ${NPM_VERSION} already exists"
-                exit 1
+              npm_err_file="$(mktemp)"
+              trap 'rm -f "${npm_err_file}"' EXIT
+              if npm_out="$(npm view "engram-client@${NPM_VERSION}" version --json 2>"${npm_err_file}")"; then
+                rm -f "${npm_err_file}"
+                python3 -c 'import json, sys; out, expected = sys.argv[1].strip(), sys.argv[2]; (print(f"::error::could not verify npm version {expected} is unpublished (empty response)"), sys.exit(1)) if not out else None; parsed = json.loads(out) if True else None; (print(f"::error::npm version {expected} already exists (got {parsed})"), sys.exit(1)) if (isinstance(parsed, str) and parsed) else (print(f"::error::could not verify npm version {expected} is unpublished (unexpected response)"), sys.exit(1))' "${npm_out}" "${NPM_VERSION}" 2>/dev/null || {
+                  if [[ -z "${npm_out}" ]]; then
+                    echo "::error::could not verify npm version ${NPM_VERSION} is unpublished (empty response)"
+                  elif python3 -c 'import json, sys; json.loads(sys.argv[1])' "${npm_out}" 2>/dev/null; then
+                    echo "::error::npm version ${NPM_VERSION} already exists"
+                  else
+                    echo "::error::could not verify npm version ${NPM_VERSION} is unpublished (invalid JSON response)"
+                  fi
+                  exit 1
+                }
+              else
+                npm_rc=$?
+                npm_err="$(cat "${npm_err_file}")"
+                rm -f "${npm_err_file}"
+                if python3 -c 'import json, re, sys; out, err = sys.argv[1], sys.argv[2]; hit = any((isinstance((d := json.loads(b.strip())), dict) and isinstance(d.get("error"), dict) and d["error"].get("code") == "E404") for b in (out, err) if b.strip() and b.strip().startswith("{") and b.strip().endswith("}")) if True else False; sys.exit(0 if (hit or re.search(r"(?m)^npm (?:error|ERR!) code E404\b", err)) else 1)' "${npm_out}" "${npm_err}" 2>/dev/null; then
+                  :
+                else
+                  echo "::error::could not verify npm version ${NPM_VERSION} is unpublished (exit ${npm_rc}): ${npm_err:-${npm_out:-no output}}"
+                  exit 1
+                fi
               fi
             fi
           fi
