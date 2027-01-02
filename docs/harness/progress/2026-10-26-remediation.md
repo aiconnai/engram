@@ -1054,3 +1054,282 @@ Cada linha mede uma revisão no runner que a executou. As execuções não foram
 Em `b0c06a0c`, os seis checks obrigatórios passaram. O GitHub registrou 27 verificações bem-sucedidas e 14 puladas pelas condições do fluxo. A CI local também passou, com 2.717 testes na configuração obrigatória e 2.855 com todos os recursos habilitados. A comparação com a base manteve ordem, conteúdo e pontuações em 336 casos.
 
 A revisão independente de `b0c06a0c` identificou dois ajustes de documentação. A [orientação de reversão](../canvas/2026-12-21-search-sdk-fixes.md#vector-scan-equivalence) agora cobre todo o PR (L1). Este registro e o [resumo de retomada](../progress.md) documentam as correções e as medições concluídas (L2). O PR permanece aberto. Merge, release e recibos humanos `H1` continuam pendentes.
+
+<a id="hybrid-search-10k"></a>
+
+## Busca híbrida com 10 mil memórias — 2026-12-26
+
+O [PR #297](https://github.com/aiconnai/engram/pull/297) parte de `a0213dac`, squash do #296.
+O BM25 preserva filtros e ordem, carrega os finalistas e as tags no mesmo snapshot e
+compartilha a projeção anterior com a busca vetorial. A varredura calcula a norma da
+consulta uma vez. Ver [Review Canvas e reversão](../canvas/2026-12-26-hybrid-search-10k.md).
+
+### Evidência da revisão inicial em `0fbd0e55`
+
+- A comparação externa contra a base cobriu 1.296 combinações e 14.228 resultados. Coincidiram os IDs ordenados, os bits das pontuações, os campos selecionados de conteúdo, workspace, tags, metadados e explicações. O teste BM25 compara separadamente a memória serializada.
+- No macOS ARM64, o Criterion completou 78 casos em sete suítes. Com 10 mil memórias, a mediana híbrida foi 6,503 ms (intervalo de 95% de 6,381 a 6,652 ms) e a semântica foi 4,757 ms.
+- O controle entre processos Criterion separados falhou nas sete séries iniciais de quatro pares. Em 19 de 28 pares, a dispersão passou de 10% em pelo menos um caso. O máximo híbrido foi 69,34% no Linux ARM64 e 40,07% no Mac. Na reprodução independente no Mac, uma série passou e outra falhou. O agendamento influenciou a latência no Mac. A causa física na VM Linux segue incerta.
+
+Um experimento externo em Linux ARM64 intercalou blocos em processos persistentes na
+mesma CPU lógica. A série longa usou dez pares de 31 blocos, com uma busca de
+aquecimento e 11 cronometradas em cada bloco. As medianas de cada lado e as
+variações calculadas dentro dos pares são estatísticas distintas.
+
+| Busca híbrida top 10 | Mediana A | Mediana B | Variação pareada | B mais rápido |
+|---|---:|---:|---:|---:|
+| Controle do candidato contra si mesmo | 6,364 ms | 6,369 ms | +0,32% | 4/10 |
+| Base → P0–P2 | 6,516 ms | 6,229 ms | −2,53% | 10/10 |
+| P0–P2 → protótipo externo P3 | 6,468 ms | 6,023 ms | −5,13% | 9/10 |
+
+A dispersão máxima A/A foi 4,30% na híbrida e 6,59% entre as três estratégias.
+Uma das duas séries curtas de nove blocos falhou (13,58% no pior caso) e serve
+apenas para diagnóstico. Os dez pares da série longa compartilham processos.
+P3 foi ensaiado apenas na busca exata sem boost (`−5,134579%`, arredondado para `−5,13%`).
+O ganho inclui a mudança de snapshot e de fusão junto com a hidratação posterior.
+P3 permanece fora do PR.
+
+<details>
+<summary>Proveniência da série externa de −2,53%</summary>
+
+Conferi os arquivos de `src/`, `crates/` e `.cargo/` e os arquivos de build
+da raiz (`Cargo.toml`, `Cargo.lock`, `build.rs` e `rust-toolchain.toml`, quando
+presentes). A base corresponde a `a0213dac116c4b7fec5691c93bf8788e44aece28`
+(553 arquivos) e P0–P2 a `0fbd0e55f7860297c167e643d4ec37a3e372e1df`
+(554 arquivos). P3 tem fonte própria no pacote externo `diag-proto.tar`,
+sem revisão Git publicada.
+
+O script `blockbuild.sh` trocou a entrada Criterion de `benches/search.rs` por
+`blocks.rs` nas três árvores. Usou `compile.sh` para executar
+`cargo bench --locked --bench search --no-run --message-format=json` (perfil
+`bench`). Os três logs de `rustc -Vv` registram Debian 12 ARM64, alvo
+`aarch64-unknown-linux-gnu`, Rust 1.96.0
+(`ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96`) e LLVM 22.1.2.
+O executor `long.py` alternou a base, duas instâncias de P0–P2 e P3 na CPU
+lógica 2. A saída `long.json` foi arquivada como `extended.json`. O kernel
+`7.2.12-orbstack-00394-gbecdd6130068` consta da preparação da base.
+O JSON da rodada omite a versão do kernel. A reprodução depende dos arquivos
+externos e o registro de opções efetivas de `rustc` e `RUSTFLAGS` é incompleto.
+
+| Artefato externo | SHA-256 |
+|---|---|
+| Base (`a0213dac` + `blocks.rs`) | `123514ab442a7713182b730eb5856dfcc7873788d58a4a335261153239cc2a61` |
+| P0–P2 e controle (`0fbd0e55` + `blocks.rs`) | `ae64709d67893da1b145a239939e25c63e3f682e4bda9fff2e9175b23c5f9f95` |
+| Protótipo P3 (fonte externa) | `1213c16ddf00acb77d9adb0d8c4ab646feb8cb44c1d30a417d20525f928cafc2` |
+| Fontes `diag-baseline-diagnostic.tar` | `86854caf2b2d4b698b860b40a1e4e86a2c4324c0b9c9106271db7b386c6b69ce` |
+| Fontes `diag-repo.tar` | `e0e8919ecb6e97f2712de795ea8ea9d52b1ea698e9347da9a6ef98c30e9a0801` |
+| Fontes `diag-proto.tar` | `91e207f309e10a28ba1289449473195271b9d2f4be19415236e59ad2dcb656e5` |
+| Instrumentação `blocks.rs` | `fd8271fb6e7e581e44912f3ed2df9df41e6be45df784369f0edcd03dc3cc0ff7` |
+| Executor `long.py` | `c6f7b7553e334058ebb69f0a8f1cff8e7c1b230f0e49540f7ebf38e41bf77caa` |
+| Preparação `blockbuild.sh` | `9b3f03fb44bb32c8e58970fa98ffaed6eaa9761443da1adc7112b027b48da9c7` |
+| Compilação `compile.sh` | `84eb00e433ee3910f74ab130613e9ad67759e8198e7522b67eef27969866dff3` |
+| Amostras `extended.json` | `ded7749ce151a4d59cf83c507710354ca3f8282749a48d92cad76b9eca3e7824` |
+
+</details>
+
+O [job da main após #296](https://github.com/aiconnai/engram/actions/runs/51970218236/job/160683168327)
+mediu 11,293 ms. O [job inicial do PR](https://github.com/aiconnai/engram/actions/runs/52000232098/job/160778500876)
+mediu apenas extração de entidades. A meta de mediana abaixo de 10 ms continua
+pendente em Linux x86-64.
+
+### Correções e validação de [`0d0de185`](https://github.com/aiconnai/engram/commit/0d0de185aa23202348d626d122bab0055764731a)
+
+O [canvas](../canvas/2026-12-26-hybrid-search-10k.md) descreve o risco e a reversão.
+O teste de paginação corta empates antes e depois de `ANALYZE`. A comparação com
+`a0213dac` preservou a ordem e os bits dos escores em 1.296 cenários e 14.228 resultados.
+
+- A CI local estrita e os sensores completos passaram. A conferência do recibo
+  dos sensores (`sensors.sh verify-current`) passou. O fechamento estrito ainda
+  sinalizava uma referência de commit desatualizada nessa revisão.
+  O [Ubuntu](https://github.com/aiconnai/engram/actions/runs/52020000684/job/160843261883)
+  registrou 2.722 testes Rust e 12 + 7 testes dos medidores. Passaram as seis
+  verificações obrigatórias e o Security Gate.
+- O [job de benchmarks](https://github.com/aiconnai/engram/actions/runs/52020000684/job/160841906945)
+  mediu apenas extração de entidades. A meta da busca em Linux x86-64 segue pendente.
+  O [gate de merge](https://github.com/aiconnai/engram/actions/runs/52020000746/job/160841906526)
+  retornou `REFUSED`. A mudança na CI exige decisão humana.
+- No macOS ARM64, as 78 medições do Criterion incluíram medianas de 3,280 ms
+  na híbrida e 2,551 ms na semântica com 10 mil memórias. A repetição independente
+  desses dois casos registrou 4,252 ms e 3,440 ms, respectivamente.
+
+O [protocolo versionado](../../../benches/README.md#interleaved-fixed-work-blocks)
+(3 processos em `scripts/bench-interleaved.py`) usou 10 pares de 31 blocos em duas
+sessões na CPU lógica 2, com a mesma instrumentação na base e no candidato. Cada
+rodada produziu 1.860 registros. Os pares de cada sessão compartilham processos e a
+dispersão A/A às vezes supera o ganho medido.
+
+| Rodada de `0d0de185` (protocolo versionado, 3 processos, Linux ARM64, busca híbrida top 10) | Base A (ms) | Candidato B (ms) | Variação pareada | B mais rápido | A/A máx. híbrida | A/A máx. geral |
+|---|---:|---:|---:|---:|---:|---:|
+| Protocolo versionado original | 3,260 | 3,175 | −2,72% | 10/10 | 1,91% | 2,26% |
+| Repetição independente 1 | 4,177 | 4,087 | −2,34% | 10/10 | 5,41% | 5,41% |
+| Repetição independente 2 | 4,201 | 4,066 | −2,15% | 9/10 | 3,47% | 3,47% |
+
+No ensaio externo de quatro processos da revisão de `0d0de185`, o script
+`sensitivity.py` separou os dois processos de B do controle A/A dos processos
+do A/B. Com os mesmos binários do protocolo versionado, na CPU lógica 2 em Linux
+ARM64, a busca híbrida passou de 4,286 para 4,169 ms. A variação pareada foi de
+**−3,43%** em 10 pares de 31 blocos. B venceu os 10 pares e o A/A máximo foi
+3,22% na híbrida e 3,28% no conjunto. A tabela de proveniência abaixo identifica
+essa rodada (`balanced.json`) e as duas repetições da revisão de `3b59fcbe`.
+
+### Rodada publicada em [`3b59fcbe`](https://github.com/aiconnai/engram/commit/3b59fcbee7907cce90c47307d49a5745aac96bd4) e revisão independente
+
+O terceiro commit ([`3b59fcbe`](https://github.com/aiconnai/engram/commit/3b59fcbee7907cce90c47307d49a5745aac96bd4))
+alterou os medidores Python, testes, documentação e dois comentários Rust (limite
+inclusivo de 10% no A/A para 9 vs. 9,9 ms, códigos de saída 1/2, `not_run` em A/B,
+preservação do erro original ao encerrar workers no macOS e orientação de afinidade de
+CPU), mantendo **inalterado** o código executável de busca de `0d0de185`.
+
+#### CI remota e validação local de `3b59fcbe`
+
+- **CI remota:** [run `52030236210`](https://github.com/aiconnai/engram/actions/runs/52030236210)
+  com 10 workflows aprovados, 27 verificações aprovadas, 14 dispensadas, 6/6
+  verificações obrigatórias aprovadas e Security Gate aprovado, sem conversas de
+  revisão pendentes.
+- **Job Ubuntu:** [`160885817881`](https://github.com/aiconnai/engram/actions/runs/52030236210/job/160885817881)
+  executou 2.722 testes Rust aprovados (3 pulados) e 15 testes pareados + 10
+  intercalados dos medidores aprovados.
+- **Job de benchmarks:** [`160874668048`](https://github.com/aiconnai/engram/actions/runs/52030236210/job/160874668048)
+  mediu apenas 2 casos de extração de entidades. A meta absoluta `< 10 ms` para busca
+  híbrida no Linux x86-64 continua pendente.
+- **Job de governança:** [`160874667921`](https://github.com/aiconnai/engram/actions/runs/52030236217/job/160874667921)
+  retornou `REFUSED` por política para alterações em `.github/**` e `scripts/**`
+  (executado com a CI ainda em curso). O verificador de pós-revisão sobre o parecer
+  independente registrou `PENDING` por ausência de recibo humano `H1`.
+- **Validação local em `3b59fcbe`:** CI estrita aprovada (formatação, Clippy, 2.722
+  testes com recursos obrigatórios, 2.860 testes com todos os recursos, smokes de
+  backend, WASM, documentação e contratos públicos). Sensores completos, `verify-current`,
+  `doctor.sh` e fechamento estrito aprovados no candidato preparado. Passaram 15 testes pareados
+  e 10 intercalados dos medidores em macOS e Linux ARM64, com 12/12
+  reproduções no macOS preservando o erro original. Passaram 65 testes Rust focados,
+  com todos os 1.296 cenários / 14.228 resultados (IDs ordenados, bits dos escores e
+  campos selecionados) e 4 registros de qualidade idênticos à base. Também passaram 2.131 testes de
+  compatibilidade macOS, 2 testes manuais de vídeo, 252 testes do SDK Python e 111
+  testes do SDK TypeScript (com sobreposição de contagens entre suítes).
+
+#### Medições de `3b59fcbe` versus repetições e contraprovas independentes
+
+As execuções em Linux ARM64 abaixo reutilizaram os binários verificados de `0d0de185`
+na CPU lógica 2 (10 pares de 31 blocos, 1 aquecimento + 11 buscas cronometradas por
+bloco, 1.860 registros em cada série de 3 processos). As contraprovas independentes
+rodaram em ambiente isolado com 1 núcleo, 2 GB e rede desligada.
+
+| Rodada de `3b59fcbe` (Linux ARM64, busca híbrida top 10) | Desenho | Base A (ms) | Candidato B (ms) | Variação pareada | B mais rápido | A/A máx. híbrida | A/A máx. geral |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Antes do ajuste de encerramento (`3b59fcbe` em preparação) | Versionado (3 processos) | 3,196 | 3,123 | −2,17% | 10/10 | 1,36% | 2,85% |
+| Publicado em `3b59fcbe` | Versionado (3 processos) | 3,422 | 3,323 | −2,30% | 10/10 | 3,71% | 5,04% |
+| Nova repetição independente 1 | Versionado (3 processos) | 3,118 | 3,009 | −3,35% | 10/10 | 2,56% | 2,56% |
+| Nova repetição independente 2 | Versionado (3 processos) | 3,107 | 3,032 | −2,40% | 10/10 | 1,41% | 1,48% |
+| Controle independente 1 (`sensitivity.py`) | Externo (4 processos) | 3,119 | 3,012 | −3,34% | 10/10 | 0,52% | 1,62% |
+| Controle independente 2 (`sensitivity.py`, pós-parecer) | Externo (4 processos) | 2,927 | 2,872 | −1,99% | 10/10 | 1,61% | 1,66% |
+
+- **Criterion no macOS ARM64 (10 mil memórias):** na rodada publicada de `3b59fcbe`
+  (78 casos em 7 suítes), a mediana híbrida foi **3,116 ms** (intervalo de 95%:
+  3,111–3,129 ms) e a semântica foi **2,486 ms** (2,482–2,501 ms). Na repetição
+  independente, a híbrida marcou **3,101 ms** (3,090–3,109 ms) e a semântica
+  **2,491 ms** (2,474–2,516 ms).
+- **Substituição indireta pela segunda instância (contraprova do integrador):** ao
+  substituir `B` pelas medições da segunda instância do candidato no mesmo conjunto de
+  blocos nas 7 séries de 3 processos (comparação indireta em instantes distintos), a
+  mediana das 7 variações da híbrida passou de −2,34% para **−2,29%**, com vitória da
+  segunda instância em **61/70 pares** e mediana favorável nas 7 séries.
+- **Questão metodológica V08 (processo candidato compartilhado):** nas 7 séries de 3
+  processos, a mesma instância `B` atende tanto a comparação A/B quanto o controle A/A,
+  recebendo o dobro das solicitações da outra instância do mesmo binário. No controle
+  lexical, `B` foi favorecida em todas as 7 séries (medianas de 0,26% a 1,25%),
+  enquanto na híbrida e na semântica o sinal variou. Nos dois controles de 4 processos dessa revisão,
+  o sinal do controle lexical se inverteu. Não é possível atribuir a diferença a uma
+  causa única. O sinal do ganho híbrido persistiu nas contraprovas, mas a magnitude
+  exata depende das condições de medição, e o limite de 10% sinaliza instabilidade do
+  controle. Ele não mede significância estatística.
+
+<details>
+<summary>Proveniência das séries do protocolo versionado (`0d0de185` / `3b59fcbe`) e controles de 4 processos</summary>
+
+A base `a0213dac116c4b7fec5691c93bf8788e44aece28` recebeu apenas os arquivos
+`benches/search.rs`, `benches/search/blocks.rs` e `benches/search/diagnostics.rs`
+do candidato `0d0de185aa23202348d626d122bab0055764731a`. A lógica de busca
+permaneceu idêntica em `3b59fcbee7907cce90c47307d49a5745aac96bd4`.
+
+Ambos os logs de build registram Debian 12 ARM64, `aarch64-unknown-linux-gnu`,
+Rust 1.96.0 (`ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96`) e LLVM 22.1.2.
+O script `build.sh` usou o perfil `bench` com
+`cargo bench --locked --offline --bench search --no-run --message-format=json`.
+O registro das opções efetivas de `rustc` e `RUSTFLAGS` é incompleto. Os scripts
+de compilação e de quatro processos, os pacotes de fontes e os dados brutos
+ficam fora do repositório.
+
+| Artefato (protocolo versionado e controles de 4 processos) | SHA-256 |
+|---|---|
+| Binário base `A` (`linuxbin/base`, `a0213dac` + instrumentação `0d0de185`) | `a50e9b48c803177f5186a59690cd7276992b95c2f1cd8a51d5b598d7c774d6af` |
+| Binário candidato `B` (`linuxbin/candidate`, `0d0de185` / reusado em `3b59fcbe`) | `efd24f7d7fc8f32f31fb63bc7b0eadf7f4ba4dc8d08406d910b5f7412f2a89ba` |
+| Fontes `base.tar` | `d8e13fdb8100870fd84357c45e8cda010f8091be461a3c1579a6a2ca150a9969` |
+| Fontes `candidate.tar` | `ab2255d97b081e5ca7087d3ed61894740d0792fb84a98ac932d21881a1004ce7` |
+| Script externo de build do protocolo versionado (`build.sh`) | `563ce722fd9eef6379fa52392b4a51ae880145fa91c44c1c95829ebd935cea64` |
+| Patch de instrumentação (`instrument.tar`) | `85249b48849ce70484aab102e42d8e6ddc878d081b171d84e67e9bbd8a1e4a18` |
+| Amostras `0d0de185` — protocolo original (`blocks/raw.json`) | `f626ca782157b15fa35dc74eba3165a111827528ae6cd68d42af04389376f89a` |
+| Amostras `0d0de185` — repetição independente 1 (`novo1/raw.json`) | `1b57126ee30fc34f6c24ab9283836fc4d186458650674f3d7081735cf5d3293e` |
+| Amostras `0d0de185` — repetição independente 2 (`novo2/raw.json`) | `9bf4821a02e4e7cefbbb6470104939efb8a6cdafe94112d52f80f97a8c40af60` |
+| Script externo de 4 processos (`sensitivity.py`, revisões `0d0de185` e `3b59fcbe`) | `f23ed940ba0934e0837ccc891b799e9c1a99dea66902570ada1404fc60a4bcdd` |
+| Amostras `0d0de185` — ensaio histórico de 4 processos −3,43% (`balanced.json`) | `1c5b05e09436dc7d2e7573c147dd91b13dcce6065ca2c821bfb684f11b83a4e6` |
+| Amostras `3b59fcbe` — antes do ajuste de encerramento (`first-linux/linux/blocks/raw.json`) | `b13ccc8b55a90b0dae8ea15e42ac4d83a663962f5df1c5a65d189420efd34823` |
+| Amostras `3b59fcbe` — publicado (`linux/blocks/raw.json`) | `68b80a29a80fc84270acdb6c3fb4398220b91dca7208fa9978af5bc18ce7bfa4` |
+| Amostras `3b59fcbe` — nova repetição independente 1 (`novo1/raw.json`) | `05af0ed882cb85b774a45c1d644551764e33f76fac9bb053a357c3e63a3e1bd8` |
+| Amostras `3b59fcbe` — nova repetição independente 2 (`novo2/raw.json`) | `90d4eade939576069d79f8e13b7e1f65280b1953985564e9920b695bfbda761a` |
+| Amostras `3b59fcbe` — controle independente 1 de 4 processos −3,34% (`balanced.json`) | `9f164beac697b42e19b2868cca0eff9ff11fe2c89b5f4c88dfbafed6b2c40f7e` |
+| Amostras `3b59fcbe` — controle independente 2 de 4 processos −1,99% (`balanced2.json`) | `b5edb0baa1f96598fa3c8e078be29556c73e5ddc668be1ef3f046fd8ac6d4f34` |
+
+</details>
+
+### Parecer local de `3b59fcbe` e revisão V01–V08
+
+O parecer independente `COMMENT` apontou sete itens de baixa gravidade.
+O responsável autorizou as correções V01–V07, o registro de V08 e a atualização
+do PR #297. Condicionou commit e push à aprovação dos benchmarks e da CI completa.
+
+- **V01** — o medidor pareado usa as razões exatas de tempo por iteração e os
+  decimais originais das fases até decidir se a diferença supera 10%. Nos dois
+  formatos, o valor exato e o inferior passaram e o superior falhou. A repetição
+  dos 28 pares históricos preservou as 140 decisões. Os 210 indicadores
+  corresponderam ao recálculo independente a partir das amostras brutas.
+- **V02** — os três timeouts aceitam até 2.147.483 segundos, limite em segundos
+  inteiros para o temporizador de 32 bits em milissegundos no Linux.
+  As sondas com 3.000.000 e 10¹⁰ segundos passaram a retornar 2 antes de iniciar os
+  processos. O medidor mantém o diagnóstico e o relatório incompleto se houver
+  estouro durante a execução. Passaram 19 testes pareados e 12 intercalados em
+  cada plataforma (macOS e Linux ARM64).
+- **V03–V07** — a instrução de atualização no primeiro commit após o squash
+  referencia o próprio squash. As seções anteriores registram as validações e
+  a origem dos ensaios. A descrição do PR reúne tipo, vínculo com issues e
+  checklist. A especificação esclarece que o cálculo da norma ocorre por varredura.
+
+O Criterion no macOS ARM64 completou 78 casos em sete suítes. Com 10 mil
+memórias, a mediana e o intervalo de 95% foram **3,303 ms (3,258–3,355 ms)**
+na híbrida e **2,575 ms (2,504–2,609 ms)** na semântica. A execução usou
+`3b59fcbe` com os mesmos arquivos de compilação, benchmarks Rust e código de
+busca desta revisão.
+
+As três séries a seguir reutilizaram os binários A e B identificados acima, em
+Linux ARM64, CPU lógica 2, 2 sessões e 10 pares de 31 blocos. A coluna lexical
+mostra a variação pareada da segunda instância em relação à primeira no A/A.
+
+| Série | A híbrida (ms) | B híbrida (ms) | Variação pareada | B mais rápido | A/A máx. híbrida | A/A máx. geral | A/A lexical |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 3 processos, primeira | 3,130 | 3,006 | −3,71% | 10/10 | 4,48% | 5,67% | +0,79% |
+| 3 processos, repetição | 3,126 | 3,043 | −2,58% | 10/10 | 1,01% | 1,61% | +0,12% |
+| 4 processos, controle externo | 3,142 | 3,080 | −1,95% | 10/10 | 1,67% | 1,67% | −0,33% |
+
+**V08** — os controles avaliam a estabilidade de cada série. A comparação
+com quatro processos separa as cargas de A/A e A/B. A possível influência
+da carga desigual no resultado lexical continua em aberto. Os percentuais
+comparam P0–P2 à base e não estimam ganho de desempenho das correções V01–V07.
+
+| Evidência desta rodada | SHA-256 |
+|---|---|
+| Medidor intercalado | `ef714955b1ac9aa9e4117c83474867dcda68612edaaa8cca02e0d386fd2d317c` |
+| Amostras da primeira série | `86f38d230902355c65fb95db576c99a542de868f2c90b4571cfbe284d7a7d838` |
+| Amostras da repetição | `4025dcde5b4e9091350d88e6fef802eaf7cc5b7fd0a20ac10ff22741aa4e014c` |
+| Amostras de quatro processos com o mesmo `sensitivity.py` | `2d57e5c6b232342cf702850850022bbc2846f2b6833e737a49151c0f8c3816ba` |
+
+O PR registra os resultados da CI vinculados ao commit publicado. Continuam
+pendentes a medição absoluta da busca híbrida no Linux x86-64, a revisão
+independente do novo commit, o recibo humano `H1` e a decisão de merge.
