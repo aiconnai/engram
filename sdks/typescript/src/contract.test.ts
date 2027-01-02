@@ -12,6 +12,7 @@
  * `scripts/test-typescript-sdk-live.sh`, against the packed tarball.
  */
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import {
   createServer,
   type IncomingMessage,
@@ -55,8 +56,8 @@ function rpcResult(result: unknown, id = 1) {
 
 class Stub {
   requests: Recorded[] = [];
-  responder: (request: Recorded) => Reply = () => ({
-    body: rpcResult(toolResult({})),
+  responder: (request: Recorded) => Reply = (request) => ({
+    body: rpcResult(toolResult({}), request.body.id),
   });
   private server: Server;
   url = "";
@@ -174,7 +175,7 @@ describe("wire format", () => {
 
 describe("pagination", () => {
   it("defaults list to limit 50 offset 0 and forwards explicit paging", async () => {
-    stub.responder = () => ({ body: rpcResult(toolResult([])) });
+    stub.responder = (request) => ({ body: rpcResult(toolResult([]), request.body.id) });
     const client = makeClient();
 
     await client.list();
@@ -186,7 +187,7 @@ describe("pagination", () => {
   });
 
   it("forwards the search limit", async () => {
-    stub.responder = () => ({ body: rpcResult(toolResult([])) });
+    stub.responder = (request) => ({ body: rpcResult(toolResult([]), request.body.id) });
 
     await makeClient().search("query", { limit: 3, workspace: "ws" });
 
@@ -226,12 +227,58 @@ describe("envelopes and errors", () => {
   });
 
   it("throws EngramError with the JSON-RPC message on a JSON-RPC error", async () => {
-    stub.responder = () => ({
-      body: { jsonrpc: "2.0", id: 1, error: { code: -32601, message: "Method not found: x" } },
+    stub.responder = (request) => ({
+      body: {
+        jsonrpc: "2.0",
+        id: request.body.id,
+        error: { code: -32601, message: "Method not found: x" },
+      },
     });
 
     await expect(makeClient().get(1)).rejects.toThrow(EngramError);
     await expect(makeClient().get(1)).rejects.toThrow("Method not found: x");
+  });
+
+  const invalidFixture = JSON.parse(
+    readFileSync(
+      fileURLToPath(
+        new URL("../../../tests/fixtures/sdk_jsonrpc_invalid_responses.json", import.meta.url)
+      ),
+      "utf8"
+    )
+  ) as {
+    invalid_responses: Array<{ name: string; body: unknown; expected_error: string }>;
+  };
+
+  it.each(invalidFixture.invalid_responses)(
+    "rejects invalid JSON-RPC envelope: $name",
+    async ({ body, expected_error }) => {
+      stub.responder = () => ({ status: 200, body: JSON.stringify(body) });
+
+      const error = await makeClient().get(1).catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(EngramError);
+      expect((error as EngramError).message).toContain(expected_error);
+    }
+  );
+
+  it("rejects invalid JSON body with EngramError", async () => {
+    stub.responder = () => ({
+      status: 200,
+      body: "<html>not json</html>",
+      contentType: "text/html",
+    });
+
+    const error = await makeClient().get(1).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(EngramError);
+    expect((error as EngramError).code).toBe("invalid_json");
+  });
+
+  it("preserves explicit null result", async () => {
+    stub.responder = (request) => ({ body: rpcResult(null, request.body.id) });
+
+    expect(await makeClient().get(1)).toBeNull();
   });
 
   it.each([
@@ -250,10 +297,10 @@ describe("envelopes and errors", () => {
 
 describe("timeout, connection failure and lifecycle", () => {
   it("aborts a slow call within the timeout and stays usable afterwards", async () => {
-    stub.responder = () =>
+    stub.responder = (request) =>
       stub.requests.length === 1
-        ? { body: rpcResult(toolResult({ id: 1 })), delayMs: 1500 }
-        : { body: rpcResult(toolResult({ id: 2 })) };
+        ? { body: rpcResult(toolResult({ id: 1 }), request.body.id), delayMs: 1500 }
+        : { body: rpcResult(toolResult({ id: 2 }), request.body.id) };
     const client = makeClient(200);
 
     const started = Date.now();
